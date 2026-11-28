@@ -171,5 +171,83 @@ class TestSettingsJournal(unittest.TestCase):
             j.checkpoint(1000)
             self.assertEqual(p.read_text(),"{")
 
+
+class TestEnergyObserver(unittest.TestCase):
+    @staticmethod
+    def rows(fuel, maximum=75, power=1200):
+        def r(v):
+            return {"s":v,"q":"ok","age":0,"a":{}}
+        return {"sensor.boiler_max_temp":r(maximum),
+                "sensor.zone_c_heating_slope":r(1.8),
+                "sensor.trial_valve_band":r(14),
+                "number.hot_water_temp_day":r(55),
+                "number.hot_water_temp_night":r(55),
+                "sensor.fioul_suivi_fin_total":r(fuel),
+                "sensor.ecojoko_consommation_temps_reel":r(power),
+                "sensor.chauffe_eau_puissance":r(0),
+                "sensor.ext_temp":r(5),
+                "sensor.hot_water_temp":r(55),
+                "sensor.boiler_temp":r(72),
+                "binary_sensor.hot_water_pump":r("off"),
+                "binary_sensor.burner_stage1_command":r("on"),
+                "binary_sensor.burner_stage2_command":r("off"),
+                "sun.sun":{"q":"ok","a":{"elevation":10}},
+                "weather.forecast_maison":{"q":"ok","a":{"cloud_coverage":20}},
+                "climate.test":{"q":"ok","a":{"temperature":21,"current_temperature":20.8,"hvac_action":"heating"}}}
+
+    def test_hourly_balance_and_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"energy.json"
+            j=app.EnergyObserver(p)
+            for i in range(61):
+                j.observe(3600+60*i,self.rows(10+i/60))
+            j.checkpoint(7200)
+            k=app.EnergyObserver(p)
+            v=k.view(7200)
+            self.assertEqual(v["hour_records"],1)
+            self.assertAlmostEqual(v["balances"]["6"]["fuel_l"],1,places=4)
+            self.assertAlmostEqual(v["balances"]["6"]["electric_kwh"],1.2,places=4)
+            self.assertAlmostEqual(v["balances"]["6"]["fuel_l_coverage"],1/6,places=3)
+            self.assertIsNone(v["conditional_forecasts"]["6"]["fuel_l"]["estimate"])
+            self.assertFalse(k.observe(7200,self.rows(11)))
+
+    def test_reset_and_gap_excluded(self):
+        with tempfile.TemporaryDirectory() as d:
+            j=app.EnergyObserver(Path(d)/"e.json")
+            j.observe(3600,self.rows(10))
+            j.observe(3660,self.rows(10.05))
+            j.observe(3720,self.rows(0))
+            j.observe(4320,self.rows(1))
+            h=app.energy_hour_view(j.data["hours"]["3600"])
+            self.assertAlmostEqual(h["fuel_l"],.05)
+            self.assertAlmostEqual(h["metric_coverage"]["fuel_l"],1/60,places=4)
+            self.assertLess(h["coverage"],.04)
+
+    def test_configuration_change_marks_hour(self):
+        with tempfile.TemporaryDirectory() as d:
+            j=app.EnergyObserver(Path(d)/"e.json")
+            j.observe(3600,self.rows(10,75))
+            j.observe(3660,self.rows(10.05,70))
+            self.assertIsNone(app.energy_hour_view(j.data["hours"]["3600"])["settings"])
+
+    def test_forecast_requires_comparable_history(self):
+        settings={"sensor.boiler_max_temp":70}
+        history=[{"hour":day*86400+3600,"settings":settings,"mean":{"outdoor":5},
+                  "fuel_l":1.2,"metric_coverage":{"fuel_l":1,"outdoor":1}}
+                 for day in range(3)]
+        v=app.energy_forecast(1,3*86400+3600,settings,5,history,"fuel_l")
+        self.assertAlmostEqual(v["estimate"],1.2)
+        self.assertFalse(v["validated"])
+        self.assertIsNone(app.energy_forecast(1,3*86400+3600,settings,-5,history,"fuel_l")["estimate"])
+
+    def test_energy_corrupt_file_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"e.json"
+            p.write_text("{")
+            j=app.EnergyObserver(p)
+            j.checkpoint(1000)
+            self.assertEqual(j.error,"energy_unreadable")
+            self.assertEqual(p.read_text(),"{")
+
 if __name__=="__main__":
     unittest.main()
