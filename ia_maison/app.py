@@ -266,6 +266,235 @@ def load_model(path):
             pass
         return {}
 
+
+# Local, descriptive change journal. Never writes to HA or changes a setpoint.
+# Readback entities only; normal thermostat schedules and burner actions are
+# observations, not hardware-setting changes.
+WATCH_SETTINGS = {
+    "sensor.boiler_max_temp": (40, 100),
+    "sensor.boiler_min_temp": (0, 100),
+    "sensor.zone_c_heating_slope": (0, 5),
+    "sensor.trial_valve_band": (0, 50),
+    "sensor.trial_boiler_band": (0, 50),
+    "sensor.boiler_valve_offset_readback": (0, 40),
+    "sensor.trial_boiler_pump_delay": (0, 120),
+    "sensor.trial_burner_delay": (0, 120),
+    "sensor.trial_burner_min_run": (0, 120),
+    "sensor.trial_ecs_pump_delay": (0, 120),
+    "sensor.trial_ecs_priority": (0, 10),
+    "sensor.trial_pump_heating_delay": (0, 120),
+    "number.hot_water_temp_day": (10, 80),
+    "number.hot_water_temp_night": (10, 80),
+}
+JOURNAL_DAYS = 7
+JOURNAL_HOURS = (6, 24, 72)
+
+def journal_flag(rows, eid):
+    r = rows.get(eid, {})
+    return int(r["s"] == "on") if r.get("q") == "ok" and r.get("s") in ("on", "off") else None
+
+def journal_metrics(rows):
+    rooms = []
+    for eid, r in rows.items():
+        if not eid.startswith("climate.") or eid in EXCLUDE_ROOMS or r.get("q") != "ok":
+            continue
+        a = r.get("a", {})
+        temp, target = number(a.get("current_temperature")), number(a.get("temperature"))
+        if temp is not None and target is not None and 5 <= temp <= 35 and 5 <= target <= 35:
+            rooms.append((max(0, target-temp), a.get("hvac_action")))
+    actions = [x[1] == "heating" for x in rooms if x[1] in ("heating", "idle", "off")]
+    return {
+        "outdoor": value(rows, "sensor.ext_temp", -40, 55, 1800),
+        "boiler": value(rows, "sensor.boiler_temp", 0, 120, 1800),
+        "ecs": value(rows, "sensor.hot_water_temp", 0, 100, 1800),
+        "departure": value(rows, "sensor.zone_c_departure_temp", 0, 110, 1800),
+        "cloud": number(rows.get("weather.forecast_maison", {}).get("a", {}).get("cloud_coverage"))
+            if rows.get("weather.forecast_maison", {}).get("q") == "ok" else None,
+        "burner1": journal_flag(rows, "binary_sensor.burner_stage1_command"),
+        "burner2": journal_flag(rows, "binary_sensor.burner_stage2_command"),
+        "ecs_pump": journal_flag(rows, "binary_sensor.hot_water_pump"),
+        "ecs_watts": value(rows, "sensor.chauffe_eau_puissance", 0, 10000, 600),
+        "comfort_deficit": round(sum(x[0] for x in rooms)/len(rooms), 3) if rooms else None,
+        "heating_fraction": round(sum(actions)/len(actions), 3) if actions else None,
+        "room_count": len(rooms),
+    }
+
+def journal_summary(samples, start, end):
+    # Only adjacent samples with small gaps are integrated. No extrapolation
+    # through outages; transitions and durations are sampled estimates.
+    seq = [x for x in samples if start <= x["t"] < end]
+    span = max(1, end-start)
+    time_valid = 0.
+    sums, durations, maxima, minima = {}, {}, {}, {}
+    starts = {"burner1":0, "burner2":0, "ecs_pump":0}
+    ecs_cycles = []
+    ecs_start = None
+    keys = ("outdoor","boiler","ecs","departure","cloud","burner1","burner2",
+            "ecs_pump","ecs_watts","comfort_deficit","heating_fraction","room_count")
+    for row in seq:
+        for k in keys:
+            v = row.get(k)
+            if v is not None:
+                maxima[k] = max(v, maxima.get(k, v))
+                minima[k] = min(v, minima.get(k, v))
+    for a,b in zip(seq, seq[1:]):
+        dt_sec = b["t"]-a["t"]
+        if not 0 < dt_sec <= 330:
+            ecs_start = None
+            continue
+        time_valid += dt_sec
+        for k in keys:
+            v,w = a.get(k),b.get(k)
+            if v is None or w is None:
+                continue
+            durations[k] = durations.get(k,0.)+dt_sec
+            sums[k] = sums.get(k,0.)+v*dt_sec
+            if k in starts and v == 0 and w == 1:
+                starts[k] += 1
+        p,q = a.get("ecs_pump"), b.get("ecs_pump")
+        if p is None or q is None:
+            ecs_start = None
+        elif p == 0 and q == 1:
+            ecs_start = b
+        elif p == 1 and q == 0:
+            if ecs_start is not None:
+                ecs_cycles.append({"minutes":round((b["t"]-ecs_start["t"])/60,1),
+                                   "initial_c":ecs_start.get("ecs"),"final_c":b.get("ecs")})
+            ecs_start = None
+    avg = {k:round(sums[k]/d,3) for k,d in durations.items() if d}
+    return {
+        "samples":len(seq), "coverage":round(min(100,100*time_valid/span),1),
+        "metric_coverage":{k:round(min(100,100*d/span),1) for k,d in durations.items()},
+        "mean":avg, "boiler_max_c":maxima.get("boiler"),"ecs_min_c":minima.get("ecs"),
+        "ecs_max_c":maxima.get("ecs"),"burner1_starts_observed":starts["burner1"],
+        "burner2_starts_observed":starts["burner2"],
+        "burner1_minutes_estimated":round(sums["burner1"]/60,2) if "burner1" in sums else None,
+        "burner2_minutes_estimated":round(sums["burner2"]/60,2) if "burner2" in sums else None,
+        "ecs_pump_minutes_estimated":round(sums["ecs_pump"]/60,2) if "ecs_pump" in sums else None,
+        "ecs_electric_kwh_estimated":round(sums["ecs_watts"]/3600000,3) if "ecs_watts" in sums else None,
+        "ecs_completed_cycles":ecs_cycles[-30:],
+        "ecs_completed_count":len(ecs_cycles),
+    }
+
+class SettingsJournal:
+    def __init__(self, path):
+        self.path = path
+        self.data = {"schema":1,"last":{},"events":[],"samples":[],"last_ts":0.}
+        self.error = None
+        self.replay = {"files":0,"errors":0,"budget_limited":False}
+        try:
+            saved = json.loads(path.read_text())
+            if (saved.get("schema") != 1 or not isinstance(saved.get("last"),dict)
+                or not isinstance(saved.get("events"),list) or not isinstance(saved.get("samples"),list)
+                or number(saved.get("last_ts")) is None):
+                raise ValueError("journal schema")
+            self.data = saved
+        except FileNotFoundError:
+            pass
+        except Exception:
+            self.error = "journal_unreadable"
+            LOG.warning("Journal des réglages illisible; fichier préservé")
+
+    def observe(self, now, rows, source="live"):
+        if self.error or now <= self.data["last_ts"]:
+            return False
+        changed = False
+        for eid,(lo,hi) in WATCH_SETTINGS.items():
+            v = value(rows,eid,lo,hi)
+            if v is None:
+                continue
+            previous = self.data["last"].get(eid)
+            if previous and abs(v-previous["value"]) > 0.0001:
+                self.data["events"].append({"entity_id":eid,"old":previous["value"],"new":v,
+                    "observed_at":now,"previous_observed_at":previous["t"],"source":source,
+                    "uncertain_timing":now-previous["t"]>330,"reports":{}})
+                changed = True
+            self.data["last"][eid] = {"value":v,"t":now}
+        self.data["samples"].append({"t":now,**journal_metrics(rows)})
+        self.data["last_ts"] = now
+        self.data["events"] = self.data["events"][-1000:]
+        # Retain enough time for the longest pre/post comparison (144 h).
+        cutoff = now-JOURNAL_DAYS*86400
+        if self.data["samples"][0]["t"] < cutoff:
+            self.data["samples"] = [s for s in self.data["samples"] if s["t"] >= cutoff]
+        return changed
+
+    def backfill(self, root, now):
+        if self.error:
+            return
+        # Read immutable observation archives, newest within bounded disk budget.
+        # Group by UTC hour and sort within each hour across multiple boots.
+        since = max(now-JOURNAL_DAYS*86400,self.data["last_ts"])
+        selected = []
+        budget = 64*1024**2
+        for p in sorted(root.glob("obs-*.jsonl.gz"),reverse=True):
+            if p.stat().st_mtime < since:
+                continue
+            size = p.stat().st_size
+            if size > budget:
+                self.replay["budget_limited"] = True
+                break
+            selected.append(p)
+            budget -= size
+        groups = {}
+        for p in selected:
+            groups.setdefault(p.name[:15],[]).append(p)
+        for hour in sorted(groups):
+            batch = []
+            for p in groups[hour]:
+                try:
+                    with gzip.open(p,"rt",encoding="utf-8") as f:
+                        for line in f:
+                            row=json.loads(line)
+                            t=number(row.get("ts"))
+                            if t is not None and since < t <= now and isinstance(row.get("entities"),dict):
+                                batch.append((t,row["entities"]))
+                    self.replay["files"] += 1
+                except (OSError,EOFError,ValueError,UnicodeError):
+                    self.replay["errors"] += 1
+            for t,rows in sorted(batch,key=lambda x:x[0]):
+                self.observe(t,rows,"archive")
+
+    def comparison(self, event, hours, now):
+        t=event["observed_at"]
+        span=min(hours*3600,max(0,now-t))
+        overlaps=[{"entity_id":x["entity_id"],"observed_at":x["observed_at"]}
+                  for x in self.data["events"] if x is not event and t-span <= x["observed_at"] <= t+span]
+        if span < 60:
+            return {"hours":hours,"elapsed_hours":round(span/3600,2),"status":"collecting",
+                    "causal":False,"other_changes":overlaps}
+        before=journal_summary(self.data["samples"],t-span,t)
+        after=journal_summary(self.data["samples"],t,t+span)
+        return {"hours":hours,"elapsed_hours":round(span/3600,2),
+                "status":"complete_window" if span>=hours*3600 else "collecting",
+                "before":before,"after":after,"other_changes":overlaps,
+                "comparable_coverage":min(before["coverage"],after["coverage"])>=80,
+                "causal":False}
+
+    def checkpoint(self, now):
+        if self.error:
+            return
+        # Freeze elapsed windows while their source data are still retained.
+        for e in self.data["events"]:
+            if now-e["observed_at"] > JOURNAL_DAYS*86400:
+                continue
+            for h in JOURNAL_HOURS:
+                if str(h) not in e["reports"] and now-e["observed_at"] >= h*3600:
+                    e["reports"][str(h)]=self.comparison(e,h,now)
+        atomic_json(self.path,self.data)
+
+    def view(self, now):
+        latest=[]
+        for e in self.data["events"][-5:]:
+            item={k:v for k,v in e.items() if k!="reports"}
+            item["comparisons"]=[e["reports"].get(str(h)) or self.comparison(e,h,now)
+                                 for h in JOURNAL_HOURS]
+            latest.append(item)
+        return {"event_count":len(self.data["events"]),"latest":latest,
+                "sample_count":len(self.data["samples"]),"replay":self.replay,"error":self.error,
+                "observational_only":True,"fuel_liters_measured":False}
+
+
 def update_status(**kwargs):
     with LOCK:
         STATUS.update(kwargs)
@@ -500,6 +729,15 @@ def main():
     shadow=thermal.Shadow(thermal.load_shadow(shadow_path))
     solar_path=DATA/"thermal_solar.json"
     solar_model=thermal.Shadow(thermal.load_shadow(solar_path))
+    journal = SettingsJournal(DATA/"settings_journal.json")
+    try:
+        journal.backfill(DATA,time.time())
+        journal.checkpoint(time.time())
+    except Exception as exc:
+        journal.error=type(exc).__name__
+        LOG.warning("Journal des réglages: %s",journal.error)
+    journal_view=journal.view(time.time())
+    last_journal_save=0
     server = ThreadingHTTPServer(("0.0.0.0",8099), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     LOG.info("Observation seule; aucun service HA ni API externe; intervalle=%ss",interval)
@@ -524,6 +762,20 @@ def main():
             with KNOWLEDGE_LOCK:
                 CATALOG=make_catalog(rows)
             size=archive(DATA,{"schema":1,"ts":now,"boot":BOOT,"entities":rows},now)
+            try:
+                changed=journal.observe(now,rows)
+                if changed:
+                    model.reset_pending()
+                    shadow.reset_pending()
+                    solar_model.reset_pending()
+                if changed or now-last_journal_save>=300:
+                    journal.checkpoint(now)
+                    journal_view=journal.view(now)
+                    last_journal_save=now
+            except Exception as exc:
+                journal.error=type(exc).__name__
+                journal_view={"error":journal.error,"observational_only":True}
+                LOG.warning("Journal des réglages: %s",journal.error)
             consecutive += 1
             total_cycles += 1
             preds = model.observe(now,rows) if consecutive>=3 else {}
@@ -571,6 +823,7 @@ def main():
                           storage_limit_bytes=max_bytes, retention_days=days, poll_seconds=interval,
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
+                          settings_journal=journal_view,
                           thermal_shadow={"configured_rooms":len(profiles),"profile_ok":profile_ok,
                               "predictions":shadow_preds,"error":shadow_error,"control":False},
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),

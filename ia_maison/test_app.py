@@ -86,5 +86,90 @@ class TestSuggestions(unittest.TestCase):
         self.assertEqual(cat["cover.test"]["quality"],"unknown")
         self.assertEqual(cat["cover.test"]["suggestion"]["role"],"ouvrants")
 
+
+class TestSettingsJournal(unittest.TestCase):
+    @staticmethod
+    def rows(v, pump="off", burner="off"):
+        def row(x):
+            return {"s":x,"q":"ok","age":0,"a":{}}
+        return {"sensor.boiler_max_temp":row(v),"sensor.boiler_temp":row(70),
+                "sensor.ext_temp":row(5),"sensor.hot_water_temp":row(50),
+                "binary_sensor.hot_water_pump":row(pump),
+                "binary_sensor.burner_stage1_command":row(burner),
+                "sensor.chauffe_eau_puissance":row(0)}
+
+    def test_change_missing_and_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"journal.json"
+            j=app.SettingsJournal(p)
+            self.assertFalse(j.observe(1000,self.rows(75)))
+            self.assertFalse(j.observe(1060,{}))
+            self.assertTrue(j.observe(1120,self.rows(70)))
+            self.assertFalse(j.observe(1180,self.rows(70)))
+            j.checkpoint(1180)
+            k=app.SettingsJournal(p)
+            self.assertFalse(k.observe(1180,self.rows(70)))
+            self.assertFalse(k.observe(1240,self.rows(70)))
+            self.assertEqual(len(k.data["events"]),1)
+            e=k.data["events"][0]
+            self.assertEqual((e["old"],e["new"],e["observed_at"]),(75,70,1120))
+            self.assertFalse(e["uncertain_timing"])
+            self.assertEqual(len(k.data["samples"]),5)
+
+    def test_archive_backfill_and_deduplication(self):
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            now=time.time()
+            for offset,v in [(-120,75),(-60,70)]:
+                with patch("app.shutil.disk_usage",return_value=type("Disk",(),{"free":10*1024**3})()):
+                    app.archive(p,{"ts":now+offset,"entities":self.rows(v)},now+offset)
+            j=app.SettingsJournal(p/"journal.json")
+            j.backfill(p,now)
+            self.assertEqual(len(j.data["events"]),1)
+            self.assertEqual(j.data["events"][0]["source"],"archive")
+            j.checkpoint(now)
+            k=app.SettingsJournal(p/"journal.json")
+            k.backfill(p,now+60)
+            self.assertEqual(len(k.data["events"]),1)
+            self.assertEqual(len(k.data["samples"]),2)
+
+    def test_coverage_cycles_and_missing_power(self):
+        rows=[{"t":1000,"burner1":0,"ecs_pump":0,"ecs":40},
+              {"t":1060,"burner1":1,"ecs_pump":1,"ecs":41},
+              {"t":1120,"burner1":1,"ecs_pump":1,"ecs":50},
+              {"t":1180,"burner1":0,"ecs_pump":0,"ecs":55},
+              {"t":2000,"burner1":1,"ecs_pump":1,"ecs":40}]
+        m=app.journal_summary(rows,1000,2060)
+        self.assertEqual(m["burner1_starts_observed"],1)
+        self.assertEqual(m["burner1_minutes_estimated"],2)
+        self.assertEqual(m["ecs_completed_cycles"][0]["minutes"],2)
+        self.assertIsNone(m["ecs_electric_kwh_estimated"])
+        self.assertLess(m["coverage"],20)
+
+    def test_completed_comparison_survives_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"j.json"
+            j=app.SettingsJournal(p)
+            for i in range(721):
+                j.observe(1000+i*60,self.rows(75 if i<360 else 70))
+            j.checkpoint(1000+720*60)
+            k=app.SettingsJournal(p)
+            e=k.data["events"][0]
+            result=e["reports"]["6"]
+            self.assertEqual(result["status"],"complete_window")
+            self.assertTrue(result["comparable_coverage"])
+            self.assertFalse(result["causal"])
+            self.assertEqual(k.view(1000+720*60)["event_count"],1)
+
+    def test_corrupt_journal_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"j.json"
+            p.write_text("{")
+            j=app.SettingsJournal(p)
+            self.assertEqual(j.error,"journal_unreadable")
+            j.checkpoint(1000)
+            self.assertEqual(p.read_text(),"{")
+
 if __name__=="__main__":
     unittest.main()
