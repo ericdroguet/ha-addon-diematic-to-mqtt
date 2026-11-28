@@ -495,6 +495,248 @@ class SettingsJournal:
                 "observational_only":True,"fuel_liters_measured":False}
 
 
+
+# Energy observation and counterfactual screening. All inputs are existing
+# local cached states. No weather polling, writes, or autonomous control.
+ENERGY_METRICS = ("outdoor","comfort","target","solar","ecs_temp","boiler_temp",
+                  "heating","ecs_pump","burner","electric_w","ecs_w","fuel_l")
+ENERGY_SETTINGS = tuple(e for e in WATCH_SETTINGS if e != "sensor.trial_boiler_band")
+
+def energy_row(now, rows):
+    j = journal_metrics(rows)
+    targets = []
+    for eid,r in rows.items():
+        if eid.startswith("climate.") and eid not in EXCLUDE_ROOMS and r.get("q")=="ok":
+            a=r.get("a",{})
+            t,sp=number(a.get("current_temperature")),number(a.get("temperature"))
+            if t is not None and sp is not None and 5<=t<=35 and 5<=sp<=35:
+                targets.append(sp)
+    settings={eid:value(rows,eid,*WATCH_SETTINGS[eid]) for eid in ENERGY_SETTINGS}
+    # A missing readback cannot stand in for a known configuration.
+    valid_settings=all(settings.get(k) is not None for k in
+        ("sensor.boiler_max_temp","sensor.zone_c_heating_slope","sensor.trial_valve_band",
+         "number.hot_water_temp_day","number.hot_water_temp_night"))
+    sun=rows.get("sun.sun",{})
+    el=number(sun.get("a",{}).get("elevation")) if sun.get("q")=="ok" else None
+    cloud=j["cloud"]
+    solar=max(0,math.sin(math.radians(el)))*(1-cloud/100) if el is not None and cloud is not None and 0<=cloud<=100 else None
+    return {"t":now,"settings":settings if valid_settings else None,
+            "outdoor":j["outdoor"],"comfort":j["comfort_deficit"],
+            "target":sum(targets)/len(targets) if targets else None,"solar":solar,
+            "ecs_temp":j["ecs"],"boiler_temp":j["boiler"],"heating":j["heating_fraction"],
+            "ecs_pump":j["ecs_pump"],"burner":j["burner1"],
+            "electric_w":value(rows,"sensor.ecojoko_consommation_temps_reel",0,100000,180),
+            "ecs_w":j["ecs_watts"],
+            "fuel_l":value(rows,"sensor.fioul_suivi_fin_total",0,1e9,600),
+            "fuel_price":value(rows,"input_number.fioul_prix_moyen",0,10)}
+
+def new_energy_hour(hour,settings):
+    return {"hour":hour,"settings":settings,"mixed":False,"coverage":0.,
+            "sums":{},"seconds":{},"boiler_max":None,"ecs_min":None,"starts":0}
+
+def add_energy_interval(h,a,b,seconds,full_seconds,transition):
+    if a["settings"] is None or b["settings"] is None or a["settings"]!=b["settings"] or h["settings"]!=a["settings"]:
+        h["mixed"]=True
+    h["coverage"]+=seconds
+    for k in ENERGY_METRICS:
+        v,w=a.get(k),b.get(k)
+        if v is None or w is None:
+            continue
+        if k=="fuel_l":
+            # Do not count reset, delivery, implausible jump or missing samples.
+            delta=w-v
+            if not 0<=delta<=8*full_seconds/3600+0.08:
+                continue
+            amount=delta*seconds/full_seconds
+        elif k in ("electric_w","ecs_w"):
+            amount=v*seconds/3600000
+        else:
+            amount=v*seconds
+        h["sums"][k]=h["sums"].get(k,0.)+amount
+        h["seconds"][k]=h["seconds"].get(k,0.)+seconds
+    for k,source,fn in (("boiler_max","boiler_temp",max),("ecs_min","ecs_temp",min)):
+        vals=[v for v in (h[k],a.get(source),b.get(source)) if v is not None]
+        h[k]=fn(vals) if vals else None
+    if transition and a.get("burner")==0 and b.get("burner")==1:
+        h["starts"]+=1
+
+def energy_hour_view(h):
+    mean={k:round(v/h["seconds"][k],4) for k,v in h["sums"].items()
+          if k not in ("fuel_l","electric_w","ecs_w") and h["seconds"].get(k,0)>0}
+    coverage={k:round(min(1,v/3600),4) for k,v in h["seconds"].items()}
+    result={"hour":h["hour"],"settings":None if h["mixed"] else h["settings"],
+            "coverage":round(min(1,h["coverage"]/3600),4),"metric_coverage":coverage,
+            "mean":mean,"boiler_max":h["boiler_max"],"ecs_min":h["ecs_min"],"burner_starts_observed":h["starts"]}
+    for out,k in (("fuel_l","fuel_l"),("electric_kwh","electric_w"),("ecs_kwh","ecs_w")):
+        result[out]=round(h["sums"][k],5) if k in h["sums"] else None
+    return result
+
+def energy_rate(h,key):
+    metric={"fuel_l":"fuel_l","electric_kwh":"electric_w","ecs_kwh":"ecs_w"}[key]
+    c=h.get("metric_coverage",{}).get(metric,0)
+    n=h.get(key)
+    return n/c if n is not None and c>=.9 else None
+
+def hour_distance(a,b):
+    d=abs(int(a//3600)%24-int(b//3600)%24)
+    return min(d,24-d)
+
+def energy_forecast(hours,now,settings,outdoor,history,key):
+    if outdoor is None or settings is None:
+        return {"estimate":None,"reason":"missing_configuration_or_weather"}
+    eligible=[h for h in history if h["hour"]+3600<=now and h["settings"]==settings
+              and energy_rate(h,key) is not None and h["mean"].get("outdoor") is not None
+              and h["metric_coverage"].get("outdoor",0)>=.8]
+    predictions=[]
+    for n in range(hours):
+        t=now+n*3600
+        candidates=[h for h in eligible if hour_distance(t,h["hour"])<=2
+                    and abs(h["mean"]["outdoor"]-outdoor)<=3]
+        candidates.sort(key=lambda h: abs(h["mean"]["outdoor"]-outdoor)+hour_distance(t,h["hour"]))
+        candidates=candidates[:12]
+        if len(candidates)<3 or len({h["hour"]//86400 for h in candidates})<2:
+            return {"estimate":None,"reason":"insufficient_comparable_hours","matched_forecast_hours":n}
+        rates=[energy_rate(h,key) for h in candidates]
+        predictions.append(sum(rates)/len(rates))
+    return {"estimate":round(sum(predictions),2),"matched_forecast_hours":hours,
+            "assumption":"constant_outdoor_temperature_and_unchanged_settings",
+            "validated":False}
+
+def energy_compare(history,settings):
+    # Screen alternatives changing one readback only. Do not infer causality
+    # or propose new unobserved configurations.
+    if settings is None:
+        return []
+    key="sensor.boiler_max_temp"
+    current=[h for h in history if h["settings"]==settings]
+    alternatives={}
+    for h in history:
+        other=h["settings"]
+        if other is None or other.get(key)==settings.get(key):
+            continue
+        if {k:v for k,v in other.items() if k!=key}=={k:v for k,v in settings.items() if k!=key}:
+            alternatives.setdefault(other.get(key),[]).append(h)
+    def comparable(h):
+        return (energy_rate(h,"fuel_l") is not None and h["ecs_min"] is not None
+                and all(h["mean"].get(k) is not None and h["metric_coverage"].get(k,0)>=.8
+                        for k in ("outdoor","solar","target","comfort","ecs_temp")))
+    result=[]
+    for alt,records in alternatives.items():
+        pairs=[]
+        available=[h for h in records if comparable(h)]
+        for h in current:
+            if not comparable(h):
+                continue
+            matches=[b for b in available if hour_distance(h["hour"],b["hour"])<=2
+                and abs(h["mean"]["outdoor"]-b["mean"]["outdoor"])<=2
+                and abs(h["mean"]["solar"]-b["mean"]["solar"])<=.2
+                and abs(h["mean"]["target"]-b["mean"]["target"])<=.5
+                and abs(h["mean"]["ecs_temp"]-b["mean"]["ecs_temp"])<=4]
+            if matches:
+                b=min(matches,key=lambda x:abs(h["mean"]["outdoor"]-x["mean"]["outdoor"])+hour_distance(h["hour"],x["hour"]))
+                pairs.append((h,b))
+                available.remove(b)
+        item={"parameter":key,"current":settings.get(key),"alternative":alt,"matched_hours":len(pairs),
+              "causal":False,"recommendation":None}
+        if len(pairs)>=6:
+            for idx,label in ((0,"current_observed"),(1,"alternative_observed")):
+                arr=[p[idx] for p in pairs]
+                item[label]={"fuel_l_per_hour":round(sum(energy_rate(h,"fuel_l") for h in arr)/len(arr),3),
+                    "comfort_deficit_c":round(sum(h["mean"]["comfort"] for h in arr)/len(arr),3),
+                    "ecs_min_c":min(h["ecs_min"] for h in arr),
+                    "boiler_max_c":max((h["boiler_max"] for h in arr if h["boiler_max"] is not None),default=None)}
+            item["status"]="observational_comparison_only"
+        else:
+            item["status"]="insufficient_matched_hours"
+        result.append(item)
+    return result
+
+class EnergyObserver(SettingsJournal):
+    def __init__(self,path):
+        self.path=path
+        self.error=None
+        self.replay={"files":0,"errors":0,"budget_limited":False}
+        self.data={"schema":1,"last_ts":0.,"prev":None,"hours":{}}
+        try:
+            saved=json.loads(path.read_text())
+            if saved.get("schema")!=1 or not isinstance(saved.get("hours"),dict) or number(saved.get("last_ts")) is None:
+                raise ValueError("energy schema")
+            self.data=saved
+        except FileNotFoundError:
+            pass
+        except Exception:
+            self.error="energy_unreadable"
+
+    def observe(self,now,rows,source="live"):
+        if self.error or now<=self.data["last_ts"]:
+            return False
+        b=energy_row(now,rows)
+        a=self.data["prev"]
+        self.data["prev"]=b
+        self.data["last_ts"]=now
+        if a is not None and 0<now-a["t"]<=330:
+            start=a["t"]
+            duration=now-start
+            while start<now:
+                hour=int(start//3600)*3600
+                end=min(now,hour+3600)
+                h=self.data["hours"].setdefault(str(hour),new_energy_hour(hour,a["settings"]))
+                add_energy_interval(h,a,b,end-start,duration,end==now)
+                start=end
+        cutoff=now-90*86400
+        self.data["hours"]={k:v for k,v in self.data["hours"].items() if v["hour"]>=cutoff}
+        return True
+
+    def checkpoint(self,now):
+        if not self.error:
+            atomic_json(self.path,self.data)
+
+    def view(self,now):
+        all_hours=[energy_hour_view(h) for h in self.data["hours"].values() if h["hour"]+3600<=now]
+        all_hours.sort(key=lambda h:h["hour"])
+        prev=self.data["prev"] or {}
+        settings,outdoor=prev.get("settings"),prev.get("outdoor")
+        end=int(now//3600)*3600
+        balances={}
+        for n in (6,24,72):
+            arr=[h for h in all_hours if end-n*3600<=h["hour"]<end]
+            out={"window_end":end,"hours":n,"observed_hours":len(arr)}
+            for k,m in (("fuel_l","fuel_l"),("electric_kwh","electric_w"),("ecs_kwh","ecs_w")):
+                vals=[h[k] for h in arr if h[k] is not None]
+                out[k]=round(sum(vals),3) if vals else None
+                out[k+"_coverage"]=round(sum(h["metric_coverage"].get(m,0) for h in arr)/n,3)
+            if out["fuel_l"] is not None and prev.get("fuel_price") is not None:
+                out["fuel_cost_estimated_eur"]=round(out["fuel_l"]*prev["fuel_price"],2)
+            balances[str(n)]=out
+        predictions={str(h):{k:energy_forecast(h,end,settings,outdoor,all_hours,k)
+                              for k in ("fuel_l","electric_kwh","ecs_kwh")} for h in (6,24,72)}
+        # Retrospective, time-ordered one-hour validation versus recent mean.
+        scores={}
+        for key in ("fuel_l","electric_kwh","ecs_kwh"):
+            errors=[]; baseline=[]
+            for h in all_hours[-168:]:
+                actual=energy_rate(h,key)
+                if actual is None or h["settings"] is None:
+                    continue
+                older=[x for x in all_hours if x["hour"]<h["hour"]]
+                # Use last observed outdoor temperature, not future realized weather.
+                if not older or older[-1]["hour"]!=h["hour"]-3600:
+                    continue
+                pred=energy_forecast(1,h["hour"],h["settings"],older[-1]["mean"].get("outdoor"),older,key)["estimate"]
+                ref=[energy_rate(x,key) for x in older[-24:] if energy_rate(x,key) is not None]
+                if pred is not None and len(ref)>=6:
+                    errors.append(abs(actual-pred))
+                    baseline.append(abs(actual-sum(ref)/len(ref)))
+            scores[key]={"paired_hours":len(errors),"mae":round(sum(errors)/len(errors),3) if errors else None,
+                "baseline_mae":round(sum(baseline)/len(baseline),3) if baseline else None,"validated":False}
+        return {"hour_records":len(all_hours),"balances":balances,"conditional_forecasts":predictions,
+                "one_hour_backtest":scores,"alternatives":energy_compare(all_hours,settings),
+                "replay":self.replay,"error":self.error,"control":False,
+                "fuel_source":"existing_burner_runtime_estimate_not_meter",
+                "electric_source":"sampled_whole_home_power_not_heating_only",
+                "ecs_electric_source":"sampled_ecs_power","weather_forecast_used":False}
+
+
 def update_status(**kwargs):
     with LOCK:
         STATUS.update(kwargs)
@@ -738,6 +980,16 @@ def main():
         LOG.warning("Journal des réglages: %s",journal.error)
     journal_view=journal.view(time.time())
     last_journal_save=0
+    energy=EnergyObserver(DATA/"energy_observer.json")
+    try:
+        energy.backfill(DATA,time.time())
+        energy.checkpoint(time.time())
+        energy_view=energy.view(time.time())
+    except Exception as exc:
+        energy.error=type(exc).__name__
+        energy_view={"error":energy.error,"control":False}
+        LOG.warning("Observation énergétique: %s",energy.error)
+    last_energy_save=0
     server = ThreadingHTTPServer(("0.0.0.0",8099), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     LOG.info("Observation seule; aucun service HA ni API externe; intervalle=%ss",interval)
@@ -776,6 +1028,16 @@ def main():
                 journal.error=type(exc).__name__
                 journal_view={"error":journal.error,"observational_only":True}
                 LOG.warning("Journal des réglages: %s",journal.error)
+            try:
+                energy.observe(now,rows)
+                if now-last_energy_save>=300:
+                    energy.checkpoint(now)
+                    energy_view=energy.view(now)
+                    last_energy_save=now
+            except Exception as exc:
+                energy.error=type(exc).__name__
+                energy_view={"error":energy.error,"control":False}
+                LOG.warning("Observation énergétique: %s",energy.error)
             consecutive += 1
             total_cycles += 1
             preds = model.observe(now,rows) if consecutive>=3 else {}
@@ -823,7 +1085,7 @@ def main():
                           storage_limit_bytes=max_bytes, retention_days=days, poll_seconds=interval,
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
-                          settings_journal=journal_view,
+                          settings_journal=journal_view, energy_observation=energy_view,
                           thermal_shadow={"configured_rooms":len(profiles),"profile_ok":profile_ok,
                               "predictions":shadow_preds,"error":shadow_error,"control":False},
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
