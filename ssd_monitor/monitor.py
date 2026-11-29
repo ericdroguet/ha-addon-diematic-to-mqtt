@@ -7,7 +7,7 @@ import paho.mqtt.client as mqtt
 LOG = logging.getLogger("ssd")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 ROOT = "meylan/ssd"
-DEVICE = {"identifiers":["meylan_ssd_monitor"],"name":"Supervision SSD Meylan","manufacturer":"Meylan","model":"SSD monitor","sw_version":"0.1.1"}
+DEVICE = {"identifiers":["meylan_ssd_monitor"],"name":"Supervision SSD Meylan","manufacturer":"Meylan","model":"SSD monitor","sw_version":"0.1.2"}
 METRICS = {
     "disk": ("Disque détecté",None,None),
     "usb_speed": ("Débit USB négocié","Mbit/s",None),
@@ -68,19 +68,22 @@ def smart(name):
     unavailable={k:None for k in ("temperature","hours","wear","written","media_errors")}
     if not name: return dict(unavailable,smart_status="disque non identifié")
     # -a queries information only; no -t, -s, -X, or write operations.
-    for mode in ([],["-d","sntasmedia"],["-d","sntjmicron"],["-d","sntrealtek"]):
+    denied=False
+    for mode in ([],["-d","sat"]):
         try:
             p=subprocess.run(["smartctl","-a","-j",*mode,"/dev/"+name],capture_output=True,text=True,timeout=12)
             d=json.loads(p.stdout)
             if p.returncode & 3:
+                details=" ".join(str(m.get("string","")) for m in d.get("smartctl",{}).get("messages",[]))[:350]
+                LOG.info("SMART %s mode=%s code=%s diagnostic=%s",name,mode,p.returncode,details)
                 if "permitted" in p.stdout.lower() or "permission denied" in p.stdout.lower():
-                    return dict(unavailable,smart_status="accès matériel refusé")
+                    denied=True
                 continue
             values=parse_smart(d)
             if any(v is not None for k,v in values.items() if k!="smart_status") or values["smart_status"]!="non disponible":
                 return values
         except (OSError,ValueError,subprocess.TimeoutExpired): continue
-    return dict(unavailable,smart_status="SMART non accessible")
+    return dict(unavailable,smart_status="accès matériel refusé" if denied else "SMART non accessible")
 
 USB=re.compile(r"USB disconnect|reset (?:high|super|full)[- ]speed USB|device descriptor read|uas_eh_abort_handler",re.I)
 IO=re.compile(r"I/O error|EXT4-fs error|Buffer I/O error|blk_update_request|journal has aborted",re.I)
