@@ -397,5 +397,50 @@ class TestHistoricalReplay(unittest.TestCase):
         self.assertNotIn("sensor.test",rows[0][1])
         self.assertEqual(rows[1][1]["sensor.test"]["s"],10)
 
+
+class TestLongHorizon(unittest.TestCase):
+    def test_forecast_is_scored_only_after_horizon_and_then_trained(self):
+        m=app.LongHorizon()
+        eid="climate.test"
+        profiles={eid:{}}
+        start=1700000000
+        def step(i):
+            temp=20+i*.005
+            rows={eid:{"q":"ok","a":{"current_temperature":temp,"temperature":21}}}
+            return m.observe(start+i*60,rows,profiles,{eid:(temp,21,[1.,0.,0.,0.,0.,0.])})
+        with patch("app.thermal.thermal_features",return_value={}),patch("app.thermal.solar_context",return_value={}):
+            first=step(0)[eid]["horizons"]
+            self.assertEqual(first["1"]["prediction_c"],20)
+            for i in range(1,60):step(i)
+            self.assertEqual(m.summary()["1"]["evaluations"],0)
+            out=step(60)[eid]["horizons"]
+            self.assertEqual(out["1"]["samples"],1)
+            self.assertAlmostEqual(out["1"]["mae"],.3)
+            self.assertEqual(out["3"]["samples"],0)
+            for i in range(61,361):step(i)
+            self.assertGreater(m.summary()["3"]["evaluations"],0)
+            self.assertEqual(m.summary()["6"]["evaluations"],1)
+            self.assertGreater(m.summary()["1"]["evaluations"],m.summary()["1"]["nonoverlapping_room_windows"])
+            seed=app.seed_long(m.rooms)
+            self.assertGreaterEqual(seed[eid]["horizons"]["1"]["historical_n"],5)
+            self.assertEqual(seed[eid]["horizons"]["1"]["n"],0)
+    def test_data_gap_does_not_train_on_missing_interval(self):
+        m=app.LongHorizon()
+        eid="climate.test"
+        rows={eid:{"q":"ok","a":{"current_temperature":20.,"temperature":21}}}
+        with patch("app.thermal.thermal_features",return_value={}),patch("app.thermal.solar_context",return_value={}):
+            m.observe(1700000000,rows,{eid:{}},{eid:(20.,21,[1.,0.,0.,0.,0.,0.])})
+            m.observe(1700003600,rows,{eid:{}},{eid:(20.,21,[1.,0.,0.,0.,0.,0.])})
+        self.assertEqual(m.summary()["1"]["evaluations"],0)
+    def test_physical_setting_change_resets_old_forecasts(self):
+        m=app.LongHorizon()
+        eid="climate.test"
+        with patch("app.thermal.thermal_features",return_value={}),patch("app.thermal.solar_context",return_value={}):
+            for i in range(61):
+                rows={eid:{"q":"ok","a":{"current_temperature":20.,"temperature":21}},
+                      "sensor.zone_c_heating_slope":{"q":"ok","s":1.8 if i<30 else 1.6}}
+                m.observe(1700000000+i*60,rows,{eid:{}},{eid:(20.,21,[1.,0.,0.,0.,0.,0.])})
+        self.assertEqual(m.summary()["1"]["evaluations"],0)
+
 if __name__=="__main__":
     unittest.main()
