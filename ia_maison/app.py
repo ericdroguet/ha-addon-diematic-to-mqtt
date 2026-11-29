@@ -1068,11 +1068,206 @@ def replay_summary(model):
                  "baseline_mae":round(m["baseline_ae"]/m["n"],3)}
                  for k,m in model.rooms.items() if m["n"]}}
 
+
+# Direct long-horizon forecasts: only information available at issue time.
+# No recursive extrapolation, future temperatures, or assumed future actuator commands.
+LONG_HOURS=(1,3,6)
+LONG_WIDTH=19
+LONG_STRIDE=1800
+LONG_GAP=180
+LONG_LIMIT={1:3.,3:5.,6:8.}
+LONG_SETTINGS=("sensor.zone_c_heating_slope","sensor.boiler_max_temp",
+               "sensor.trial_valve_band","number.hot_water_temp_day","number.hot_water_temp_night")
+
+class LongHorizon:
+    """Per-room direct models, evaluated before updating on their actual outcomes.
+    Anchors every 30 min; overlapping windows are explicitly not independent trials.
+    Ordinary thermostat schedule changes are allowed; known physical setting changes
+    invalidate pending comparisons. Persist only learned weights and scores, not pending forecasts.
+    """
+    def __init__(self,saved=None):
+        self.rooms=saved if isinstance(saved,dict) else {}
+        self.pending={}
+        self.trends={}
+        self.last=None
+        self.settings={}
+        self.last_anchor=None
+    def reset_pending(self):
+        self.pending.clear()
+        self.trends.clear()
+        self.last_anchor=None
+        self.last=None
+    def observe(self,now,rows,profiles,base=None):
+        if self.last is not None and not 0<now-self.last<=LONG_GAP:
+            self.reset_pending()
+        self.last=now
+        settings={k:rows[k]["s"] for k in LONG_SETTINGS if k in rows and rows[k].get("q")=="ok"
+                  and number(rows[k].get("s")) is not None}
+        if any(k in self.settings and self.settings[k]!=v for k,v in settings.items()):
+            self.reset_pending()
+            self.last=now
+        self.settings.update(settings)
+        base=features(rows) if base is None else base
+        # Forecast issuance needs the thermal inputs; a later outcome needs only
+        # the measured room temperature, not future outdoor or pump observations.
+        adv=thermal.thermal_features(rows,base,profiles)
+        sun=thermal.solar_context(rows)
+        day_phase=2*math.pi*(now%86400)/86400
+        day=dt.datetime.fromtimestamp(now,dt.timezone.utc).weekday()
+        elev=sun.get("elevation")
+        cloud=sun.get("cloud_coverage")
+        sunlight=max(0.,math.sin(math.radians(elev)))*(1-cloud/100) if elev is not None and cloud is not None else 0.
+        sun_known=float(elev is not None and cloud is not None)
+        issue=self.last_anchor is None or now-self.last_anchor>=LONG_STRIDE-1
+        if issue:self.last_anchor=now
+        result={}
+        for eid,profile in profiles.items():
+            rr=rows.get(eid,{})
+            t=number(rr.get("a",{}).get("current_temperature"))
+            valid=rr.get("q")=="ok" and t is not None and 5<=t<=35
+            if not valid:
+                self.pending.pop(eid,None)
+                self.trends.pop(eid,None)
+                continue
+            trend=self.trends.setdefault(eid,[])
+            if trend and abs(t-trend[-1][1])>1.5:
+                self.pending.pop(eid,None)
+                trend.clear()
+            trend.append((now,t))
+            while len(trend)>1 and trend[1][0]<=now-1800:
+                trend.pop(0)
+            past=trend[0]
+            has_trend=1200<=now-past[0]<=2100
+            rate=max(-2.,min(2.,(t-past[1])*1800/(now-past[0])))/2 if has_trend else 0.
+            sig=thermal.signature(profile)
+            room=self.rooms.get(eid)
+            if not room or room.get("signature")!=sig:
+                room=self.rooms[eid]={"signature":sig,"horizons":{}}
+                self.pending.pop(eid,None)
+            pending=self.pending.setdefault(eid,[])
+            # Score predictions made strictly in the past, then train.  A current
+            # model prediction never overwrites an existing forecast at its origin.
+            remain=[]
+            for p in pending:
+                h=p["h"]
+                age=now-p["t"]
+                if age<h*3600:
+                    remain.append(p)
+                    continue
+                if age>h*3600+LONG_GAP: continue
+                m=room["horizons"][str(h)]
+                y=t-p["temp"]
+                if abs(y)>LONG_LIMIT[h]: continue
+                err=y-p["delta"]
+                m["n"]+=1
+                m["ae"]+=abs(err)
+                m["baseline_ae"]+=abs(y)
+                m["bias"]+=err
+                m["trend_ae"]+=abs(y-p["trend_delta"])
+                if p["target"] is not None:
+                    m["comfort_n"]+=1
+                    m["comfort_ae"]+=abs(max(0,p["target"]-t)-max(0,p["target"]-p["temp"]-p["delta"]))
+                # Non-overlapping origins separately quantify independent time windows
+                # within one room; not claimed to be independent weather trials.
+                if m["last_independent"] is None or p["t"]-m["last_independent"]>=h*3600:
+                    m["independent_n"]+=1
+                    m["independent_ae"]+=abs(err)
+                    m["independent_baseline_ae"]+=abs(y)
+                    m["last_independent"]=p["t"]
+                norm=.5+sum(z*z for z in p["x"])
+                m["w"]=[max(-8.,min(8.,w+.22*err*z/norm)) for w,z in zip(m["w"],p["x"])]
+            self.pending[eid]=remain
+            if eid not in base:
+                continue
+            bt,target,bx=base[eid]
+            if abs(bt-t)>.1:
+                continue
+            v=adv.get(eid)
+            # Optional physical terms have explicit availability flags. They never
+            # silently substitute a guessed measured solar gain or radiator output.
+            optional=[v[2][i] for i in (2,3,7,8,9)] if v else [0.]*5
+            x=list(bx)+[rate,float(has_trend),math.sin(day_phase),math.cos(day_phase),
+                        float(day>=5),sunlight,sun_known]+optional+[float(v is not None)]
+            if len(x)!=LONG_WIDTH: raise ValueError("long forecast feature width")
+            out={}
+            for h in LONG_HOURS:
+                key=str(h)
+                m=room["horizons"].setdefault(key,{"w":[0.]*LONG_WIDTH,"n":0,"ae":0.,"baseline_ae":0.,
+                    "trend_ae":0.,"bias":0.,"comfort_n":0,"comfort_ae":0.,
+                    "independent_n":0,"independent_ae":0.,"independent_baseline_ae":0.,"last_independent":None,
+                    "historical_n":0})
+                delta=max(-LONG_LIMIT[h],min(LONG_LIMIT[h],sum(w*z for w,z in zip(m["w"],x))))
+                trend_delta=max(-LONG_LIMIT[h],min(LONG_LIMIT[h],rate*4*h)) if has_trend else 0.
+                if issue:
+                    self.pending[eid].append({"h":h,"t":now,"temp":t,"target":target,"x":x,
+                                              "delta":delta,"trend_delta":trend_delta})
+                n=m["n"]; independent=m["independent_n"]
+                out[key]={"prediction_c":round(t+delta,2),"delta_c":round(delta,2),
+                          "samples":n,"historical_samples":m.get("historical_n",0),
+                          "mae":round(m["ae"]/n,3) if n else None,
+                          "baseline_mae":round(m["baseline_ae"]/n,3) if n else None,
+                          "trend_baseline_mae":round(m["trend_ae"]/n,3) if n else None,
+                          "bias_actual_minus_predicted":round(m["bias"]/n,3) if n else None,
+                          "nonoverlapping_samples":independent,
+                          "nonoverlapping_mae":round(m["independent_ae"]/independent,3) if independent else None,
+                          "nonoverlapping_baseline_mae":round(m["independent_baseline_ae"]/independent,3) if independent else None,
+                          "trained":n+m.get("historical_n",0)>=5,"validated":False}
+            result[eid]={"temperature":round(t,2),"target_now":target,"horizons":out,
+                         "condition":"current observations and learned time patterns; not a future schedule or weather simulation"}
+        return result
+
+    def summary(self):
+        out={}
+        for h in LONG_HOURS:
+            ms=[r["horizons"][str(h)] for r in self.rooms.values() if str(h) in r["horizons"]]
+            n=sum(m["n"] for m in ms)
+            independent=sum(m["independent_n"] for m in ms)
+            out[str(h)]={"evaluations":n,"nonoverlapping_room_windows":independent,
+                        "rooms_scored":sum(m["n"]>0 for m in ms),
+                        "rooms_better_than_constant":sum(m["n"]>0 and m["ae"]<m["baseline_ae"] for m in ms),
+                        "mae":round(sum(m["ae"] for m in ms)/n,3) if n else None,
+                        "baseline_mae":round(sum(m["baseline_ae"] for m in ms)/n,3) if n else None,
+                        "trend_baseline_mae":round(sum(m["trend_ae"] for m in ms)/n,3) if n else None,
+                        "nonoverlapping_mae":round(sum(m["independent_ae"] for m in ms)/independent,3) if independent else None,
+                        "nonoverlapping_baseline_mae":round(sum(m["independent_baseline_ae"] for m in ms)/independent,3) if independent else None}
+        return out
+
+def seed_long(rooms):
+    # Historical weights carry forward, historical prediction errors do not.
+    out={}
+    for eid,r in rooms.items():
+        hs={}
+        for h,m in r["horizons"].items():
+            if h not in ("1","3","6") or len(m.get("w",[]))!=LONG_WIDTH or m["n"]<5:continue
+            hs[h]={"w":list(m["w"]),"historical_n":m["n"],"n":0,"ae":0.,"baseline_ae":0.,
+                   "trend_ae":0.,"bias":0.,"comfort_n":0,"comfort_ae":0.,
+                   "independent_n":0,"independent_ae":0.,"independent_baseline_ae":0.,"last_independent":None}
+        if hs:out[eid]={"signature":r["signature"],"horizons":hs}
+    return out
+
+def load_long_live(root):
+    path=root/"long_horizon_live.json"
+    try:
+        d=json.loads(path.read_text())
+        if d.get("schema")==1 and d.get("models"):
+            return {k:LongHorizon(v) for k,v in d["models"].items()}
+    except (OSError,ValueError,TypeError,KeyError):pass
+    try:
+        d=json.loads((root/"history_replay.json").read_text())
+        models={k:LongHorizon(seed_long(v["long_horizon"])) for k,v in d["models"].items()
+                if k in ("archive_inferred","recorder_inferred") and "long_horizon" in v}
+        models["live_only"]=LongHorizon()
+        return models
+    except (OSError,ValueError,TypeError,KeyError):
+        return {"live_only":LongHorizon()}
+
+
 class ReplayCandidate:
     def __init__(self,profiles):
         self.base=Learner()
         self.thermal=thermal.Shadow()
         self.solar=thermal.Shadow()
+        self.long_horizon=LongHorizon()
         self.profiles=profiles
         self.base_profiles={k:{a:b for a,b in p.items() if a not in ("solar_surfaces","solar_cover_memory")} for k,p in profiles.items()}
         self.solar_profiles={k:p for k,p in profiles.items() if p.get("solar_surfaces")}
@@ -1098,13 +1293,16 @@ class ReplayCandidate:
         f=features(rows)
         q=self.thermal.observe(t,rows,f,self.base_profiles,p)
         self.solar.observe(t,rows,f,self.solar_profiles,q)
+        self.long_horizon.observe(t,rows,self.profiles,f)
     def report(self):
         return {"snapshots":self.samples,"inferred_snapshots":self.inferred,
                 "first":dt.datetime.fromtimestamp(self.first,dt.timezone.utc).isoformat() if self.first is not None else None,
                 "last":dt.datetime.fromtimestamp(self.last,dt.timezone.utc).isoformat() if self.last is not None else None,
-                "base":replay_summary(self.base),"thermal":replay_summary(self.thermal),"solar":replay_summary(self.solar)}
+                "base":replay_summary(self.base),"thermal":replay_summary(self.thermal),"solar":replay_summary(self.solar),
+                "long_horizon":self.long_horizon.summary()}
     def weights(self):
-        return {"base":self.base.rooms,"thermal":self.thermal.rooms,"solar":self.solar.rooms}
+        return {"base":self.base.rooms,"thermal":self.thermal.rooms,"solar":self.solar.rooms,
+                "long_horizon":self.long_horizon.rooms}
 
 def replay_entity_ids(profiles):
     ids=set(REPLAY_CORE)|set(WATCH_SETTINGS)|{DIEMATIC_PROOF,"sun.sun","weather.forecast_maison"}
@@ -1517,6 +1715,8 @@ def main():
     replay_thread=threading.Thread(target=historical_worker,args=(DATA,(PROFILES or {}).get("rooms",{}),time.time()),daemon=True)
     replay_thread.start()
     replay_validators=None
+    long_live=None
+    last_long_save=0
     last_prune = 0
     last_save = 0
     last_shadow_save = 0
@@ -1623,6 +1823,21 @@ def main():
                             "predictions":p,"validated":False}
                 except Exception as exc:
                     LOG.warning("Evaluation du rejeu: %s",type(exc).__name__)
+            long_view={"status":"historical_training","control":False,"horizons_hours":list(LONG_HOURS)}
+            try:
+                if long_live is None and not replay_thread.is_alive():
+                    long_live=load_long_live(DATA)
+                if long_live is not None and consecutive>=3 and profile_ok:
+                    long_view={"status":"live_evaluation","control":False,"horizons_hours":list(LONG_HOURS),"models":{}}
+                    for k,ml in long_live.items():
+                        lp=ml.observe(now,rows,profiles)
+                        long_view["models"][k]={"predictions":lp,"scores":ml.summary()}
+                    if now-last_long_save>=300:
+                        atomic_json(DATA/"long_horizon_live.json",{"schema":1,"models":{k:m.rooms for k,m in long_live.items()}})
+                        last_long_save=now
+            except Exception as exc:
+                long_view={"status":"error","error":type(exc).__name__,"control":False}
+                LOG.warning("Previsions multi-horizons: %s",type(exc).__name__)
             q={}
             for r in rows.values():
                 q[r["q"]]=q.get(r["q"],0)+1
@@ -1635,7 +1850,7 @@ def main():
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
                           settings_journal=journal_view, energy_observation=energy_view, experiments=experiment, diagnostics=diagnostics,
-                          historical_live_validation=replay_live,
+                          historical_live_validation=replay_live,long_horizon=long_view,
                           diematic_freshness={"status":rows.get(DIEMATIC_PROOF,{}).get("proof_status","missing"),
                               "proof_age_seconds":round(now-rows[DIEMATIC_PROOF]["s"],1) if number(rows.get(DIEMATIC_PROOF,{}).get("s")) is not None else None,
                               "confirmed_count":sum(r.get("freshness_source")=="modbus_confirmed" for r in rows.values()),
@@ -1656,6 +1871,7 @@ def main():
             solar_model.reset_pending()
             update_status(phase="degrade", room_predictions={}, consecutive=0,
                           experiments={"stage":"data_error","control":False}, diagnostics={"status":"data_error","control":False},
+                          long_horizon={"status":"data_error","control":False},
                           last_error=type(exc).__name__, session_failures=failures)
             LOG.warning("Observation interrompue: %s",type(exc).__name__)
         time.sleep(max(interval-(time.monotonic()-start),10))
