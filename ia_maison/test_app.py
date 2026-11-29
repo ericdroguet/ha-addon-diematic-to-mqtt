@@ -361,5 +361,41 @@ class TestSourceFreshness(unittest.TestCase):
         self.assertEqual(rows["binary_sensor.zone_c_pump"]["age"],20)
         self.assertEqual(rows["binary_sensor.zone_c_pump"]["reported_age"],7200)
 
+
+class TestHistoricalReplay(unittest.TestCase):
+    def test_historical_inference_is_separate_and_never_overrides_invalid(self):
+        rows={"sensor.ext_temp":{"q":"ok","s":4.6,"age":20},
+              "sensor.boiler_temp":{"q":"ok","s":65,"age":10},
+              "sensor.zone_c_departure_temp":{"q":"ok","s":52,"age":20},
+              "binary_sensor.zone_c_pump":{"q":"ok","s":"on","age":10800},
+              "binary_sensor.hot_water_pump":{"q":"unavailable","s":None,"age":10800}}
+        strict,flag=app.replay_input(rows,1700000000,False)
+        self.assertFalse(flag)
+        self.assertEqual(strict["binary_sensor.zone_c_pump"]["q"],"old_report")
+        inferred,flag=app.replay_input(rows,1700000000,True)
+        self.assertTrue(flag)
+        self.assertEqual(inferred["binary_sensor.zone_c_pump"]["age"],0)
+        self.assertEqual(rows["binary_sensor.zone_c_pump"]["age"],10800)
+        self.assertEqual(inferred["binary_sensor.hot_water_pump"]["q"],"unavailable")
+        rows[app.DIEMATIC_PROOF]={"q":"unavailable"}
+        out,flag=app.replay_input(rows,1700000000,True)
+        self.assertFalse(flag)
+        self.assertEqual(out["binary_sensor.zone_c_pump"]["age"],10800)
+    def test_replay_chronology(self):
+        c=app.ReplayCandidate({})
+        c.observe(1700000000,{},False)
+        c.observe(1699999999,{},False)
+        c.observe(1700000000,{},False)
+        c.observe(1700000060,{},False)
+        self.assertEqual(c.report()["snapshots"],2)
+        self.assertEqual(c.report()["base"]["evaluations"],0)
+    def test_history_no_future_interpolation(self):
+        t=1700000040
+        stamp=app.dt.datetime.fromtimestamp(t+120,app.dt.timezone.utc).isoformat()
+        events=[(t+120,{"entity_id":"sensor.test","state":"10","attributes":{},"last_updated":stamp})]
+        rows=list(app.history_snapshots(events,t,t+360))
+        self.assertNotIn("sensor.test",rows[0][1])
+        self.assertEqual(rows[1][1]["sensor.test"]["s"],10)
+
 if __name__=="__main__":
     unittest.main()
