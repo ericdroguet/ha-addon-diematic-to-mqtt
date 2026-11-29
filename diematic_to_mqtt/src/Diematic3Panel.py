@@ -54,13 +54,13 @@ class Diematic3Panel(Diematic):
 	def refreshRegisters(self):
 		#update registers 1->63
 		reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,1,63);
-		if (reg is not None):
+		if (reg is not None and all(i in reg for i in range(1,64))):
 			self.registers.update(reg);
 		else:
 			return(False);
 		#update registers 64->127
 		reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,64,64);
-		if (reg is not None):
+		if (reg is not None and all(i in reg for i in range(64,128))):
 			self.registers.update(reg);
 		else:
 			return(False);
@@ -81,13 +81,13 @@ class Diematic3Panel(Diematic):
 			
 		#update registers 384->447
 		reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,384,64);
-		if (reg is not None):
+		if (reg is not None and all(i in reg for i in range(384,448))):
 			self.registers.update(reg);
 		else:
 			return(False);
 		#update registers 448->470
 		reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,448,23);	
-		if (reg is not None):
+		if (reg is not None and all(i in reg for i in range(448,471))):
 			self.registers.update(reg);
 		else:
 			return(False);
