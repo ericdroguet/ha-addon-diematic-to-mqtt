@@ -64,6 +64,51 @@ def scalar(v):
         return v.lower()
     return None
 
+
+# Source-specific freshness: unchanged MQTT states remain valid if an actual
+# complete Modbus read confirms them. Keep original HA report age for audit.
+DIEMATIC_PROOF = "sensor.diematic_read_confirmation"
+DIEMATIC_KEYS = {
+    "sensor."+k:k for k in ("ext_temp","boiler_temp","zone_c_departure_temp",
+                             "hot_water_temp","zone_c_target_temp")
+}
+DIEMATIC_KEYS.update({"binary_sensor."+k:k for k in ("hot_water_pump","zone_c_pump",
+    "burner_stage1_command","burner_stage2_command","zone_c_valve_open_command","zone_c_valve_close_command")})
+PROOF_MAX_AGE=180
+
+def confirm_diematic(rows, now):
+    proof=rows.get(DIEMATIC_PROOF)
+    if proof is None:
+        return {"status":"not_available","confirmed":0}
+    stamp=number(proof.get("s"))
+    attrs=proof.get("a",{})
+    attr_stamp=number(attrs.get("read_at"))
+    age=now-stamp if stamp is not None else None
+    live=proof.get("q")=="ok" and age is not None and -5<=age<=PROOF_MAX_AGE and stamp==attr_stamp
+    count=0
+    for eid,key in DIEMATIC_KEYS.items():
+        row=rows.get(eid)
+        if row is None or row.get("q")!="ok":
+            continue
+        reported=row.get("age")
+        row["reported_age"]=reported
+        val=attrs.get(key)
+        if live and val is not None:
+            # The timestamp/value pair proves a matching stable state.
+            # A newer valid HA report can precede the next minute proof.
+            if row["s"]==val:
+                row["age"]=round(max(0,age),1)
+                row["freshness_source"]="modbus_confirmed"
+                count+=1
+                continue
+            if reported is not None and -5<=reported<=min(PROOF_MAX_AGE,age+2):
+                row["freshness_source"]="newer_ha_report"
+                continue
+        row["q"]="old_report" if not live else "unconfirmed"
+        row["freshness_source"]="modbus_unconfirmed"
+    return {"status":"live" if live else "stale_or_invalid","confirmed":count,
+            "proof_age_seconds":round(age,1) if age is not None else None}
+
 def clean(raw, now):
     out = {}
     for r in raw:
@@ -88,6 +133,11 @@ def clean(raw, now):
                     val = scalar(v)
                     if val is not None:
                         attrs[k] = val
+        if eid == DIEMATIC_PROOF:
+            for k in ("read_at",*DIEMATIC_KEYS.values()):
+                v=scalar(a.get(k))
+                if v is not None:
+                    attrs[k]=v
         report = timestamp(r.get("last_reported") or r.get("last_updated"))
         age = round(now - report, 1) if report is not None else None
         quality = "ok"
@@ -100,6 +150,7 @@ def clean(raw, now):
         elif state is None and not attrs:
             quality = "unsupported_state"
         out[eid] = {"s": state, "a": attrs, "age": age, "q": quality}
+    confirm_diematic(out,now)
     return out
 
 def read_states():
@@ -1341,6 +1392,10 @@ def main():
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
                           settings_journal=journal_view, energy_observation=energy_view, experiments=experiment, diagnostics=diagnostics,
+                          diematic_freshness={"status":rows.get(DIEMATIC_PROOF,{}).get("q","missing"),
+                              "proof_age_seconds":round(now-rows[DIEMATIC_PROOF]["s"],1) if number(rows.get(DIEMATIC_PROOF,{}).get("s")) is not None else None,
+                              "confirmed_count":sum(r.get("freshness_source")=="modbus_confirmed" for r in rows.values()),
+                              "entities":{eid:{k:rows[eid].get(k) for k in ("s","q","age","reported_age","freshness_source")} for eid in DIEMATIC_KEYS if eid in rows}},
                           thermal_shadow={"configured_rooms":len(profiles),"profile_ok":profile_ok,
                               "predictions":shadow_preds,"error":shadow_error,"control":False},
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
