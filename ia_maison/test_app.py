@@ -295,5 +295,35 @@ class TestExperimentAdviser(unittest.TestCase):
         self.assertEqual(out["pairs"][0]["status"],"comfort_gate_failed")
 
 
+
+class TestAutonomousDiagnosis(unittest.TestCase):
+    def test_evidence_and_missing_data(self):
+        from types import SimpleNamespace
+        start=1700000000
+        seq=[]
+        def add(n,x,rate,pump,electric):
+            for i in range(n):
+                seq.append({"t":start+len(seq)*60,"ecs":x+i*rate/60,
+                            "ecs_pump":pump,"ecs_electric_on":electric,
+                            "ecs_watts":2400 if electric else 0,"burner1":0})
+        add(26,35,20,1,0)
+        add(31,48,3,1,0)
+        add(30,50,8,0,1)
+        now=seq[-1]["t"]
+        j=SimpleNamespace(error=None,data={"samples":seq})
+        d=app.diagnostic_view(j,now,{}, {}, {})
+        self.assertFalse(d["control"])
+        self.assertIn("ecs_transfer_slowdown",[f["id"] for f in d["findings"]])
+        self.assertIn("advanced_model_inputs",[f["id"] for f in d["findings"]])
+        self.assertAlmostEqual(d["ecs_rates"]["primary_35_45"]["c_per_hour"],20)
+        self.assertAlmostEqual(d["ecs_rates"]["primary_48_50"]["c_per_hour"],3)
+        self.assertAlmostEqual(d["ecs_rates"]["electric_50_55"]["c_per_hour"],8)
+    def test_no_inference_from_empty_journal(self):
+        from types import SimpleNamespace
+        d=app.diagnostic_view(SimpleNamespace(error=None,data={"samples":[]}),1700000000,{}, {}, {})
+        self.assertIsNone(d["ecs_rates"]["primary_35_45"]["c_per_hour"])
+        self.assertNotIn("ecs_transfer_slowdown",[f["id"] for f in d["findings"]])
+        self.assertFalse(d["control"])
+
 if __name__=="__main__":
     unittest.main()
