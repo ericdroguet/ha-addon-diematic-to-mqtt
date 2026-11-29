@@ -24,6 +24,7 @@ class Diematic3Panel(Diematic):
 		#state machine initialisation
 		self.busStatus=DDModBusStatus.INIT;
 		self.advanced_probe = AdvancedProbe()
+		self.last_complete_read_at = None
 		
 		super().__init__(ip,port,regulatorAddress,0,boilerTimezone,syncTime)
 
@@ -106,6 +107,7 @@ class Diematic3Panel(Diematic):
 		#		regLine='';
 
 		#print('==========================================')
+		self.last_complete_read_at = time.time()
 		return(True);
 
 
