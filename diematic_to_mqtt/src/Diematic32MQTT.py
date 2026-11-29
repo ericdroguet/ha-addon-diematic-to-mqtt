@@ -14,6 +14,7 @@ import time,datetime
 
 ONLINE = 'Online'
 OFFLINE = 'Offline'
+TELEMETRY_HEARTBEAT_SECONDS = 60
 
 class MessageBuffer:
 	def __init__(self,mqtt):
@@ -28,10 +29,13 @@ class MessageBuffer:
 		self.buffer=dict();
 		
 	#update or create a message in the buffer
-	def update(self,topic,value):
-		#if the topic is not in buffer
-		if ((topic not in self.buffer) or (self.buffer[topic]['value']!=value)):
-			self.buffer[topic]={'value':value,'update':True};
+	def update(self,topic,value,heartbeat=False):
+		# Only a fresh, successful Modbus callback may request a heartbeat.
+		entry=self.buffer.get(topic)
+		if entry is None or entry['value']!=value:
+			self.buffer[topic]={'value':value,'update':True,'last_sent':None}
+		elif heartbeat and value!='' and (entry['last_sent'] is None or time.monotonic()-entry['last_sent']>=TELEMETRY_HEARTBEAT_SECONDS):
+			entry['update']=True
 			
 	#publish buffer content to MQTT broker	
 	def send(self):
@@ -42,13 +46,15 @@ class MessageBuffer:
 				if self.buffer[topic]['update']:
 					#send message without trailing / on topic
 					if (topic!=''):
-						self.mqtt.publish(mqttTopicPrefix+'/'+topic,self.buffer[topic]['value'],1,True);
+						info=self.mqtt.publish(mqttTopicPrefix+'/'+topic,self.buffer[topic]['value'],1,True);
 						self.logger.debug('Publish :'+mqttTopicPrefix+'/'+topic+' '+self.buffer[topic]['value'])
 					else:
-						self.mqtt.publish(mqttTopicPrefix,self.buffer[topic]['value'],1,True);
+						info=self.mqtt.publish(mqttTopicPrefix,self.buffer[topic]['value'],1,True);
 						self.logger.debug('Publish :'+mqttTopicPrefix+' '+self.buffer[topic]['value'])
 					#set the flag to False
-					self.buffer[topic]['update']=False;
+					if info.rc == mqtt.MQTT_ERR_SUCCESS:
+						self.buffer[topic]['last_sent']=time.monotonic()
+						self.buffer[topic]['update']=False;
 		#if broker not connected
 		else:
 			logger.error("Not connected to broker, can't publish messages");
@@ -66,13 +72,13 @@ def diematicPublish(self):
 	buffer.update('lastTimeSync',self.lastTimeSync.isoformat() if self.lastTimeSync is not None else '');
 	buffer.update('type',intValue(self.type));
 	buffer.update('ctrl',intValue(self.release));
-	buffer.update('ext/temp',floatValue(self.extTemp));
-	buffer.update('temp',floatValue(self.temp));
-	buffer.update('targetTemp',floatValue(self.targetTemp));
-	buffer.update('returnTemp',floatValue(self.returnTemp));
+	buffer.update('ext/temp',floatValue(self.extTemp),heartbeat=self.availability);
+	buffer.update('temp',floatValue(self.temp),heartbeat=self.availability);
+	buffer.update('targetTemp',floatValue(self.targetTemp),heartbeat=self.availability);
+	buffer.update('returnTemp',floatValue(self.returnTemp),heartbeat=self.availability);
 	buffer.update('waterPressure',floatValue(self.waterPressure));
 	buffer.update('power',intValue(self.burnerPower));
-	buffer.update('smokeTemp',floatValue(self.smokeTemp));
+	buffer.update('smokeTemp',floatValue(self.smokeTemp),heartbeat=self.availability);
 	buffer.update('ionizationCurrent',floatValue(self.ionizationCurrent));
 	buffer.update('fanSpeed',intValue(self.fanSpeed));
 	buffer.update('burnerStatus',intValue(self.burnerStatus));
@@ -87,34 +93,34 @@ def diematicPublish(self):
 	buffer.update('fuel/estimatedTotalLiters',f'{self.fuelEstimatedLiters:.1f}' if self.fuelEstimatedLiters is not None else '');
 
 	#hotwater
-	buffer.update('hotWater/pump',intValue(self.hotWaterPump));
-	buffer.update('hotWater/temp',floatValue(self.hotWaterTemp));
+	buffer.update('hotWater/pump',intValue(self.hotWaterPump),heartbeat=self.availability);
+	buffer.update('hotWater/temp',floatValue(self.hotWaterTemp),heartbeat=self.availability);
 	buffer.update('hotWater/mode',self.hotWaterMode if self.hotWaterMode is not None else '');
 	buffer.update('hotWater/dayTemp',floatValue(self.hotWaterDayTargetTemp));
 	buffer.update('hotWater/nightTemp',floatValue(self.hotWaterNightTargetTemp));
 	
 	#area A
-	buffer.update('zoneA/temp',floatValue(self.zoneATemp));
+	buffer.update('zoneA/temp',floatValue(self.zoneATemp),heartbeat=self.availability);
 	buffer.update('zoneA/mode',self.zoneAMode if self.zoneAMode is not None else '');
-	buffer.update('zoneA/pump',intValue(self.zoneAPump));
+	buffer.update('zoneA/pump',intValue(self.zoneAPump),heartbeat=self.availability);
 	buffer.update('zoneA/dayTemp',floatValue(self.zoneADayTargetTemp));
 	buffer.update('zoneA/nightTemp',floatValue(self.zoneANightTargetTemp));
 	buffer.update('zoneA/antiiceTemp',floatValue(self.zoneAAntiiceTargetTemp));
 
 	#area B
-	buffer.update('zoneB/temp',floatValue(self.zoneBTemp));
+	buffer.update('zoneB/temp',floatValue(self.zoneBTemp),heartbeat=self.availability);
 	buffer.update('zoneB/mode',self.zoneBMode if self.zoneBMode is not None else '');
-	buffer.update('zoneB/pump',intValue(self.zoneBPump));
+	buffer.update('zoneB/pump',intValue(self.zoneBPump),heartbeat=self.availability);
 	buffer.update('zoneB/dayTemp',floatValue(self.zoneBDayTargetTemp));
 	buffer.update('zoneB/nightTemp',floatValue(self.zoneBNightTargetTemp));
 	buffer.update('zoneB/antiiceTemp',floatValue(self.zoneBAntiiceTargetTemp));
 
 	#area C
-	buffer.update('zoneC/temp',floatValue(self.zoneCTemp));
+	buffer.update('zoneC/temp',floatValue(self.zoneCTemp),heartbeat=self.availability);
 	buffer.update('zoneC/mode',self.zoneCMode if self.zoneCMode is not None else '');
-	buffer.update('zoneC/pump',intValue(self.zoneCPump));
-	buffer.update('zoneC/targetTemp',floatValue(self.zoneCTargetTemp));
-	buffer.update('zoneC/departureTemp',floatValue(self.zoneCDepartureTemp));
+	buffer.update('zoneC/pump',intValue(self.zoneCPump),heartbeat=self.availability);
+	buffer.update('zoneC/targetTemp',floatValue(self.zoneCTargetTemp),heartbeat=self.availability);
+	buffer.update('zoneC/departureTemp',floatValue(self.zoneCDepartureTemp),heartbeat=self.availability);
 	buffer.update('zoneC/dayTemp',floatValue(self.zoneCDayTargetTemp));
 	buffer.update('zoneC/nightTemp',floatValue(self.zoneCNightTargetTemp));
 	buffer.update('zoneC/antiiceTemp',floatValue(self.zoneCAntiiceTargetTemp));
