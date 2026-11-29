@@ -325,5 +325,41 @@ class TestAutonomousDiagnosis(unittest.TestCase):
         self.assertNotIn("ecs_transfer_slowdown",[f["id"] for f in d["findings"]])
         self.assertFalse(d["control"])
 
+
+class TestSourceFreshness(unittest.TestCase):
+    def test_stable_pump_and_temperature(self):
+        now=1700000000
+        rows={app.DIEMATIC_PROOF:{"q":"ok","s":now-20,"a":{"read_at":now-20,"zone_c_pump":"on","ext_temp":4.6}},
+              "binary_sensor.zone_c_pump":{"q":"ok","s":"on","age":10800},
+              "sensor.ext_temp":{"q":"ok","s":4.6,"age":7200}}
+        self.assertEqual(app.confirm_diematic(rows,now)["confirmed"],2)
+        self.assertEqual(rows["binary_sensor.zone_c_pump"]["reported_age"],10800)
+        self.assertEqual(rows["binary_sensor.zone_c_pump"]["age"],20)
+        self.assertEqual(app.value(rows,"sensor.ext_temp",-40,55,1800),4.6)
+        self.assertIsNotNone(app.thermal.fresh(rows,"binary_sensor.zone_c_pump",1800))
+    def test_old_or_conflicting_proof(self):
+        now=1700000000
+        for stamp,val,quality,report in ((now-181,"on","ok",5),(now-20,"off","ok",5000),(now-20,"on","unavailable",5)):
+            rows={app.DIEMATIC_PROOF:{"q":quality,"s":stamp,"a":{"read_at":stamp,"zone_c_pump":val}},
+                  "binary_sensor.zone_c_pump":{"q":"ok","s":"on","age":report}}
+            app.confirm_diematic(rows,now)
+            self.assertIsNone(app.journal_flag(rows,"binary_sensor.zone_c_pump"))
+    def test_newer_transition(self):
+        now=1700000000
+        rows={app.DIEMATIC_PROOF:{"q":"ok","s":now-40,"a":{"read_at":now-40,"zone_c_pump":"on"}},
+              "binary_sensor.zone_c_pump":{"q":"ok","s":"off","age":3}}
+        app.confirm_diematic(rows,now)
+        self.assertEqual(app.journal_flag(rows,"binary_sensor.zone_c_pump"),0)
+        self.assertEqual(rows["binary_sensor.zone_c_pump"]["age"],3)
+    def test_clean_imports_numeric_proof_attributes(self):
+        now=1700000000
+        stamp=app.dt.datetime.fromtimestamp(now-20,app.dt.timezone.utc).isoformat()
+        old=app.dt.datetime.fromtimestamp(now-7200,app.dt.timezone.utc).isoformat()
+        rows=app.clean([{"entity_id":app.DIEMATIC_PROOF,"state":str(now-20),"last_reported":stamp,
+                         "attributes":{"read_at":now-20,"zone_c_pump":"on"}},
+                        {"entity_id":"binary_sensor.zone_c_pump","state":"on","last_reported":old,"attributes":{}}],now)
+        self.assertEqual(rows["binary_sensor.zone_c_pump"]["age"],20)
+        self.assertEqual(rows["binary_sensor.zone_c_pump"]["reported_age"],7200)
+
 if __name__=="__main__":
     unittest.main()
