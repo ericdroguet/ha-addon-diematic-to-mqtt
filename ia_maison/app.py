@@ -1027,6 +1027,234 @@ def diagnostic_view(journal, now, rows, predictions, shadow_preds):
     return result
 
 
+
+# Historical learning is an isolated candidate, never a replacement of live models.
+REPLAY_DAYS=14
+REPLAY_BYTES=128*1024**2
+REPLAY_LIMIT=20000
+REPLAY_CORE=("sensor.ext_temp","sensor.zone_c_departure_temp","sensor.boiler_temp",
+             "binary_sensor.zone_c_pump","binary_sensor.hot_water_pump")
+def replay_input(rows,now,allow_inferred):
+    # Do not alter original archive records, or override an explicit invalid proof.
+    out=dict(rows)
+    if DIEMATIC_PROOF in rows:
+        return out,False
+    # Before the new heartbeat, a recently changing sibling is circumstantial
+    # evidence of a live shared Modbus link, not proof of every stable value.
+    # Keep these candidates separate and test against subsequent confirmed data.
+    recent=sum(value(rows,k,-40,120,300) is not None for k in
+               ("sensor.zone_c_departure_temp","sensor.boiler_temp","sensor.ext_temp"))
+    inferred=False
+    for k in REPLAY_CORE:
+        r=rows.get(k)
+        if not r or r.get("q")!="ok":
+            continue
+        age=number(r.get("age"))
+        if age is None or age< -5 or age>1800:
+            rr=dict(r)
+            if allow_inferred and recent>=2 and age is not None and 0<=age<=86400:
+                rr["age"]=0
+                rr["freshness_source"]="historical_corroboration_not_proof"
+                inferred=True
+            else:
+                rr["q"]="old_report"
+            out[k]=rr
+    return out,inferred
+
+def replay_summary(model):
+    return {"evaluations":sum(m["n"] for m in model.rooms.values()),
+            "rooms":sum(m["n"]>0 for m in model.rooms.values()),
+            "room_scores":{k:{"n":m["n"],"mae":round(m["ae"]/m["n"],3),
+                 "baseline_mae":round(m["baseline_ae"]/m["n"],3)}
+                 for k,m in model.rooms.items() if m["n"]}}
+
+class ReplayCandidate:
+    def __init__(self,profiles):
+        self.base=Learner()
+        self.thermal=thermal.Shadow()
+        self.solar=thermal.Shadow()
+        self.profiles=profiles
+        self.base_profiles={k:{a:b for a,b in p.items() if a not in ("solar_surfaces","solar_cover_memory")} for k,p in profiles.items()}
+        self.solar_profiles={k:p for k,p in profiles.items() if p.get("solar_surfaces")}
+        self.first=None
+        self.last=None
+        self.samples=0
+        self.inferred=0
+        self.settings=None
+    def observe(self,t,rows,allow_inferred):
+        if self.last is not None and t<=self.last:
+            return
+        rows,inferred=replay_input(rows,t,allow_inferred)
+        settings=tuple(rows.get(k,{}).get("s") for k in WATCH_SETTINGS)
+        if self.settings!=settings:
+            for m in (self.base,self.thermal,self.solar):
+                m.reset_pending()
+        self.settings=settings
+        self.first=t if self.first is None else self.first
+        self.last=t
+        self.samples+=1
+        self.inferred+=int(inferred)
+        p=self.base.observe(t,rows)
+        f=features(rows)
+        q=self.thermal.observe(t,rows,f,self.base_profiles,p)
+        self.solar.observe(t,rows,f,self.solar_profiles,q)
+    def report(self):
+        return {"snapshots":self.samples,"inferred_snapshots":self.inferred,
+                "first":dt.datetime.fromtimestamp(self.first,dt.timezone.utc).isoformat() if self.first is not None else None,
+                "last":dt.datetime.fromtimestamp(self.last,dt.timezone.utc).isoformat() if self.last is not None else None,
+                "base":replay_summary(self.base),"thermal":replay_summary(self.thermal),"solar":replay_summary(self.solar)}
+    def weights(self):
+        return {"base":self.base.rooms,"thermal":self.thermal.rooms,"solar":self.solar.rooms}
+
+def replay_entity_ids(profiles):
+    ids=set(REPLAY_CORE)|set(WATCH_SETTINGS)|{DIEMATIC_PROOF,"sun.sun","weather.forecast_maison"}
+    for room,p in profiles.items():
+        ids.add(room)
+        for field in ("neighbors","air_conditioners","covers","solar_cover_memory"):
+            ids.update(p.get(field,[]))
+        if p.get("attic"): ids.add(p["attic"])
+        for surf in p.get("solar_surfaces",[]):
+            if surf.get("cover"): ids.add(surf["cover"])
+    return sorted(ids)
+
+def history_batch(start,end,ids):
+    # Query only the local HA recorder; no direct integration or external calls.
+    from urllib.parse import urlencode,quote
+    a=dt.datetime.fromtimestamp(start,dt.timezone.utc).isoformat()
+    b=dt.datetime.fromtimestamp(end,dt.timezone.utc).isoformat()
+    url="http://supervisor/core/api/history/period/"+quote(a,safe="")+ "?" +urlencode({
+         "end_time":b,"filter_entity_id":",".join(ids)})
+    req=urllib.request.Request(url,headers={"Authorization":"Bearer "+os.environ["SUPERVISOR_TOKEN"]},method="GET")
+    with urllib.request.urlopen(req,timeout=35) as resp:
+        raw=resp.read(24*1024**2+1)
+    if len(raw)>24*1024**2:
+        raise ValueError("historical response exceeds budget")
+    data=json.loads(raw)
+    if not isinstance(data,list):
+        raise ValueError("historical response not a list")
+    events=[]
+    for group in data:
+        if not isinstance(group,list): continue
+        for event in group:
+            if not isinstance(event,dict) or event.get("entity_id") not in ids:
+                continue
+            t=timestamp(event.get("last_updated") or event.get("last_changed"))
+            if t is not None and t<end:
+                events.append((t,event))
+    events.sort(key=lambda x:x[0])
+    return events
+
+def history_snapshots(events,start,end):
+    # Reconstruct only forward from a past state, never interpolate future
+    # temperatures. Discard synthetic initial freshness at query boundaries.
+    latest={}
+    pos=0
+    for t in range(int(math.ceil(start/120)*120),int(end),120):
+        while pos<len(events) and events[pos][0]<=t:
+            stamp,event=events[pos]
+            if stamp<=start+1:
+                event=dict(event)
+                # HA may supply a state at the boundary with synthetic timestamp.
+                changed=timestamp(event.get("last_changed"))
+                old=min(stamp,changed) if changed is not None and changed<start-1 else start-1801
+                event["last_reported"]=dt.datetime.fromtimestamp(old,dt.timezone.utc).isoformat()
+            latest[event["entity_id"]]=event
+            pos+=1
+        yield t,clean(list(latest.values()),t)
+
+def historical_worker(root,profiles,cutoff):
+    candidates={k:ReplayCandidate(profiles) for k in ("archive_strict","archive_inferred","recorder_inferred")}
+    report={"status":"running","control":False,"sources":{},"archive_files":0,
+            "archive_errors":0,"recorder_days":0,"recorder_errors":0,"budget_limited":False,
+            "scope":"historical candidates only; inferred data unverified; live models unchanged",
+            "profile_assumption":"current room profiles applied retrospectively"}
+    try:
+        # Process closed hour files, chronological merge of boots within each hour.
+        closed=int(cutoff//3600)*3600
+        groups={}
+        budget=REPLAY_BYTES
+        for p in sorted(root.glob("obs-*.jsonl.gz"),reverse=True):
+            try:
+                hour=dt.datetime.strptime(p.name[4:15],"%Y%m%d-%H").replace(tzinfo=dt.timezone.utc).timestamp()
+                if not closed-REPLAY_DAYS*86400<=hour<closed: continue
+                size=p.stat().st_size
+                if size>budget:
+                    report["budget_limited"]=True
+                    break
+                budget-=size
+                groups.setdefault(hour,[]).append(p)
+            except (ValueError,OSError):
+                report["archive_errors"]+=1
+        ids=set(replay_entity_ids(profiles))
+        for hour,paths in sorted(groups.items()):
+            batch=[]
+            for p in paths:
+                try:
+                    with gzip.open(p,"rt",encoding="utf-8") as f:
+                        for line in f:
+                            row=json.loads(line)
+                            t=number(row.get("ts"))
+                            if t is not None and hour<=t<hour+3600 and isinstance(row.get("entities"),dict):
+                                batch.append((t,{k:v for k,v in row["entities"].items() if k in ids}))
+                    report["archive_files"]+=1
+                except (OSError,EOFError,ValueError,UnicodeError):
+                    report["archive_errors"]+=1
+            for t,rows in sorted(batch,key=lambda x:x[0]):
+                for key,allow in (("archive_strict",False),("archive_inferred",True)):
+                    candidates[key].observe(t,rows,allow)
+            if candidates["archive_strict"].samples>=REPLAY_LIMIT:
+                report["budget_limited"]=True
+                break
+            time.sleep(.03)
+        report["sources"]={k:v.report() for k,v in candidates.items()}
+        update_status(history_replay=dict(report))
+        # Recorder history only before earliest replayed archive, so no overlap
+        # with those snapshots. Bounded 24h batches and a separate candidate.
+        first=candidates["archive_strict"].first
+        end=int(first if first is not None else closed)
+        start=max(end-REPLAY_DAYS*86400,int(cutoff)-REPLAY_DAYS*86400)
+        for a in range(start,end,86400):
+            b=min(a+86400,end)
+            try:
+                events=history_batch(a,b,sorted(ids))
+                for t,rows in history_snapshots(events,a,b):
+                    candidates["recorder_inferred"].observe(t,rows,True)
+                report["recorder_days"]+=1
+            except Exception as exc:
+                report["recorder_errors"]+=1
+                report["last_recorder_error"]=type(exc).__name__
+                LOG.warning("Rejeu historique HA: %s",type(exc).__name__)
+            report["sources"]={k:v.report() for k,v in candidates.items()}
+            update_status(history_replay=dict(report))
+            time.sleep(.15)
+        report["status"]="complete" if not report["recorder_errors"] and not report["archive_errors"] and not report["budget_limited"] else "partial"
+        # Never replace existing model.json or thermal_shadow.json.
+        atomic_json(root/"history_replay.json",{"schema":1,"report":report,
+                    "models":{k:v.weights() for k,v in candidates.items()}})
+        LOG.info("Rejeu thermique: %s fichiers, %s lots HA, %s",report["archive_files"],report["recorder_days"],report["status"])
+    except Exception as exc:
+        report["status"]="error"
+        report["error"]=type(exc).__name__
+        LOG.warning("Rejeu thermique: %s",type(exc).__name__)
+    update_status(history_replay=dict(report))
+
+def load_replay_validators(root):
+    try:
+        data=json.loads((root/"history_replay.json").read_text())
+        if data.get("schema")!=1: return {}
+        validators={}
+        for key,group in data["models"].items():
+            trained=group["thermal"]
+            # Reuse weights, reset errors and counts for genuinely future scoring.
+            rooms={k:{"signature":m["signature"],"w":list(m["w"]),"n":0,"ae":0.,"baseline_ae":0.,
+                     "legacy_ae":0.,"paired_n":0,"paired_ae":0.}
+                   for k,m in trained.items() if m["n"]>=5 and len(m["w"])==thermal.N_FEATURES}
+            if rooms: validators[key]=thermal.Shadow(rooms)
+        return validators
+    except (OSError,ValueError,TypeError,KeyError):
+        return {}
+
+
 def update_status(**kwargs):
     with LOCK:
         STATUS.update(kwargs)
@@ -1286,6 +1514,9 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0",8099), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     LOG.info("Observation seule; aucun service HA ni API externe; intervalle=%ss",interval)
+    replay_thread=threading.Thread(target=historical_worker,args=(DATA,(PROFILES or {}).get("rooms",{}),time.time()),daemon=True)
+    replay_thread.start()
+    replay_validators=None
     last_prune = 0
     last_save = 0
     last_shadow_save = 0
@@ -1381,6 +1612,17 @@ def main():
                 except Exception as exc:
                     diagnostics={"status":"data_error","error":type(exc).__name__,"control":False}
                     LOG.warning("Diagnostic autonome: %s",type(exc).__name__)
+            if replay_validators is None and not replay_thread.is_alive():
+                replay_validators=load_replay_validators(DATA)
+            replay_live={}
+            if replay_validators and consecutive>=3 and profile_ok:
+                try:
+                    for key,validator in replay_validators.items():
+                        p=validator.observe(now,rows,features(rows),base_profiles,shadow_preds)
+                        replay_live[key]={"rooms":len(p),"paired_evaluations":sum(m["paired_n"] for m in validator.rooms.values()),
+                            "predictions":p,"validated":False}
+                except Exception as exc:
+                    LOG.warning("Evaluation du rejeu: %s",type(exc).__name__)
             q={}
             for r in rows.values():
                 q[r["q"]]=q.get(r["q"],0)+1
@@ -1393,6 +1635,7 @@ def main():
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
                           settings_journal=journal_view, energy_observation=energy_view, experiments=experiment, diagnostics=diagnostics,
+                          historical_live_validation=replay_live,
                           diematic_freshness={"status":rows.get(DIEMATIC_PROOF,{}).get("proof_status","missing"),
                               "proof_age_seconds":round(now-rows[DIEMATIC_PROOF]["s"],1) if number(rows.get(DIEMATIC_PROOF,{}).get("s")) is not None else None,
                               "confirmed_count":sum(r.get("freshness_source")=="modbus_confirmed" for r in rows.values()),
