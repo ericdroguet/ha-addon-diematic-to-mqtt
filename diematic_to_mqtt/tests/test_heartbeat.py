@@ -46,3 +46,22 @@ class TestHeartbeat(unittest.TestCase):
         with patch.object(bridge.time,'monotonic',return_value=120):
             self.buffer.send()
         self.assertEqual(len(self.messages),1)
+
+class TestReadConfirmation(unittest.TestCase):
+    def test_read_stamp_and_values(self):
+        import json
+        p=SimpleNamespace(availability=True,last_complete_read_at=1000,
+            registers={7:46,45:528,62:547,75:565,44:540,427:32,428:32},
+            extTemp=4.6,zoneCDepartureTemp=52.8,hotWaterTemp=54.7,
+            temp=56.5,zoneCTargetTemp=54.,zoneCPump=1)
+        d=json.loads(bridge.read_confirmation(p,1060))
+        self.assertEqual(d["read_at"],1000)
+        self.assertEqual(d["zone_c_pump"],"on")
+        self.assertEqual(d["hot_water_pump"],"on")
+        self.assertEqual(d["ext_temp"],4.6)
+        self.assertEqual(bridge.read_confirmation(p,1121),"")
+        p.availability=False
+        self.assertEqual(bridge.read_confirmation(p,1060),"")
+        p.availability=True
+        p.registers[427]=65535
+        self.assertNotIn("hot_water_pump",json.loads(bridge.read_confirmation(p,1060)))
