@@ -1,5 +1,5 @@
 name: "Supervision SSD - Meylan"
-version: "0.1.1"
+version: "0.1.2"
 slug: ssd_monitor
 description: "Supervision locale du disque Crucial, USB, SMART et journaux HAOS"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
@@ -17,6 +17,8 @@ services:
 udev: true
 journald: true
 full_access: true
+privileged:
+  - SYS_RAWIO
 options:
   smart_minutes: 15
 schema:
