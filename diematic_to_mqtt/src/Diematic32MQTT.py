@@ -63,11 +63,12 @@ class MessageBuffer:
 
 def read_confirmation(panel, now):
 	"""A successful complete Diematic3 refresh, never an availability heartbeat."""
-	if not panel.availability:
+	stamp=getattr(panel,'last_complete_read_at',None)
+	if not panel.availability or stamp is None or not 0<=now-stamp<=120:
 		return ''
 	reg=panel.registers
 	# Numeric sensor attributes and binary command values from this exact poll.
-	data={'read_at':int(now)}
+	data={'read_at':int(stamp)}
 	for key,attr,address in (
 		('ext_temp','extTemp',7),('boiler_temp','temp',75),
 		('zone_c_departure_temp','zoneCDepartureTemp',45),
