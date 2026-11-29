@@ -1,5 +1,5 @@
 name: "IA Maison - Meylan"
-version: "0.1.11"
+version: "0.1.12"
 slug: ia_maison
 description: "Observation locale et apprentissage thermique sans commande"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
