@@ -249,5 +249,51 @@ class TestEnergyObserver(unittest.TestCase):
             self.assertEqual(j.error,"energy_unreadable")
             self.assertEqual(p.read_text(),"{")
 
+
+class TestExperimentAdviser(unittest.TestCase):
+    def test_marker_required(self):
+        from types import SimpleNamespace
+        result=app.experiment_view(SimpleNamespace(error=None),{},1700000000,{}, {})
+        self.assertEqual(result["stage"],"awaiting_maintenance_marker")
+        self.assertFalse(result["control"])
+    def test_matched_trial_excludes_ecs_and_prior_maintenance(self):
+        from types import SimpleNamespace
+        base=1700006400
+        base=base//86400*86400
+        cfg={k:1.8 if k=="sensor.zone_c_heating_slope" else 50 if k.startswith("number.") else 70 if k=="sensor.boiler_max_temp" else 14 for k in app.EXPERIMENT_REQUIRED}
+        other=dict(cfg, **{"sensor.zone_c_heating_slope":1.6})
+        hours={}
+        def hour(t,settings,fuel,ecs=0,deficit=.1):
+            h=app.new_energy_hour(t,settings)
+            h["coverage"]=3600
+            for k,v in {"outdoor":5,"solar":0,"target":21,"comfort":deficit,"ecs_pump":ecs,"ecs_electric_on":0}.items():
+                h["sums"][k]=v*3600
+                h["seconds"][k]=3600
+            h["sums"]["fuel_l"]=fuel
+            h["seconds"]["fuel_l"]=3600
+            hours[str(t)]=h
+        for day in range(3):
+            for n in range(8):
+                hour(base+day*86400+n*3600,cfg,2)
+                hour(base+(day+3)*86400+n*3600,other,1.8)
+        hour(base+6*86400,cfg,2,ecs=1)
+        hour(base-86400,cfg,2)
+        energy=SimpleNamespace(error=None,data={"prev":{"settings":cfg},"hours":hours})
+        knowledge={"events":[{"category":"maintenance","at":app.dt.datetime.fromtimestamp(base,app.dt.timezone.utc).isoformat()}]}
+        out=app.experiment_view(energy,knowledge,base+7*86400,{}, {})
+        self.assertEqual(out["baseline_hours"],24)
+        self.assertEqual(out["eligible_hours"],48)
+        self.assertEqual(out["stage"],"candidate_review")
+        self.assertEqual(out["recommendation"]["matched_hours"],24)
+        self.assertAlmostEqual(out["recommendation"]["fuel_saving_fraction"],.1)
+        self.assertFalse(out["control"])
+        for h in hours.values():
+            if h["settings"]==other:
+                h["sums"]["comfort"]=.8*3600
+        out=app.experiment_view(energy,knowledge,base+7*86400,{}, {})
+        self.assertIsNone(out["recommendation"])
+        self.assertEqual(out["pairs"][0]["status"],"comfort_gate_failed")
+
+
 if __name__=="__main__":
     unittest.main()
