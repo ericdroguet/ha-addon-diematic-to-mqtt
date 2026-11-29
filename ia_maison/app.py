@@ -85,6 +85,7 @@ def confirm_diematic(rows, now):
     attr_stamp=number(attrs.get("read_at"))
     age=now-stamp if stamp is not None else None
     live=proof.get("q")=="ok" and age is not None and -5<=age<=PROOF_MAX_AGE and stamp==attr_stamp
+    proof["proof_status"]="live" if live else "stale_or_invalid"
     count=0
     for eid,key in DIEMATIC_KEYS.items():
         row=rows.get(eid)
@@ -1392,7 +1393,7 @@ def main():
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
                           settings_journal=journal_view, energy_observation=energy_view, experiments=experiment, diagnostics=diagnostics,
-                          diematic_freshness={"status":rows.get(DIEMATIC_PROOF,{}).get("q","missing"),
+                          diematic_freshness={"status":rows.get(DIEMATIC_PROOF,{}).get("proof_status","missing"),
                               "proof_age_seconds":round(now-rows[DIEMATIC_PROOF]["s"],1) if number(rows.get(DIEMATIC_PROOF,{}).get("s")) is not None else None,
                               "confirmed_count":sum(r.get("freshness_source")=="modbus_confirmed" for r in rows.values()),
                               "entities":{eid:{k:rows[eid].get(k) for k in ("s","q","age","reported_age","freshness_source")} for eid in DIEMATIC_KEYS if eid in rows}},
