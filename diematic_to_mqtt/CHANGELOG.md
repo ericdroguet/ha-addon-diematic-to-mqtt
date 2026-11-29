@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.15
+
+- Republish unchanged temperatures and pump states after 60 seconds on successful live Modbus refreshes only. No extra Modbus requests, no writes, no change to topics or entity IDs.
+- Retry queued MQTT publish failures on subsequent callbacks. Regression tests cover heartbeat timing, changed values, invalid values and no unsolicited refresh.
+
 ## 1.1.14
 
 - Isolate failed advanced blocks and individual installer reads, retry after 60/120/240/480/900 seconds, keep healthy telemetry and existing MQTT IDs. Normal poll intervals and timeouts unchanged; log register, reason, retry and recovery.
