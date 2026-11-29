@@ -499,7 +499,7 @@ class SettingsJournal:
 # Energy observation and counterfactual screening. All inputs are existing
 # local cached states. No weather polling, writes, or autonomous control.
 ENERGY_METRICS = ("outdoor","comfort","target","solar","ecs_temp","boiler_temp",
-                  "heating","ecs_pump","burner","electric_w","ecs_w","fuel_l")
+                  "heating","ecs_pump","burner","electric_w","ecs_w","fuel_l","ecs_electric_on")
 ENERGY_SETTINGS = tuple(e for e in WATCH_SETTINGS if e != "sensor.trial_boiler_band")
 
 def energy_row(now, rows):
@@ -525,6 +525,7 @@ def energy_row(now, rows):
             "target":sum(targets)/len(targets) if targets else None,"solar":solar,
             "ecs_temp":j["ecs"],"boiler_temp":j["boiler"],"heating":j["heating_fraction"],
             "ecs_pump":j["ecs_pump"],"burner":j["burner1"],
+            "ecs_electric_on":journal_flag(rows,"switch.chauffe_eau"),
             "electric_w":value(rows,"sensor.ecojoko_consommation_temps_reel",0,100000,180),
             "ecs_w":j["ecs_watts"],
             "fuel_l":value(rows,"sensor.fioul_suivi_fin_total",0,1e9,600),
@@ -737,6 +738,103 @@ class EnergyObserver(SettingsJournal):
                 "ecs_electric_source":"sampled_ecs_power","weather_forecast_used":False}
 
 
+
+# Experimental adviser, no service calls. Only compare measured configurations.
+EXPERIMENT_PARAMS = ("sensor.zone_c_heating_slope","sensor.boiler_max_temp","sensor.trial_valve_band")
+EXPERIMENT_REQUIRED = ("sensor.boiler_max_temp","sensor.zone_c_heating_slope","sensor.trial_valve_band",
+                       "number.hot_water_temp_day","number.hot_water_temp_night")
+def experiment_view(energy, knowledge, now, predictions, rows):
+    result={"control":False,"causal":False,"stage":"awaiting_maintenance_marker",
+            "baseline_hours":0,"pairs":[],"validated_rooms":0,"recommendation":None,
+            "next_action":"Après entretien terminé, enregistrer un événement Maintenance chaudière.",
+            "criteria":{"baseline_hours":24,"matched_hours":12,"distinct_days_per_setting":3,
+                        "minimum_fuel_saving_fraction":0.05,"max_extra_mean_deficit_c":0.1,
+                        "max_hour_mean_deficit_c":0.5,"scope":"chauffage seul; fioul estimé; revue humaine obligatoire"}}
+    result["validated_rooms"]=sum(bool(p.get("validated")) for p in predictions.values())
+    if energy.error:
+        result["stage"]="data_error"
+        result["next_action"]="Vérifier l'observation énergétique."
+        return result
+    marks=[timestamp(e.get("at")) for e in (knowledge or {}).get("events",[])
+           if e.get("category")=="maintenance"]
+    marks=[t for t in marks if t is not None and t<=now]
+    if not marks:
+        return result
+    since=max(marks)
+    result["maintenance_at"]=dt.datetime.fromtimestamp(since,dt.timezone.utc).isoformat()
+    settings=(energy.data.get("prev") or {}).get("settings")
+    result["current_settings"]=settings
+    if not settings or any(settings.get(k) is None for k in EXPERIMENT_REQUIRED):
+        result["stage"]="missing_settings"
+        result["next_action"]="Attendre des lectures valides des réglages."
+        return result
+    def eligible(h):
+        m=h["mean"]; cov=h["metric_coverage"]
+        keys=("outdoor","solar","target","comfort","ecs_pump","ecs_electric_on")
+        return (h["settings"] is not None and h["coverage"]>=.95 and energy_rate(h,"fuel_l") is not None
+                and all(m.get(k) is not None and cov.get(k,0)>=.95 for k in keys)
+                and m["ecs_pump"]==0 and m["ecs_electric_on"]==0)
+    hours=[energy_hour_view(h) for h in energy.data["hours"].values()
+           if h["hour"]>=since and h["hour"]+3600<=now]
+    hours=sorted((h for h in hours if eligible(h)),key=lambda h:h["hour"])
+    current=[h for h in hours if h["settings"]==settings]
+    result["baseline_hours"]=len(current)
+    result["eligible_hours"]=len(hours)
+    result["stage"]="collecting_reference" if len(current)<24 else "ready_for_manual_trial"
+    result["next_action"]=("Maintenir les réglages; collecter 24 heures admissibles hors recharge ECS."
+        if len(current)<24 else "Essai manuel d'un seul paramètre après accord; Wilo en priorité lorsque télémétrie disponible.")
+    # Do not conflate historical missing settings with equality; require every setting known
+    # except explicitly unverified readbacks, whose equality is still checked.
+    for param in EXPERIMENT_PARAMS:
+        groups={}
+        for h in hours:
+            other=h["settings"]
+            if any(other.get(k) is None for k in EXPERIMENT_REQUIRED) or other.get(param)==settings.get(param):
+                continue
+            if {k:v for k,v in other.items() if k!=param}!={k:v for k,v in settings.items() if k!=param}:
+                continue
+            groups.setdefault(other[param],[]).append(h)
+        for alt,arr in groups.items():
+            pairs=[]
+            available=list(arr)
+            for h in current:
+                m=h["mean"]
+                possible=[b for b in available if hour_distance(h["hour"],b["hour"])<=1
+                          and abs(m["outdoor"]-b["mean"]["outdoor"])<=1
+                          and abs(m["solar"]-b["mean"]["solar"])<=.1
+                          and abs(m["target"]-b["mean"]["target"])<=.3]
+                if possible:
+                    b=min(possible,key=lambda b:abs(m["outdoor"]-b["mean"]["outdoor"])+hour_distance(h["hour"],b["hour"]))
+                    pairs.append((h,b));available.remove(b)
+            item={"parameter":param,"current":settings[param],"alternative":alt,
+                  "matched_hours":len(pairs),"status":"insufficient_evidence","causal":False}
+            if pairs:
+                for i,k in enumerate(("current","alternative")):
+                    ar=[p[i] for p in pairs]
+                    item[k+"_days"]=len({h["hour"]//86400 for h in ar})
+                    item[k+"_fuel_l_h"]=round(sum(energy_rate(h,"fuel_l") for h in ar)/len(ar),3)
+                    item[k+"_deficit_c"]=round(sum(h["mean"]["comfort"] for h in ar)/len(ar),3)
+                    item[k+"_worst_hour_deficit_c"]=max(h["mean"]["comfort"] for h in ar)
+                base=item["current_fuel_l_h"]
+                item["fuel_saving_fraction"]=round((base-item["alternative_fuel_l_h"])/base,4) if base>0 else None
+                if len(pairs)>=12 and min(item["current_days"],item["alternative_days"])>=3:
+                    if (item["alternative_deficit_c"]-item["current_deficit_c"]>.1
+                        or item["alternative_worst_hour_deficit_c"]>.5):
+                        item["status"]="comfort_gate_failed"
+                    elif item["fuel_saving_fraction"] is not None and item["fuel_saving_fraction"]>=.05:
+                        item["status"]="candidate_for_human_review"
+                    else:
+                        item["status"]="saving_not_demonstrated"
+            result["pairs"].append(item)
+    # Only nominate a measured candidate for review, never authorize or apply it.
+    candidates=[p for p in result["pairs"] if p["status"]=="candidate_for_human_review"]
+    if candidates and len(current)>=24:
+        result["stage"]="candidate_review"
+        result["recommendation"]=max(candidates,key=lambda p:p["fuel_saving_fraction"])
+        result["next_action"]="Examiner le résultat et répéter l'essai inverse avant toute validation."
+    return result
+
+
 def update_status(**kwargs):
     with LOCK:
         STATUS.update(kwargs)
@@ -750,7 +848,7 @@ CATALOG = {}
 CSRF = uuid.uuid4().hex + uuid.uuid4().hex
 ROLES = {"chauffage","ecs","energie","meteo","hydraulique","presence","ouvrants",
          "piscine","recharge","climatisation","reseau","autre","ignore","incertain"}
-EVENT_TYPES = {"rideaux","invites","cheminee","reglage","capteur","autre"}
+EVENT_TYPES = {"rideaux","invites","cheminee","reglage","capteur","autre","maintenance"}
 
 def validate_knowledge(payload, catalog, current, now):
     if not isinstance(payload,dict):
@@ -990,6 +1088,7 @@ def main():
         energy_view={"error":energy.error,"control":False}
         LOG.warning("Observation énergétique: %s",energy.error)
     last_energy_save=0
+    experiment={"stage":"initialisation","control":False}
     server = ThreadingHTTPServer(("0.0.0.0",8099), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     LOG.info("Observation seule; aucun service HA ni API externe; intervalle=%ss",interval)
@@ -1074,6 +1173,13 @@ def main():
                 solar_model.reset_pending()
                 solar_error=type(exc).__name__
                 LOG.warning("Modele solaire experimental: %s",solar_error)
+            try:
+                with KNOWLEDGE_LOCK:
+                    knowledge=KNOWLEDGE
+                experiment=experiment_view(energy,knowledge,now,preds,rows)
+            except Exception as exc:
+                experiment={"stage":"data_error","error":type(exc).__name__,"control":False}
+                LOG.warning("Conseiller experimental: %s",type(exc).__name__)
             q={}
             for r in rows.values():
                 q[r["q"]]=q.get(r["q"],0)+1
@@ -1085,7 +1191,7 @@ def main():
                           storage_limit_bytes=max_bytes, retention_days=days, poll_seconds=interval,
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
-                          settings_journal=journal_view, energy_observation=energy_view,
+                          settings_journal=journal_view, energy_observation=energy_view, experiments=experiment,
                           thermal_shadow={"configured_rooms":len(profiles),"profile_ok":profile_ok,
                               "predictions":shadow_preds,"error":shadow_error,"control":False},
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
@@ -1101,6 +1207,7 @@ def main():
             shadow.reset_pending()
             solar_model.reset_pending()
             update_status(phase="degrade", room_predictions={}, consecutive=0,
+                          experiments={"stage":"data_error","control":False},
                           last_error=type(exc).__name__, session_failures=failures)
             LOG.warning("Observation interrompue: %s",type(exc).__name__)
         time.sleep(max(interval-(time.monotonic()-start),10))
