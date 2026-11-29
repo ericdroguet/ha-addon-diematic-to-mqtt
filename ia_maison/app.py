@@ -314,6 +314,10 @@ def journal_metrics(rows):
         "burner2": journal_flag(rows, "binary_sensor.burner_stage2_command"),
         "ecs_pump": journal_flag(rows, "binary_sensor.hot_water_pump"),
         "ecs_watts": value(rows, "sensor.chauffe_eau_puissance", 0, 10000, 600),
+        "ecs_electric_on": journal_flag(rows, "switch.chauffe_eau"),
+        "c_pump": journal_flag(rows, "binary_sensor.zone_c_pump"),
+        "shelly_depart": value(rows, "sensor.shellyplusuni_c88a7beb1558_temperature_2", 0, 100, 180),
+        "shelly_return": value(rows, "sensor.shellyplusuni_c88a7beb1558_temperature", 0, 100, 180),
         "comfort_deficit": round(sum(x[0] for x in rooms)/len(rooms), 3) if rooms else None,
         "heating_fraction": round(sum(actions)/len(actions), 3) if actions else None,
         "room_count": len(rooms),
@@ -835,6 +839,142 @@ def experiment_view(energy, knowledge, now, predictions, rows):
     return result
 
 
+
+# Autonomous local diagnosis, independent of experiment readiness.
+# Findings are measured observations, hypotheses, and proposed manual checks,
+# never equipment commands. The thresholds below are screening heuristics.
+def diagnostic_view(journal, now, rows, predictions, shadow_preds):
+    result={"control":False,"causal":False,"window_hours":24,"findings":[],
+            "next_action":None,"status":"ok","generated_at":dt.datetime.fromtimestamp(now,dt.timezone.utc).isoformat(),
+            "fuel_source":"burner command; not verified flame or metered liters"}
+    if journal.error:
+        result["status"]="data_error"
+        return result
+    seq=[s for s in journal.data["samples"] if now-86400<=s["t"]<=now]
+    findings=result["findings"]
+    def finding(code,priority,title,evidence,hypothesis,action,limit):
+        findings.append({"id":code,"priority":priority,"title":title,"evidence":evidence,
+                         "hypothesis":hypothesis,"next_action":action,"limitations":limit})
+    # Only minute-resolution adjacent samples, no fabricated transitions across gaps.
+    coverage=0.
+    cycles=[]
+    active=None
+    rates={k:{"seconds":0.,"delta":0.,"segments":0,"unknown_electric_seconds":0.}
+           for k in ("primary_35_45","primary_48_50","electric_50_55")}
+    deltas=[]
+    for a,b in zip(seq,seq[1:]):
+        sec=b["t"]-a["t"]
+        if not 0<sec<=95:
+            active=None
+            continue
+        coverage+=sec
+        p,q=a.get("burner1"),b.get("burner1")
+        if p==0 and q==1:
+            active={"start":b["t"],"flags":[b.get("ecs_pump")]}
+        elif p==1 and q==1 and active is not None:
+            active["flags"].append(b.get("ecs_pump"))
+        elif p==1 and q==0:
+            if active is not None:
+                flags=set(active["flags"])
+                cycles.append({"minutes":(b["t"]-active["start"])/60,
+                               "context":"ecs" if flags=={1} else "no_ecs" if flags=={0} else "mixed_or_unknown"})
+            active=None
+        elif p is None or q is None or p==0:
+            active=None
+        x,y=a.get("ecs"),b.get("ecs")
+        if x is not None and y is not None and -.5<= (y-x)*60/sec <=2:
+            mid=(x+y)/2
+            both_pump=a.get("ecs_pump")==b.get("ecs_pump")==1
+            both_off=a.get("ecs_pump")==b.get("ecs_pump")==0
+            watts=[a.get("ecs_watts"),b.get("ecs_watts")]
+            electric=all(w is not None and w>=1000 for w in watts)
+            explicit_on=1 in (a.get("ecs_electric_on"),b.get("ecs_electric_on"))
+            known_off=all(w is not None and w<100 for w in watts) or a.get("ecs_electric_on")==b.get("ecs_electric_on")==0
+            k=None
+            if both_pump and not electric and not explicit_on:
+                if 35<=x<=45 and 35<=y<=45: k="primary_35_45"
+                elif 48<=x<=50 and 48<=y<=50: k="primary_48_50"
+            elif both_off and electric and 50<=x<=55 and 50<=y<=55:
+                k="electric_50_55"
+            if k:
+                r=rates[k]
+                r["seconds"]+=sec
+                r["delta"]+=y-x
+                r["segments"]+=1
+                if k.startswith("primary") and not known_off:
+                    r["unknown_electric_seconds"]+=sec
+        if a["t"]>=now-3600 and a.get("c_pump")==1 and a.get("ecs_pump")==0:
+            dep,ret=a.get("shelly_depart"),a.get("shelly_return")
+            if dep is not None and ret is not None and 0<=dep-ret<=35:
+                deltas.append((dep-ret,sec))
+    result["minute_coverage_fraction"]=round(min(1,coverage/86400),3)
+    result["cycles"]={}
+    for k in ("ecs","no_ecs","mixed_or_unknown"):
+        ar=[c["minutes"] for c in cycles if c["context"]==k]
+        result["cycles"][k]={"count":len(ar),"mean_minutes":round(sum(ar)/len(ar),2) if ar else None,
+                             "short_le_4min":sum(v<=4 for v in ar)}
+    short=sum(c["minutes"]<=4 for c in cycles)
+    if len(cycles)>=8 and short/len(cycles)>=.4:
+        finding("burner_short_cycles",2,"Cycles de commande brûleur courts",
+                {"complete_sampled_cycles":len(cycles),"short_le_4min":short,"by_ecs_context":result["cycles"]},
+                "La faible durée peut refléter un excès de puissance instantanée, une demande intermittente ou une limite d'échange.",
+                "Comparer les cycles en ECS et hors ECS après entretien; ne pas modifier la temporisation sur ce seul constat.",
+                "Échantillonnage minute, transitions approximatives; commande de brûleur et non flamme. Un cycle court n'établit pas une perte de rendement.")
+    result["ecs_rates"]={}
+    for k,r in rates.items():
+        result["ecs_rates"][k]={"minutes":round(r["seconds"]/60,1),
+            "c_per_hour":round(r["delta"]*3600/r["seconds"],2) if r["seconds"]>=600 else None,
+            "unknown_electric_minutes":round(r["unknown_electric_seconds"]/60,1)}
+    low=result["ecs_rates"]["primary_35_45"]["c_per_hour"]
+    high=result["ecs_rates"]["primary_48_50"]["c_per_hour"]
+    if low is not None and high is not None and low>0 and 0<=high<=low*.65:
+        finding("ecs_transfer_slowdown",1,"Ralentissement de la recharge ECS en fin de chauffe",
+                result["ecs_rates"],
+                "Écart de température primaire/ballon décroissant, débit primaire faible, vanne ou échangeur entartré: hypothèses concurrentes.",
+                "Relever départ et retour du serpentin vers 35, 45 et 50 °C en charge; comparer ensuite avec la phase électrique.",
+                "Vitesse au niveau de la sonde, pas puissance totale du ballon. Puisages, stratification et absence de mesure primaire limitent le diagnostic. Résistance parfois non confirmée arrêtée.")
+    valid_sec=sum(t for _,t in deltas)
+    if valid_sec>=1800:
+        mean=sum(v*t for v,t in deltas)/valid_sec
+        result["hydraulic"]={"mean_delta_c":round(mean,2),"observed_minutes":round(valid_sec/60,1)}
+        if mean<4:
+            finding("hydraulic_low_delta",3,"Faible écart départ-retour circuit C",
+                    result["hydraulic"],
+                    "Débit élevé relativement à la charge ou faible demande thermique; un débit excessif n'est pas démontré.",
+                    "Attendre la télémétrie Wilo puis comparer deux réglages à demande comparable.",
+                    "Sans débit mesuré, impossible de calculer la puissance thermique ou de chiffrer un gain.")
+    else:
+        result["hydraulic"]={"observed_minutes":round(valid_sec/60,1),"mean_delta_c":None}
+    # Explicitly explain model input blockers instead of a silent empty prediction.
+    blockers=[]
+    for eid,lo,hi in (("sensor.ext_temp",-40,55),("sensor.zone_c_departure_temp",0,100)):
+        if value(rows,eid,lo,hi,1800) is None:
+            blockers.append({"entity_id":eid,"quality":rows.get(eid,{}).get("q"),"age_seconds":rows.get(eid,{}).get("age")})
+    for eid in ("binary_sensor.zone_c_pump","binary_sensor.hot_water_pump"):
+        rr=rows.get(eid,{})
+        if rr.get("q")!="ok" or rr.get("s") not in ("on","off") or rr.get("age") is None or rr["age"]>1800:
+            blockers.append({"entity_id":eid,"quality":rr.get("q"),"age_seconds":rr.get("age")})
+    result["advanced_model"]={"predictions":len(shadow_preds),"input_blockers":blockers}
+    if not shadow_preds and blockers:
+        finding("advanced_model_inputs",1,"Modèle thermique avancé bloqué par ses entrées",
+                result["advanced_model"],
+                "Les états stables peuvent ne pas être rafraîchis par MQTT; leur ancienneté ne prouve pas une panne physique.",
+                "Vérifier le heartbeat de la passerelle et la sémantique de last_reported; conserver les contrôles de fraîcheur.",
+                "Ne pas remplacer une mesure absente par zéro ni considérer un état ancien comme frais.")
+    evaluated=[p for p in predictions.values() if p.get("samples",0)>=30 and p.get("mae") is not None and p.get("baseline_mae") is not None]
+    result["prediction_score"]={"rooms_evaluated":len(evaluated),
+        "better_than_constant":sum(p["mae"]<p["baseline_mae"] for p in evaluated)}
+    if len(evaluated)>=4 and result["prediction_score"]["better_than_constant"]<len(evaluated)*.7:
+        finding("prediction_skill",3,"Prévisions encore proches du modèle constant",
+                result["prediction_score"],
+                "Le modèle linéaire de 30 minutes ne distingue pas encore suffisamment les effets de commande et l'inertie.",
+                "Évaluer un modèle dynamique à plusieurs horizons sur les mêmes observations, avant simulation des réglages.",
+                "Aucun scénario contrefactuel fiable ni économie prédite à ce stade.")
+    findings.sort(key=lambda f:(f["priority"],f["id"]))
+    result["next_action"]=findings[0]["next_action"] if findings else "Poursuivre les observations; aucune anomalie confirmée par ces règles."
+    return result
+
+
 def update_status(**kwargs):
     with LOCK:
         STATUS.update(kwargs)
@@ -1089,6 +1229,8 @@ def main():
         LOG.warning("Observation énergétique: %s",energy.error)
     last_energy_save=0
     experiment={"stage":"initialisation","control":False}
+    diagnostics={"status":"initialisation","control":False}
+    last_diagnostic=0
     server = ThreadingHTTPServer(("0.0.0.0",8099), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     LOG.info("Observation seule; aucun service HA ni API externe; intervalle=%ss",interval)
@@ -1180,6 +1322,13 @@ def main():
             except Exception as exc:
                 experiment={"stage":"data_error","error":type(exc).__name__,"control":False}
                 LOG.warning("Conseiller experimental: %s",type(exc).__name__)
+            if now-last_diagnostic>=300:
+                try:
+                    diagnostics=diagnostic_view(journal,now,rows,preds,shadow_preds)
+                    last_diagnostic=now
+                except Exception as exc:
+                    diagnostics={"status":"data_error","error":type(exc).__name__,"control":False}
+                    LOG.warning("Diagnostic autonome: %s",type(exc).__name__)
             q={}
             for r in rows.values():
                 q[r["q"]]=q.get(r["q"],0)+1
@@ -1191,7 +1340,7 @@ def main():
                           storage_limit_bytes=max_bytes, retention_days=days, poll_seconds=interval,
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
-                          settings_journal=journal_view, energy_observation=energy_view, experiments=experiment,
+                          settings_journal=journal_view, energy_observation=energy_view, experiments=experiment, diagnostics=diagnostics,
                           thermal_shadow={"configured_rooms":len(profiles),"profile_ok":profile_ok,
                               "predictions":shadow_preds,"error":shadow_error,"control":False},
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
@@ -1207,7 +1356,7 @@ def main():
             shadow.reset_pending()
             solar_model.reset_pending()
             update_status(phase="degrade", room_predictions={}, consecutive=0,
-                          experiments={"stage":"data_error","control":False},
+                          experiments={"stage":"data_error","control":False}, diagnostics={"status":"data_error","control":False},
                           last_error=type(exc).__name__, session_failures=failures)
             LOG.warning("Observation interrompue: %s",type(exc).__name__)
         time.sleep(max(interval-(time.monotonic()-start),10))
