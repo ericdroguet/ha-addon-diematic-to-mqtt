@@ -7,7 +7,7 @@ import paho.mqtt.client as mqtt
 LOG = logging.getLogger("ssd")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 ROOT = "meylan/ssd"
-DEVICE = {"identifiers":["meylan_ssd_monitor"],"name":"Supervision SSD Meylan","manufacturer":"Meylan","model":"SSD monitor","sw_version":"0.1.0"}
+DEVICE = {"identifiers":["meylan_ssd_monitor"],"name":"Supervision SSD Meylan","manufacturer":"Meylan","model":"SSD monitor","sw_version":"0.1.1"}
 METRICS = {
     "disk": ("Disque détecté",None,None),
     "usb_speed": ("Débit USB négocié","Mbit/s",None),
@@ -42,7 +42,7 @@ def find_disk():
         model=read(p/"device/model")
         ancestors=[real,*real.parents]
         description=" ".join([model]+[read(a/"product")+" "+read(a/"manufacturer") for a in ancestors])
-        if not re.search(r"\bX10\b",description,re.I): continue
+        if not re.search(r"X10\s*PRO|\bX10\b",description,re.I): continue
         speed=None
         for a in ancestors:
             value=read(a/"speed")
