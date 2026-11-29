@@ -60,6 +60,29 @@ class MessageBuffer:
 			logger.error("Not connected to broker, can't publish messages");
 	
 	
+
+def read_confirmation(panel, now):
+	"""A successful complete Diematic3 refresh, never an availability heartbeat."""
+	if not panel.availability:
+		return ''
+	reg=panel.registers
+	# Numeric sensor attributes and binary command values from this exact poll.
+	data={'read_at':int(now)}
+	for key,attr,address in (
+		('ext_temp','extTemp',7),('boiler_temp','temp',75),
+		('zone_c_departure_temp','zoneCDepartureTemp',45),
+		('hot_water_temp','hotWaterTemp',62),('zone_c_target_temp','zoneCTargetTemp',44)):
+		v=getattr(panel,attr,None)
+		if address in reg and v is not None:
+			data[key]=round(v,1)
+	for key,address,bit in (('hot_water_pump',427,5),('zone_c_pump',428,5),
+		('burner_stage1_command',427,3),('burner_stage2_command',427,2),
+		('zone_c_valve_open_command',428,2),('zone_c_valve_close_command',428,3)):
+		word=reg.get(address)
+		if type(word) is int and 0<=word<0xFFFF and (key!='zone_c_pump' or panel.zoneCPump is not None):
+			data[key]='on' if word & (1<<bit) else 'off'
+	return json.dumps(data,separators=(',',':'))
+
 def diematicPublish(self):
 	def floatValue(parameter):
 		return (f"{parameter:.1f}" if parameter is not None else '');
@@ -134,6 +157,11 @@ def diematicPublish(self):
 	if publishRawRegisters:
 		buffer.update('raw/registers', raw_snapshot(self.registers, self.availability, True))
 
+	# Confirm one full read per minute, with the values actually decoded.
+	if regulatorType == 'Diematic3':
+		previous=buffer.buffer.get('diagnostic/readConfirmation')
+		if not self.availability or previous is None or previous['last_sent'] is None or time.monotonic()-previous['last_sent']>=TELEMETRY_HEARTBEAT_SECONDS:
+			buffer.update('diagnostic/readConfirmation',read_confirmation(self,time.time()))
 	#send MQTT messages
 	buffer.send();
 
@@ -171,6 +199,7 @@ def sendDiscoveryMessages():
 	
 	# Diematic 3 output commands, not physical feedback.
 	if regulatorType == 'Diematic3':
+		hassio.addSensor('diematic_read_confirmation', 'Diematic dernière lecture confirmée', None, 'diagnostic/readConfirmation', '{{ value_json.read_at }}', None, jsonAttributes=True)
 		for address, bit, object_id, label, topic, device_class in OUTPUTS:
 			hassio.addBinarySensor(object_id, label, device_class, topic, '1', '0',
 				enabled_by_default=True, shortAvailabilityTopic=f'diagnostic/{address}/availability')
