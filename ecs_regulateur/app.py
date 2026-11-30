@@ -246,7 +246,7 @@ def main():
                                 slot = offpeak_window(b.started)
                                 b.slot = slot.date().isoformat() if slot else b.slot
                                 save_budget(b)
-                            seconds = int(min(b.deadline, b.started + settings.electric_max_minutes*60)-time.time())-60
+                            seconds = min(7140, int(min(b.deadline, b.started + settings.electric_max_minutes*60)-time.time())-60)
                             if seconds > 0:
                                 call("timer/start", TIMER, duration=seconds)
                                 if get(TIMER) != "active" or get(ENABLE) != "on" or get(GUARD) != "on":
