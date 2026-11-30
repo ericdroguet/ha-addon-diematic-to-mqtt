@@ -1,4 +1,4 @@
-"""ECS 0.1.5: bounded Netatmo commands and fail-closed cloud handling."""
+"""ECS 0.1.6: bounded Netatmo commands and fail-closed cloud handling."""
 import json, logging, os, time, signal
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
-from policy import Cycle, Settings, Proposal, evaluate, unused_recharge, fresh_temperature, rearm_offpeak, offpeak_window
+from policy import Cycle, Settings, Proposal, evaluate, unused_recharge, fresh_temperature, rearm_offpeak, offpeak_window, suspend_network, resume_budget, resume_ready
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("ecs")
@@ -168,7 +168,7 @@ def main():
         pass
     last = None
     last_log = 0
-    LOG.info("ECS 0.1.5 : coupure HA temporisée 120 s, pause ON 60 min sur erreur, confirmation locale")
+    LOG.info("ECS 0.1.6 : coupure HA temporisée 120 s, pause ON 60 min sur erreur, confirmation locale")
     try:
         while not STOP:
             now = time.time()
@@ -177,14 +177,15 @@ def main():
                 def val(e): return rec.get(e, {}).get("state")
                 temp = fresh_temperature(rec, now)
                 enabled = val(ENABLE) == "on"
-                valid = (enabled and val(GUARD) == "on" and all(val(e) == "off" for e in OLD)
+                base_valid = (enabled and val(GUARD) == "on" and all(val(e) == "off" for e in OLD)
                          and val(AUTO) == "on" and val(SEASON) == "Hiver - Mixte"
                          and val(BOOST) == "off" and val(FAULT) == "off"
                          and official(rec, now) and temp is not None and 0 <= temp <= 95
-                         and val(PUMP) in ("on", "off") and val(SW) in ("on", "off")
+                         and val(PUMP) in ("on", "off")
                          and val(TIMER) in ("idle", "active") and val(COLOR) in ("bleu", "blanc", "rouge")
                          and val(CUT_SCRIPT) in ("on", "off") and val(CUT_PAUSE) in ("active", "idle")
                          and now >= next_start)
+                valid = base_valid and val(SW) in ("on", "off")
                 inactive = val(SW) == "off" and val(TIMER) == "idle"
                 if recovery and valid:
                     proven = pending_recovery and inactive
@@ -210,10 +211,15 @@ def main():
                 if not valid:
                     # If an electrical start was never attempted, retain eligibility.
                     keep = (cycle.phase == "fuel" and inactive)
+                    suspended = (base_valid and val(SW) in ("unknown", "unavailable")
+                                 and suspend_network(cycle, settings, now=now, temp=temp,
+                                                     pump=val(PUMP), color=val(COLOR), period=val(PERIOD)))
                     if owned or (enabled and val(SEASON) == "Hiver - Mixte"):
                         cut()
                         fuel(55)
-                    if keep:
+                    if suspended:
+                        pass  # Preserve original deadline; cut() remains active.
+                    elif keep:
                         cycle.reason = "recharge suspendue : données indisponibles"
                     else:
                         lock(cycle, "désactivé ou garde-fou")
@@ -225,7 +231,19 @@ def main():
                         LOG.info("Nouveau complément HC autorisé : %.1f °C, sans reprise ancienne", temp)
                     previous = cycle.phase == "electric"
                     # Do not start the complement until both real fuel setpoints have caught up.
-                    if (cycle.phase == "fuel" and temp < 55
+                    if cycle.phase == "suspended":
+                        if not resume_budget(cycle, settings, now, temp, val(PUMP), val(COLOR), val(PERIOD)):
+                            lock(cycle, "cible électrique atteinte" if temp >= 55 else "reprise interdite : sécurité ou échéance")
+                            proposal = Proposal("locked", 55, False, cycle.reason)
+                        elif not resume_ready(cycle, rec, now):
+                            proposal = Proposal("suspended", 55, False, cycle.reason)
+                        elif val(DAY) not in ("50", "50.0") or val(NIGHT) not in ("50", "50.0"):
+                            proposal = Proposal("suspended", 50, False, "attente consignes fioul 50")
+                        else:
+                            cycle.phase, cycle.reason, cycle.resumed = "electric", "reprise unique après coupure Legrand", True
+                            proposal = Proposal("electric", 50, True, cycle.reason, int(cycle.deadline - now))
+                            LOG.info("Reprise unique : échéance initiale conservée, reste %s s", proposal.remaining_seconds)
+                    elif (cycle.phase == "fuel" and temp < 55
                             and (val(COLOR) != "rouge" or val(PERIOD) == "hc")
                             and (val(DAY) not in ("50", "50.0") or val(NIGHT) not in ("50", "50.0")
                                  or val(CUT_PAUSE) != "idle" or val(CUT_SCRIPT) != "off"
@@ -253,7 +271,7 @@ def main():
                                 and get(TIMER) == "idle" and get(CUT_PAUSE) == "idle"
                                 and get(CUT_SCRIPT) == "off" and get(FAULT) == "off"
                                 and get(BOOST) == "off" and 50 <= float(get(TEMP)) < 55):
-                            seconds = min(7140, int(cycle.deadline-time.time())-60)
+                            seconds = min(7140, int(min(cycle.deadline, cycle.started + settings.electric_max_minutes * 60)-time.time())-60)
                             if seconds <= 0:
                                 raise RuntimeError("délai insuffisant")
                             call("timer/start", TIMER, duration=seconds)
