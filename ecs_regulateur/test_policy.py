@@ -143,5 +143,47 @@ class PolicyTest(unittest.TestCase):
         self.c.reason = "durée électrique maximale"
         self.assertFalse(rearm_offpeak(self.c, rec, now=now, temp=52.4))
 
+class BudgetTest(unittest.TestCase):
+    def setUp(self):
+        from policy import HeatBudget
+        self.b = HeatBudget(started=100, deadline=7300)
+        self.s = Settings()
+    def decide(self, now=200, temp=52, color="blanc", period="hp", pump="off", valid=True):
+        from policy import budget_decision
+        return budget_decision(self.b, self.s, now=now, temp=temp, color=color,
+                               period=period, pump=pump, valid=valid)
+    def test_suspend_resume_same_deadline(self):
+        self.assertTrue(self.decide().electric)
+        self.assertFalse(self.decide(now=300, valid=False).electric)
+        self.assertTrue(self.decide(now=400).electric)
+        self.assertEqual(self.b.deadline, 7300)
+        self.assertFalse(self.decide(now=7300).electric)
+        self.assertFalse(self.decide(now=7400).electric)
+    def test_guards(self):
+        self.assertFalse(self.decide(color="rouge").electric)
+        self.assertTrue(self.decide(color="rouge", period="hc").electric)
+        self.assertFalse(self.decide(pump="on").electric)
+        self.assertFalse(self.decide(temp=55).electric)
+        self.assertFalse(self.decide(temp=54).electric)
+    def test_new_recharge(self):
+        self.decide(now=7300)
+        self.assertFalse(self.decide(now=7400, temp=47).electric)
+        self.assertIsNone(self.b.deadline)
+        self.assertTrue(self.decide(now=7500, temp=50).electric)
+    def test_migration(self):
+        from policy import recover_timer
+        timers=[{"state":"active","last_changed":"2026-11-30T22:40:27+01:00",
+                 "attributes":{"finishes_at":"2026-11-30T23:39:26+00:00"}}]
+        switches=[{"state":"on","last_changed":"2026-11-30T22:40:28+01:00"},
+                  {"state":"unavailable","last_changed":"2026-11-30T23:02:28+01:00"}]
+        temps=[{"state":"54.4","last_changed":"2026-12-01T00:03:14+01:00"}]
+        from datetime import datetime
+        now=datetime.fromisoformat("2026-12-01T00:15:00+01:00").timestamp()
+        b=recover_timer([timers,switches,temps],now,self.s)
+        self.assertIsNotNone(b)
+        self.assertEqual(b.deadline,datetime.fromisoformat("2026-12-01T00:39:26+01:00").timestamp())
+        self.assertIsNone(recover_timer([timers,switches,temps],b.deadline,self.s))
+        self.assertIsNone(recover_timer([timers,switches[:1],temps],now,self.s))
+
 if __name__ == "__main__":
     unittest.main()
