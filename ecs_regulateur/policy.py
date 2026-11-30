@@ -1,7 +1,8 @@
 """Pure, read-only ECS policy. Decisions are proposals, never actuator commands."""
 from dataclasses import dataclass, asdict
 from math import isfinite
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 @dataclass(frozen=True)
 class Settings:
@@ -22,6 +23,7 @@ class Cycle:
     deadline: float | None = None
     started: float | None = None
     reason: str = "attente nouveau cycle"
+    offpeak_slot: str | None = None
 
 @dataclass(frozen=True)
 class Proposal:
@@ -74,6 +76,44 @@ def evaluate(cycle, settings, *, now, temp, color, period, pump, allowed):
             return Proposal("electric", target, True, cycle.reason, settings.electric_max_minutes * 60)
         return Proposal("fuel", target, False, "attente 50 °C et fin pompe ECS")
     return Proposal("locked", target, False, cycle.reason)
+
+def offpeak_window(now):
+    local = datetime.fromtimestamp(now, ZoneInfo("Europe/Paris"))
+    if 6 <= local.hour < 22:
+        return None
+    start = local.replace(hour=22, minute=0, second=0, microsecond=0)
+    if local.hour < 6:
+        start -= timedelta(days=1)
+    return start
+
+def rearm_offpeak(cycle, records, *, now, temp):
+    """One additional fresh complement per HC window, never a retry of an attempted one."""
+    if cycle.phase != "locked" or cycle.reason not in (
+            "attente nouveau cycle", "désactivé ou garde-fou",
+            "redémarrage : ancien complément non repris", "rouge HP : fioul 55 °C"):
+        return False
+    if not 48 <= temp < 55:
+        return False
+    try:
+        start = offpeak_window(now)
+        if start is None or cycle.offpeak_slot == start.date().isoformat():
+            return False
+        if records["sensor.calendrier_tempo_periode"]["state"] != "hc":
+            return False
+        if records["switch.chauffe_eau"]["state"] != "off" or records["timer.ecs_hybride_limite"]["state"] != "idle":
+            return False
+        if float(records["sensor.chauffe_eau_puissance"]["state"]) != 0:
+            return False
+        if records["timer.ecs_netatmo_pause_coupure"]["state"] != "idle" or records["script.ecs_netatmo_coupure"]["state"] != "off":
+            return False
+        last_start = float(records["input_datetime.ecs_debut_chauffe"]["attributes"]["timestamp"])
+        if not isfinite(last_start) or not 0 <= last_start < start.timestamp():
+            return False
+        cycle.offpeak_slot = start.date().isoformat()
+        cycle.phase, cycle.reason = "fuel", "nouveau complément HC"
+        return True
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return False
 
 def fresh_temperature(records, now):
     """The bridge emits changed values only; the panel clock is the shared poll heartbeat."""
