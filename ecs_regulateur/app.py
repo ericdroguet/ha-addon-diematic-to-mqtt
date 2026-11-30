@@ -1,4 +1,4 @@
-"""ECS 0.1.4: bounded Netatmo commands and fail-closed cloud handling."""
+"""ECS 0.1.5: bounded Netatmo commands and fail-closed cloud handling."""
 import json, logging, os, time, signal
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
-from policy import Cycle, Settings, Proposal, evaluate, unused_recharge, fresh_temperature
+from policy import Cycle, Settings, Proposal, evaluate, unused_recharge, fresh_temperature, rearm_offpeak, offpeak_window
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("ecs")
@@ -152,6 +152,7 @@ def main():
         owned = bool(saved.get("owned"))
         recovery = owned
         prior = saved.get("cycle", {})
+        cycle.offpeak_slot = prior.get("offpeak_slot")
         # The preceding release did not persist a cloud cooldown.
         if not (DATA / "netatmo_pause.json").exists() and prior.get("reason") == "erreur : complément interrompu":
             next_start = time.time() + START_PAUSE
@@ -167,7 +168,7 @@ def main():
         pass
     last = None
     last_log = 0
-    LOG.info("ECS 0.1.4 : coupure HA temporisée 120 s, pause ON 60 min sur erreur, confirmation locale")
+    LOG.info("ECS 0.1.5 : coupure HA temporisée 120 s, pause ON 60 min sur erreur, confirmation locale")
     try:
         while not STOP:
             now = time.time()
@@ -197,7 +198,7 @@ def main():
                         except Exception as exc:
                             LOG.warning("Migration recharge non prouvée : %s", exc)
                     if proven and temp < 55:
-                        cycle = Cycle(phase="fuel", reason="reprise avant complément")
+                        cycle = Cycle(phase="fuel", reason="reprise avant complément", offpeak_slot=cycle.offpeak_slot)
                         LOG.info("Reprise recharge fioul non consommée : %.1f °C", temp)
                     else:
                         cut()
@@ -219,6 +220,9 @@ def main():
                     owned = False
                 else:
                     owned = True
+                    if rearm_offpeak(cycle, rec, now=now, temp=temp):
+                        save(cycle, owned)
+                        LOG.info("Nouveau complément HC autorisé : %.1f °C, sans reprise ancienne", temp)
                     previous = cycle.phase == "electric"
                     # Do not start the complement until both real fuel setpoints have caught up.
                     if (cycle.phase == "fuel" and temp < 55
@@ -230,6 +234,10 @@ def main():
                     else:
                         proposal = evaluate(cycle, settings, now=now, temp=temp, color=val(COLOR),
                                             period=val(PERIOD), pump=val(PUMP), allowed=True)
+                    if proposal.electric and not previous:
+                        slot = offpeak_window(now)
+                        if slot is not None:
+                            cycle.offpeak_slot = slot.date().isoformat()
                     save(cycle, owned)
                     if proposal.electric and previous:
                         # An external cut, expired timer or contradictory fuel target locks the cycle.
