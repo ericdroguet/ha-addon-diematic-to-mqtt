@@ -249,7 +249,7 @@ def budget_decision(b, settings, *, now, temp, color, period, pump, valid):
         return Proposal("fuel", 55, False, "rouge HP")
     slot = offpeak_window(now)
     slot_id = slot.date().isoformat() if slot else None
-    if temp < settings.rearm_below:
+    if temp < settings.rearm_below and (b.deadline is None or b.finished or now >= b.deadline):
         b.reset()
         b.slot = slot_id or b.slot
     elif slot_id and b.slot != slot_id and (b.finished or b.deadline is None or now >= b.deadline):
@@ -281,7 +281,11 @@ def budget_decision(b, settings, *, now, temp, color, period, pump, valid):
 def recover_timer(history, now, settings):
     """One-time migration, only on proven active timer and recorded network interruption."""
     try:
-        timers, switches, temperatures = history
+        by_id = {rows[0].get("entity_id"): rows for rows in history if rows}
+        if all(e in by_id for e in ("timer.ecs_hybride_limite", "switch.chauffe_eau", "sensor.hot_water_temp")):
+            timers, switches, temperatures = (by_id[e] for e in ("timer.ecs_hybride_limite", "switch.chauffe_eau", "sensor.hot_water_temp"))
+        else:
+            timers, switches, temperatures = history
         active = [r for r in timers if r["state"] == "active"]
         if not active:
             return None
