@@ -442,5 +442,47 @@ class TestLongHorizon(unittest.TestCase):
                 m.observe(1700000000+i*60,rows,{eid:{}},{eid:(20.,21,[1.,0.,0.,0.,0.,0.])})
         self.assertEqual(m.summary()["1"]["evaluations"],0)
 
+
+class TestInertia(unittest.TestCase):
+    def test_weekly_program_and_manual_override(self):
+        from inertia import target,DAYS,MODE,STATE
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        eid="climate.test"
+        a={"temperature":21.5,"at_home_setpoint":21.5,"away_setpoint":19,
+           "room_state":"Normal","schedule":{d:["06:00-22:00"] for d in DAYS}}
+        rows={eid:{"q":"ok","s":"auto","a":a},MODE:{"s":"schedule"},STATE:{"s":"at_home"}}
+        tz=ZoneInfo("Europe/Paris")
+        self.assertEqual(target(rows,eid,datetime(2026,11,30,23,tzinfo=tz).timestamp()),(19,"weekly_danfoss"))
+        self.assertEqual(target(rows,eid,datetime(2026,12,1,7,tzinfo=tz).timestamp()),(21.5,"weekly_danfoss"))
+        rows[eid]["s"]="heat";a["temperature"]=16
+        self.assertEqual(target(rows,eid,datetime(2026,12,1,7,tzinfo=tz).timestamp()),(16,"manual_assumed_constant"))
+    def test_weather_issue_time(self):
+        from inertia import weather,WX
+        now=1700000000
+        rows={WX:{"q":"ok","a":{"issued":now-600,"hourly":[{"t":now+3600,"temp":5,"ghi":0}]}}}
+        self.assertEqual(weather(rows,now,now+3600)["temp"],5)
+        rows[WX]["a"]["issued"]=now+3600
+        self.assertIsNone(weather(rows,now,now+3600))
+        rows[WX]["a"]["issued"]=now-10801
+        self.assertIsNone(weather(rows,now,now+3600))
+    def test_cooling_and_heating_response(self):
+        from inertia import Inertia
+        m=Inertia();eid="climate.test";start=1700000000
+        with patch("inertia.thermal.solar_context",return_value={"elevation":-20}):
+            for i in range(301):
+                on=i>=150
+                t=20-i*.005 if not on else 19.25+(i-150)*.005
+                rows={eid:{"q":"ok","a":{"current_temperature":t,"hvac_action":"heating" if on else "idle"}},
+                      "sensor.ext_temp":{"q":"ok","s":5,"age":1},
+                      "sensor.zone_c_departure_temp":{"q":"ok","s":50,"age":1},
+                      "binary_sensor.zone_c_pump":{"q":"ok","s":"on","age":1}}
+                m.observe(start+i*60,rows,{eid:{}})
+        report=m.report()[eid]
+        self.assertGreaterEqual(report["phases"]["cooling"]["windows"],3)
+        self.assertGreaterEqual(report["phases"]["heating"]["windows"],3)
+        self.assertGreater(report["effective_time_constant_h"],0)
+        self.assertFalse(report["validated"])
+
 if __name__=="__main__":
     unittest.main()
