@@ -1,4 +1,4 @@
-"""ECS 0.2.0: live thermostat with persistent wall-clock heating allowance."""
+"""ECS 0.2.1: live thermostat with persistent wall-clock heating allowance."""
 import json, logging, os, time, signal
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -31,8 +31,7 @@ SEASON = "input_select.saison_ecs"
 BOOST = "input_boolean.boost_ecs"
 FAULT = "input_boolean.ecs_chauffe_inefficace"
 OLD = ("automation.ecs_consigne_fioul_tempo",
-       "automation.ecs_resistance_selon_tempo_et_temperature",
-       "automation.ecs_boost_manuel_resistance_3_heures")
+       "automation.ecs_resistance_selon_tempo_et_temperature")
 STOP = False
 
 def api(path, payload=None):
@@ -178,7 +177,7 @@ def main():
     owned = False
     last = None
     last_log = 0
-    LOG.info("ECS 0.2.0 : thermostat 50/55, échéance persistante, reprise sur conditions réelles")
+    LOG.info("ECS 0.2.1 : thermostat 50/55, échéance persistante, reprise sur conditions réelles")
     try:
         while not STOP:
             now = time.time()
@@ -187,6 +186,26 @@ def main():
                 def val(e): return rec.get(e, {}).get("state")
                 temp = fresh_temperature(rec, now)
                 enabled = val(ENABLE) == "on"
+                # Independent HA boost owns the contactor and its own timer.
+                # Never compete with a valid manual request, even if auto is disabled.
+                if val(BOOST) == "on":
+                    owned = False
+                    manual_safe = (val(GUARD) == "on" and official(rec, now)
+                                   and val(FAULT) == "off" and temp is not None
+                                   and 0 < temp < 55
+                                   and val(COLOR) in ("bleu", "blanc", "rouge")
+                                   and not (val(COLOR) == "rouge" and val(PERIOD) == "hp"))
+                    if manual_safe:
+                        fuel(50)
+                    else:
+                        call("input_boolean/turn_off", BOOST)
+                        cut()
+                        fuel(55)
+                    if last != ("manual", manual_safe):
+                        LOG.info("Dérogation manuelle : %s", "prioritaire" if manual_safe else "arrêt sécurité")
+                        last = ("manual", manual_safe)
+                    time.sleep(interval)
+                    continue
                 valid = (enabled and val(GUARD) == "on" and all(val(e) == "off" for e in OLD)
                          and val(AUTO) == "on" and val(SEASON) == "Hiver - Mixte"
                          and val(BOOST) == "off" and val(FAULT) == "off"
@@ -208,7 +227,7 @@ def main():
                     owned = True
                     if not proposal.electric:
                         cut()
-                        fuel(proposal.fuel_target)
+                        fuel(50 if proposal.phase == "expired" and val(PERIOD) == "hc" else proposal.fuel_target)
                     elif val(SW) == "on":
                         # Only an owned, bounded, running allowance may continue.
                         if (b.deadline is None or val(TIMER) != "active"
