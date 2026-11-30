@@ -1,4 +1,4 @@
-"""ECS 0.1.6: bounded Netatmo commands and fail-closed cloud handling."""
+"""ECS 0.2.0: live thermostat with persistent wall-clock heating allowance."""
 import json, logging, os, time, signal
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
-from policy import Cycle, Settings, Proposal, evaluate, unused_recharge, fresh_temperature, rearm_offpeak, offpeak_window, suspend_network, resume_budget, resume_ready
+from policy import Settings, HeatBudget, budget_decision, recover_timer, fresh_temperature, offpeak_window
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("ecs")
@@ -111,18 +111,6 @@ def confirm_start(timeout=45):
         time.sleep(3)
     return False
 
-def lock(cycle, reason):
-    cycle.phase, cycle.reason = "locked", reason
-    cycle.started = cycle.deadline = None
-
-def save(cycle, owned):
-    p = DATA / "active_cycle.tmp"
-    with p.open("w") as f:
-        json.dump({"schema": 2, "cycle": asdict(cycle), "owned": owned}, f)
-        f.flush()
-        os.fsync(f.fileno())
-    p.replace(DATA / "active_cycle.json")
-
 def stop(sig, frame):
     global STOP
     STOP = True
@@ -134,6 +122,49 @@ def official(records, now):
     return (attrs.get("officielle") is True and attrs.get("date") == date
             and records.get(PERIOD, {}).get("state") == ("hc" if local.hour >= 22 or local.hour < 6 else "hp"))
 
+def save_budget(budget):
+    p = DATA / "heat_budget.tmp"
+    with p.open("w") as f:
+        json.dump(asdict(budget), f)
+        f.flush()
+        os.fsync(f.fileno())
+    p.replace(DATA / "heat_budget.json")
+
+def load_budget(now, settings):
+    path = DATA / "heat_budget.json"
+    try:
+        b = HeatBudget(**json.loads(path.read_text()))
+        if ((b.started is None) != (b.deadline is None)
+                or (b.started is not None and not 0 <= b.started <= now
+                    < b.started + 86400 * 365
+                    and not b.finished)
+                or (b.deadline is not None and not b.started < b.deadline <= b.started + 7200)):
+            raise ValueError("budget invalide")
+        return b
+    except FileNotFoundError:
+        pass
+    except (ValueError, TypeError, OSError):
+        LOG.error("Budget illisible : attente nouvelle recharge")
+        slot = offpeak_window(now)
+        return HeatBudget(started=now-7200, deadline=now, finished=True,
+                          slot=slot.date().isoformat() if slot else None)
+    # Once only: recover the real timer deadline from the recorder, not a new 2 h.
+    try:
+        start = datetime.fromtimestamp(now-10800, ZoneInfo("UTC")).isoformat()
+        ids = ",".join((TIMER, SW, TEMP))
+        history = api("/history/period/" + start + "?" + urlencode({"filter_entity_id": ids}))
+        b = recover_timer(history, now, settings)
+        if b is not None:
+            LOG.info("Échéance originale récupérée : %s", datetime.fromtimestamp(b.deadline, ZoneInfo("Europe/Paris")))
+            return b
+    except Exception as exc:
+        LOG.warning("Migration historique indisponible : %s", exc)
+    # A previous allowance may be consumed. No additional electricity in this
+    # window without evidence of a new recharge; a later night/cold draw re-arms.
+    slot = offpeak_window(now)
+    return HeatBudget(started=now-7200, deadline=now, finished=True,
+                      slot=slot.date().isoformat() if slot else None)
+
 def main():
     global STOP
     signal.signal(signal.SIGTERM, stop)
@@ -141,34 +172,13 @@ def main():
     opts = json.loads((DATA / "options.json").read_text())
     settings = Settings(**{k: int(opts[k]) for k in asdict(Settings())})
     interval = max(10, min(30, int(opts["poll_seconds"])))
-    cycle = Cycle()
-    owned = False
-    recovery = False
-    pending_recovery = False
-    legacy_recovery = False
+    b = load_budget(time.time(), settings)
+    save_budget(b)
     next_start = get_start_pause()
-    try:
-        saved = json.loads((DATA / "active_cycle.json").read_text())
-        owned = bool(saved.get("owned"))
-        recovery = owned
-        prior = saved.get("cycle", {})
-        cycle.offpeak_slot = prior.get("offpeak_slot")
-        # The preceding release did not persist a cloud cooldown.
-        if not (DATA / "netatmo_pause.json").exists() and prior.get("reason") == "erreur : complément interrompu":
-            next_start = time.time() + START_PAUSE
-            set_start_pause(next_start)
-        # No restart of a spent/attempted electrical complement.
-        pending_recovery = prior.get("phase") == "fuel"
-        legacy_recovery = (saved.get("schema") != 2
-                           and prior.get("phase") == "locked"
-                           and prior.get("reason") in ("erreur : complément interrompu", "désactivé ou garde-fou",
-                                                       "redémarrage : ancien complément non repris"))
-        recovery = owned or pending_recovery or legacy_recovery
-    except (OSError, ValueError, TypeError):
-        pass
+    owned = False
     last = None
     last_log = 0
-    LOG.info("ECS 0.1.6 : coupure HA temporisée 120 s, pause ON 60 min sur erreur, confirmation locale")
+    LOG.info("ECS 0.2.0 : thermostat 50/55, échéance persistante, reprise sur conditions réelles")
     try:
         while not STOP:
             now = time.time()
@@ -177,165 +187,109 @@ def main():
                 def val(e): return rec.get(e, {}).get("state")
                 temp = fresh_temperature(rec, now)
                 enabled = val(ENABLE) == "on"
-                base_valid = (enabled and val(GUARD) == "on" and all(val(e) == "off" for e in OLD)
+                valid = (enabled and val(GUARD) == "on" and all(val(e) == "off" for e in OLD)
                          and val(AUTO) == "on" and val(SEASON) == "Hiver - Mixte"
                          and val(BOOST) == "off" and val(FAULT) == "off"
-                         and official(rec, now) and temp is not None and 0 <= temp <= 95
-                         and val(PUMP) in ("on", "off")
-                         and val(TIMER) in ("idle", "active") and val(COLOR) in ("bleu", "blanc", "rouge")
-                         and val(CUT_SCRIPT) in ("on", "off") and val(CUT_PAUSE) in ("active", "idle")
-                         and now >= next_start)
-                valid = base_valid and val(SW) in ("on", "off")
-                inactive = val(SW) == "off" and val(TIMER) == "idle"
-                if recovery and valid:
-                    proven = pending_recovery and inactive
-                    if legacy_recovery and inactive and 48 <= temp < 55:
-                        # A one-time migration of legacy locked state only, not a periodic history query.
-                        try:
-                            start = datetime.fromtimestamp(now-10800, ZoneInfo("UTC")).isoformat()
-                            rows = api("/history/period/" + start + "?" + urlencode({"filter_entity_id": TEMP}))
-                            proven = proven or (isinstance(rows, list) and len(rows) == 1
-                                                and unused_recharge(rec, rows[0], now=now, threshold=settings.rearm_below))
-                        except Exception as exc:
-                            LOG.warning("Migration recharge non prouvée : %s", exc)
-                    if proven and temp < 55:
-                        cycle = Cycle(phase="fuel", reason="reprise avant complément", offpeak_slot=cycle.offpeak_slot)
-                        LOG.info("Reprise recharge fioul non consommée : %.1f °C", temp)
-                    else:
-                        cut()
-                        fuel(55)
-                        lock(cycle, "redémarrage : ancien complément non repris")
-                    recovery = False
-                    pending_recovery = legacy_recovery = False
-                    save(cycle, owned)
+                         and official(rec, now) and temp is not None
+                         and val(PUMP) in ("on", "off") and val(SW) in ("on", "off")
+                         and val(TIMER) in ("idle", "active")
+                         and val(COLOR) in ("bleu", "blanc", "rouge")
+                         and val(CUT_SCRIPT) in ("on", "off") and val(CUT_PAUSE) in ("active", "idle"))
+                proposal = budget_decision(b, settings, now=now, temp=temp, color=val(COLOR),
+                                           period=val(PERIOD), pump=val(PUMP), valid=valid)
+                save_budget(b)
+                controlled = enabled and val(SEASON) == "Hiver - Mixte"
                 if not valid:
-                    # If an electrical start was never attempted, retain eligibility.
-                    keep = (cycle.phase == "fuel" and inactive)
-                    suspended = (base_valid and val(SW) in ("unknown", "unavailable")
-                                 and suspend_network(cycle, settings, now=now, temp=temp,
-                                                     pump=val(PUMP), color=val(COLOR), period=val(PERIOD)))
-                    if owned or (enabled and val(SEASON) == "Hiver - Mixte"):
+                    if owned or controlled:
                         cut()
                         fuel(55)
-                    if suspended:
-                        pass  # Preserve original deadline; cut() remains active.
-                    elif keep:
-                        cycle.reason = "recharge suspendue : données indisponibles"
-                    else:
-                        lock(cycle, "désactivé ou garde-fou")
                     owned = False
                 else:
                     owned = True
-                    if rearm_offpeak(cycle, rec, now=now, temp=temp):
-                        save(cycle, owned)
-                        LOG.info("Nouveau complément HC autorisé : %.1f °C, sans reprise ancienne", temp)
-                    previous = cycle.phase == "electric"
-                    # Do not start the complement until both real fuel setpoints have caught up.
-                    if cycle.phase == "suspended":
-                        if not resume_budget(cycle, settings, now, temp, val(PUMP), val(COLOR), val(PERIOD)):
-                            lock(cycle, "cible électrique atteinte" if temp >= 55 else "reprise interdite : sécurité ou échéance")
-                            proposal = Proposal("locked", 55, False, cycle.reason)
-                        elif not resume_ready(cycle, rec, now):
-                            proposal = Proposal("suspended", 55, False, cycle.reason)
-                        elif val(DAY) not in ("50", "50.0") or val(NIGHT) not in ("50", "50.0"):
-                            proposal = Proposal("suspended", 50, False, "attente consignes fioul 50")
-                        else:
-                            cycle.phase, cycle.reason, cycle.resumed = "electric", "reprise unique après coupure Legrand", True
-                            proposal = Proposal("electric", 50, True, cycle.reason, int(cycle.deadline - now))
-                            LOG.info("Reprise unique : échéance initiale conservée, reste %s s", proposal.remaining_seconds)
-                    elif (cycle.phase == "fuel" and temp < 55
-                            and (val(COLOR) != "rouge" or val(PERIOD) == "hc")
-                            and (val(DAY) not in ("50", "50.0") or val(NIGHT) not in ("50", "50.0")
-                                 or val(CUT_PAUSE) != "idle" or val(CUT_SCRIPT) != "off"
-                                 or val(SW) != "off" or val(TIMER) != "idle")):
-                        proposal = Proposal("fuel", 50, False, "attente confirmation consignes fioul 50")
-                    else:
-                        proposal = evaluate(cycle, settings, now=now, temp=temp, color=val(COLOR),
-                                            period=val(PERIOD), pump=val(PUMP), allowed=True)
-                    if proposal.electric and not previous:
-                        slot = offpeak_window(now)
-                        if slot is not None:
-                            cycle.offpeak_slot = slot.date().isoformat()
-                    save(cycle, owned)
-                    if proposal.electric and previous:
-                        # An external cut, expired timer or contradictory fuel target locks the cycle.
-                        if (val(SW) != "on" or val(TIMER) != "active"
-                            or float(val(DAY)) != 50 or float(val(NIGHT)) != 50):
+                    if not proposal.electric:
+                        cut()
+                        fuel(proposal.fuel_target)
+                    elif val(SW) == "on":
+                        # Only an owned, bounded, running allowance may continue.
+                        if (b.deadline is None or val(TIMER) != "active"
+                                or val(DAY) not in ("50","50.0") or val(NIGHT) not in ("50","50.0")):
                             cut()
                             fuel(55)
-                            lock(cycle, "coupure externe : aucun redémarrage")
-                    elif proposal.electric:
+                    else:
+                        # Cancel a stale timer only with contactor confirmed OFF.
+                        cut()
                         fuel(50)
-                        if (float(get(DAY)) == float(get(NIGHT)) == 50 and get(PUMP) == "off"
+                        def fresh_zero():
+                            try:
+                                for e in (SW, "sensor.chauffe_eau_puissance"):
+                                    r = rec[e]
+                                    stamp = datetime.fromisoformat(r.get("last_reported") or r["last_updated"]).timestamp()
+                                    if not 0 <= now-stamp <= 180:
+                                        return False
+                                return float(val("sensor.chauffe_eau_puissance")) == 0
+                            except (ValueError, KeyError, TypeError):
+                                return False
+                        if (now >= next_start and fresh_zero()
+                                and val(CUT_PAUSE) == "idle" and val(CUT_SCRIPT) == "off"
+                                and float(get(DAY)) == float(get(NIGHT)) == 50 and get(PUMP) == "off"
                                 and get(ENABLE) == get(GUARD) == "on" and get(SW) == "off"
                                 and get(TIMER) == "idle" and get(CUT_PAUSE) == "idle"
                                 and get(CUT_SCRIPT) == "off" and get(FAULT) == "off"
-                                and get(BOOST) == "off" and 50 <= float(get(TEMP)) < 55):
-                            seconds = min(7140, int(min(cycle.deadline, cycle.started + settings.electric_max_minutes * 60)-time.time())-60)
-                            if seconds <= 0:
-                                raise RuntimeError("délai insuffisant")
-                            call("timer/start", TIMER, duration=seconds)
-                            if get(TIMER) != "active" or get(ENABLE) != "on" or get(GUARD) != "on":
-                                raise RuntimeError("parachute non confirmé")
-                            # Persist BEFORE the one permitted ON; errors/timeouts are ambiguous.
-                            next_start = time.time() + START_PAUSE
-                            set_start_pause(next_start)
-                            call("switch/turn_on", SW)
-                            if not confirm_start():
-                                raise RuntimeError("contacteur non confirmé après attente locale")
-                            set_start_pause(0)
-                            next_start = 0
-                            LOG.info("Complément électrique démarré, limite %s secondes", seconds)
-                        else:
-                            cut()
-                            fuel(55)
-                            lock(cycle, "interverrouillage non confirmé")
-                    else:
-                        cut()
-                        fallback = cycle.phase == "locked" and cycle.reason != "cible électrique atteinte"
-                        fuel(55 if fallback else proposal.fuel_target)
-                if not recovery:
-                    save(cycle, owned)
-                event = {"phase": cycle.phase, "reason": cycle.reason, "active": valid,
-                         "temp": temp, "color": val(COLOR), "period": val(PERIOD),
-                         "pump": val(PUMP), "resistance": val(SW), "day": val(DAY), "night": val(NIGHT),
+                                and get(BOOST) == "off" and get(AUTO) == "on"
+                                and get(SEASON) == "Hiver - Mixte"
+                                and 50 <= float(get(TEMP)) < 55
+                                and get(COLOR) in ("bleu","blanc","rouge") and get(PERIOD) in ("hp","hc")
+                                and not (get(COLOR) == "rouge" and get(PERIOD) == "hp")):
+                            if b.deadline is None:
+                                b.started = time.time()
+                                b.deadline = b.started + settings.electric_max_minutes * 60
+                                slot = offpeak_window(b.started)
+                                b.slot = slot.date().isoformat() if slot else b.slot
+                                save_budget(b)
+                            seconds = int(min(b.deadline, b.started + settings.electric_max_minutes*60)-time.time())-60
+                            if seconds > 0:
+                                call("timer/start", TIMER, duration=seconds)
+                                if get(TIMER) != "active" or get(ENABLE) != "on" or get(GUARD) != "on":
+                                    raise RuntimeError("parachute non confirmé")
+                                next_start = time.time() + START_PAUSE
+                                set_start_pause(next_start)
+                                call("switch/turn_on", SW)
+                                if not confirm_start():
+                                    raise RuntimeError("contacteur non confirmé")
+                                # Minimum 2 min between successful ON commands; 60 min on ambiguity.
+                                next_start = time.time() + 120
+                                set_start_pause(next_start)
+                                LOG.info("Complément électrique autorisé, limite restante %s secondes", seconds)
+                event = {"phase": proposal.phase, "reason": proposal.reason, "active": valid,
+                         "temp": temp, "color": val(COLOR), "period": val(PERIOD), "pump": val(PUMP),
+                         "resistance": val(SW), "day": val(DAY), "night": val(NIGHT),
                          "power": val("sensor.chauffe_eau_puissance"),
-                         "remaining": max(0, int(cycle.deadline-now)) if cycle.deadline else 0,
-                         "netatmo_pause_seconds": max(0, int(next_start-now))}
-                key = (event["phase"], event["reason"], event["active"], event["day"], event["resistance"])
+                         "remaining": max(0,int(b.deadline-now)) if b.deadline else 0,
+                         "netatmo_pause_seconds": max(0,int(next_start-now))}
+                key = (event["phase"],event["reason"],event["active"],event["day"],event["resistance"])
                 if key != last or now-last_log >= 300:
                     LOG.info("%s", json.dumps(event, ensure_ascii=False))
-                    last, last_log = key, now
+                    last,last_log = key,now
             except Exception as exc:
-                LOG.error("Erreur contrôle : %s", exc)
-                if cycle.phase == "fuel":
-                    cycle.reason = "recharge suspendue : erreur avant complément"
-                else:
-                    lock(cycle, "erreur : complément interrompu")
+                LOG.error("Contrôle suspendu : %s", exc)
                 if owned:
                     try:
                         cut()
-                    except Exception as e:
-                        LOG.error("Coupure non confirmée : parachute requis : %s", e)
+                    except Exception:
+                        LOG.exception("Coupure non confirmée")
                     try:
                         fuel(55)
-                    except Exception as e:
-                        LOG.error("Secours fioul non confirmé : %s", e)
-                if not recovery:
-                    save(cycle, owned)
+                    except Exception:
+                        LOG.exception("Secours fioul non confirmé")
             time.sleep(interval)
     finally:
         if owned:
             try:
                 cut()
-            except Exception:
-                LOG.exception("Arrêt : coupure non confirmée")
-            try:
                 fuel(55)
             except Exception:
-                LOG.exception("Arrêt : secours fioul non confirmé")
-            if not recovery:
-                save(cycle, owned)
+                LOG.exception("Arrêt : vérifier coupure")
+        save_budget(b)
 
 if __name__ == "__main__":
     main()
