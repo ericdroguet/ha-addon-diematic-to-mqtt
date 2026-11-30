@@ -24,6 +24,8 @@ class Cycle:
     started: float | None = None
     reason: str = "attente nouveau cycle"
     offpeak_slot: str | None = None
+    resumed: bool = False
+    suspended_at: float | None = None
 
 @dataclass(frozen=True)
 class Proposal:
@@ -71,11 +73,55 @@ def evaluate(cycle, settings, *, now, temp, color, period, pump, allowed):
         if temp >= settings.fuel_target and pump == "off":
             cycle.phase = "electric"
             cycle.started = now
+            cycle.resumed = False
+            cycle.suspended_at = None
             cycle.deadline = now + settings.electric_max_minutes * 60
             cycle.reason = "début complément simulé"
             return Proposal("electric", target, True, cycle.reason, settings.electric_max_minutes * 60)
         return Proposal("fuel", target, False, "attente 50 °C et fin pompe ECS")
     return Proposal("locked", target, False, cycle.reason)
+
+def resume_budget(cycle, settings, now, temp, pump, color, period):
+    """Keep the original wall-clock deadline, including all downtime."""
+    return (cycle.resumed is False and cycle.started is not None
+            and cycle.deadline is not None
+            and isfinite(cycle.started) and isfinite(cycle.deadline)
+            and cycle.started <= now
+            and now + 60 < min(cycle.deadline, cycle.started + settings.electric_max_minutes * 60)
+            and 50 <= temp < settings.electric_target
+            and pump == "off" and color in ("bleu", "blanc", "rouge")
+            and period in ("hp", "hc") and not (color == "rouge" and period == "hp"))
+
+
+def suspend_network(cycle, settings, *, now, temp, pump, color, period):
+    if cycle.phase not in ("electric", "suspended") or not resume_budget(
+            cycle, settings, now, temp, pump, color, period):
+        return False
+    if cycle.phase == "electric":
+        cycle.phase = "suspended"
+        cycle.suspended_at = now
+        cycle.reason = "complément suspendu : communication Legrand"
+    return True
+
+
+def resume_ready(cycle, records, now):
+    """Require fresh OFF and zero power after outage, no pending cut or timer."""
+    if cycle.phase != "suspended" or cycle.suspended_at is None:
+        return False
+    try:
+        for entity in ("switch.chauffe_eau", "sensor.chauffe_eau_puissance"):
+            r = records[entity]
+            stamp = datetime.fromisoformat(r.get("last_reported") or r["last_updated"]).timestamp()
+            if not (cycle.suspended_at <= stamp <= now and now - stamp <= 180):
+                return False
+        return (records["switch.chauffe_eau"]["state"] == "off"
+                and float(records["sensor.chauffe_eau_puissance"]["state"]) == 0
+                and records["timer.ecs_hybride_limite"]["state"] == "idle"
+                and records["timer.ecs_netatmo_pause_coupure"]["state"] == "idle"
+                and records["script.ecs_netatmo_coupure"]["state"] == "off")
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return False
+
 
 def offpeak_window(now):
     local = datetime.fromtimestamp(now, ZoneInfo("Europe/Paris"))
