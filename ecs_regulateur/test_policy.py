@@ -1,6 +1,6 @@
 import unittest
 from dataclasses import asdict
-from policy import Cycle, Settings, evaluate, restore, unused_recharge, fresh_temperature
+from policy import Cycle, Settings, evaluate, restore, unused_recharge, fresh_temperature, rearm_offpeak
 
 class PolicyTest(unittest.TestCase):
     def setUp(self):
@@ -81,6 +81,34 @@ class PolicyTest(unittest.TestCase):
         self.assertIsNone(fresh_temperature(records, now+130))
         records["sensor.hot_water_temp"]["state"] = "unavailable"
         self.assertIsNone(fresh_temperature(records, now))
+
+    def test_new_offpeak_complement(self):
+        from datetime import datetime
+        now = datetime.fromisoformat("2026-11-30T22:17:00+01:00").timestamp()
+        rec = {"sensor.calendrier_tempo_periode": {"state": "hc"},
+               "switch.chauffe_eau": {"state": "off"},
+               "timer.ecs_hybride_limite": {"state": "idle"},
+               "sensor.chauffe_eau_puissance": {"state": "0"},
+               "timer.ecs_netatmo_pause_coupure": {"state": "idle"},
+               "script.ecs_netatmo_coupure": {"state": "off"},
+               "input_datetime.ecs_debut_chauffe": {"attributes": {"timestamp": now - 86400}}}
+        self.c.reason = "redémarrage : ancien complément non repris"
+        self.assertTrue(rearm_offpeak(self.c, rec, now=now, temp=52.4))
+        self.assertFalse(self.run_at(now=now, temp=52.4, color="rouge", period="hc", pump="on").electric)
+        self.assertTrue(self.run_at(now=now+300, temp=52.4, color="rouge", period="hc").electric)
+        self.run_at(now=now+7500, temp=52.4, color="rouge", period="hc")
+        self.c.reason = "désactivé ou garde-fou"
+        self.assertFalse(rearm_offpeak(self.c, rec, now=now+7500, temp=52.4))
+        self.c = Cycle(reason="redémarrage : ancien complément non repris")
+        rec["input_datetime.ecs_debut_chauffe"]["attributes"]["timestamp"] = now
+        self.assertFalse(rearm_offpeak(self.c, rec, now=now+600, temp=52.4))
+        rec["input_datetime.ecs_debut_chauffe"]["attributes"]["timestamp"] = now-86400
+        rec["switch.chauffe_eau"]["state"] = "on"
+        self.assertFalse(rearm_offpeak(self.c, rec, now=now, temp=52.4))
+        rec["switch.chauffe_eau"]["state"] = "off"
+        self.assertFalse(rearm_offpeak(self.c, rec, now=now-3600, temp=52.4))
+        self.c.reason = "durée électrique maximale"
+        self.assertFalse(rearm_offpeak(self.c, rec, now=now, temp=52.4))
 
 if __name__ == "__main__":
     unittest.main()
