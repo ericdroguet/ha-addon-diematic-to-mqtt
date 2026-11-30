@@ -227,3 +227,82 @@ def restore(data, now, settings):
         return c
     except (TypeError, ValueError):
         return Cycle(reason="état persistant invalide")
+
+
+@dataclass
+class HeatBudget:
+    """One wall-clock allowance per recharge; persists across network/app interruptions."""
+    started: float | None = None
+    deadline: float | None = None
+    finished: bool = False
+    slot: str | None = None
+
+    def reset(self):
+        self.started = self.deadline = None
+        self.finished = False
+
+def budget_decision(b, settings, *, now, temp, color, period, pump, valid):
+    """No historical error latch: a live guard simply suspends the current allowance."""
+    if not valid:
+        return Proposal("suspended", 55, False, "attente conditions valides")
+    if color == "rouge" and period == "hp":
+        return Proposal("fuel", 55, False, "rouge HP")
+    slot = offpeak_window(now)
+    slot_id = slot.date().isoformat() if slot else None
+    if temp < settings.rearm_below and (b.deadline is None or b.finished or now >= b.deadline):
+        b.reset()
+        b.slot = slot_id or b.slot
+    elif slot_id and b.slot != slot_id and (b.finished or b.deadline is None or now >= b.deadline):
+        # A new night permits one fresh recharge, never extends a running allowance.
+        b.reset()
+        b.slot = slot_id
+    if temp >= settings.electric_target:
+        b.finished = True
+        b.slot = slot_id or b.slot
+        return Proposal("complete", 50, False, "55 °C atteints")
+    if b.deadline is not None and (b.started is None or now < b.started or now >= b.deadline
+                                    or now >= b.started + settings.electric_max_minutes * 60):
+        b.finished = True
+        return Proposal("expired", 55, False, "durée maximale atteinte")
+    if b.finished:
+        if temp <= settings.fuel_target and b.deadline is None:
+            b.reset()
+        else:
+            return Proposal("complete", 55 if b.deadline is not None and now >= b.deadline else 50,
+                            False, "attente prochaine recharge")
+    if temp < settings.fuel_target or pump != "off":
+        return Proposal("fuel", 50, False, "attente 50 °C et pompe arrêtée")
+    if b.deadline is not None and min(b.deadline, b.started + settings.electric_max_minutes * 60) - now <= 60:
+        b.finished = True
+        return Proposal("expired", 55, False, "durée restante insuffisante")
+    return Proposal("electric", 50, True, "complément requis",
+                    int(b.deadline - now) if b.deadline is not None else settings.electric_max_minutes * 60)
+
+def recover_timer(history, now, settings):
+    """One-time migration, only on proven active timer and recorded network interruption."""
+    try:
+        by_id = {rows[0].get("entity_id"): rows for rows in history if rows}
+        if all(e in by_id for e in ("timer.ecs_hybride_limite", "switch.chauffe_eau", "sensor.hot_water_temp")):
+            timers, switches, temperatures = (by_id[e] for e in ("timer.ecs_hybride_limite", "switch.chauffe_eau", "sensor.hot_water_temp"))
+        else:
+            timers, switches, temperatures = history
+        active = [r for r in timers if r["state"] == "active"]
+        if not active:
+            return None
+        row = active[-1]
+        stamp = lambda r: datetime.fromisoformat(r.get("last_changed") or r["last_updated"]).timestamp()
+        start = stamp(row)
+        deadline = datetime.fromisoformat(row["attributes"]["finishes_at"]).timestamp()
+        if not start <= now < deadline <= start + settings.electric_max_minutes * 60:
+            return None
+        if not any(r["state"] == "on" and start <= stamp(r) < deadline for r in switches):
+            return None
+        if not any(r["state"] in ("unknown", "unavailable") and start < stamp(r) < deadline for r in switches):
+            return None
+        if any(float(r["state"]) >= 55 for r in temperatures
+               if stamp(r) >= start and r["state"] not in ("unknown", "unavailable")):
+            return None
+        slot = offpeak_window(start)
+        return HeatBudget(started=start, deadline=deadline, slot=slot.date().isoformat() if slot else None)
+    except (ValueError, KeyError, TypeError, IndexError, OverflowError):
+        return None
