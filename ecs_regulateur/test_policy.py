@@ -145,8 +145,8 @@ class PolicyTest(unittest.TestCase):
 
 class BudgetTest(unittest.TestCase):
     def setUp(self):
-        from policy import HeatBudget
-        self.b = HeatBudget(started=100, deadline=7300)
+        from policy import HeatBudget, offpeak_window
+        self.b = HeatBudget(started=100, deadline=7300, slot=offpeak_window(100).date().isoformat())
         self.s = Settings()
     def decide(self, now=200, temp=52, color="blanc", period="hp", pump="off", valid=True):
         from policy import budget_decision
