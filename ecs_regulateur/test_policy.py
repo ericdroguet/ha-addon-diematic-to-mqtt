@@ -1,6 +1,6 @@
 import unittest
 from dataclasses import asdict
-from policy import Cycle, Settings, evaluate, restore, unused_recharge, fresh_temperature, rearm_offpeak
+from policy import Cycle, Settings, evaluate, restore, unused_recharge, fresh_temperature, rearm_offpeak, suspend_network, resume_budget, resume_ready
 
 class PolicyTest(unittest.TestCase):
     def setUp(self):
@@ -12,6 +12,39 @@ class PolicyTest(unittest.TestCase):
     def arm(self):
         self.run_at()
         self.assertTrue(self.run_at(now=200, temp=50).electric)
+    def test_network_suspend_preserves_deadline(self):
+        self.arm()
+        self.assertTrue(suspend_network(self.c, self.s, now=300, temp=52, pump="off", color="rouge", period="hc"))
+        self.assertEqual((self.c.phase, self.c.started, self.c.deadline, self.c.suspended_at),
+                         ("suspended", 200, 7400, 300))
+        self.assertTrue(suspend_network(self.c, self.s, now=400, temp=52, pump="off", color="rouge", period="hc"))
+        self.assertEqual(self.c.suspended_at, 300)
+        self.assertFalse(resume_budget(self.c, self.s, 7340, 52, "off", "rouge", "hc"))
+        self.assertFalse(resume_budget(self.c, self.s, 400, 55, "off", "rouge", "hc"))
+        self.assertFalse(resume_budget(self.c, self.s, 400, 52, "on", "rouge", "hc"))
+        self.assertFalse(resume_budget(self.c, self.s, 400, 52, "off", "rouge", "hp"))
+        self.c.resumed = True
+        self.assertFalse(resume_budget(self.c, self.s, 400, 52, "off", "rouge", "hc"))
+
+    def test_network_resume_requires_fresh_off_zero_and_no_pending_cut(self):
+        self.arm()
+        suspend_network(self.c, self.s, now=300, temp=52, pump="off", color="rouge", period="hc")
+        rec = {"switch.chauffe_eau": {"state": "off", "last_reported": "1970-01-01T00:05:10+00:00"},
+               "sensor.chauffe_eau_puissance": {"state": "0", "last_reported": "1970-01-01T00:05:10+00:00"},
+               "timer.ecs_hybride_limite": {"state": "idle"},
+               "timer.ecs_netatmo_pause_coupure": {"state": "idle"},
+               "script.ecs_netatmo_coupure": {"state": "off"}}
+        self.assertTrue(resume_ready(self.c, rec, 320))
+        self.assertFalse(resume_ready(self.c, rec, 500))
+        rec["sensor.chauffe_eau_puissance"]["state"] = "2400"
+        self.assertFalse(resume_ready(self.c, rec, 320))
+        rec["sensor.chauffe_eau_puissance"]["state"] = "0"
+        rec["timer.ecs_netatmo_pause_coupure"]["state"] = "active"
+        self.assertFalse(resume_ready(self.c, rec, 320))
+        rec["timer.ecs_netatmo_pause_coupure"]["state"] = "idle"
+        rec["switch.chauffe_eau"]["last_reported"] = "1970-01-01T00:04:59+00:00"
+        self.assertFalse(resume_ready(self.c, rec, 320))
+
     def test_tariff(self):
         for color in ("bleu", "blanc", "rouge"):
             for period in ("hp", "hc"):
