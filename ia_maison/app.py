@@ -13,6 +13,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import thermal
+import inertia
 
 LOG = logging.getLogger("ia_maison")
 DATA = Path("/data/observation")
@@ -132,6 +133,7 @@ def clean(raw, now):
             continue
         a = r.get("attributes") or {}
         state = scalar(r.get("state"))
+        if eid in (inertia.MODE,inertia.STATE) and r.get("state") in ("schedule","at_home","asleep","away","vacation"):state=r["state"]
         if domain in PRIVATE:
             state = "home" if state == "home" else "not_home" if state == "not_home" else None
         attrs = {}
@@ -147,6 +149,7 @@ def clean(raw, now):
                     val = scalar(v)
                     if val is not None:
                         attrs[k] = val
+        attrs.update(inertia.context_attrs(eid,a))
         if eid == DIEMATIC_PROOF:
             for k in ("read_at",*DIEMATIC_KEYS.values()):
                 v=scalar(a.get(k))
@@ -1281,6 +1284,7 @@ class ReplayCandidate:
         self.thermal=thermal.Shadow()
         self.solar=thermal.Shadow()
         self.long_horizon=LongHorizon()
+        self.inertia=inertia.Inertia()
         self.profiles=profiles
         self.base_profiles={k:{a:b for a,b in p.items() if a not in ("solar_surfaces","solar_cover_memory")} for k,p in profiles.items()}
         self.solar_profiles={k:p for k,p in profiles.items() if p.get("solar_surfaces")}
@@ -1307,15 +1311,16 @@ class ReplayCandidate:
         q=self.thermal.observe(t,rows,f,self.base_profiles,p)
         self.solar.observe(t,rows,f,self.solar_profiles,q)
         self.long_horizon.observe(t,rows,self.profiles,f)
+        self.inertia.observe(t,rows,self.profiles)
     def report(self):
         return {"snapshots":self.samples,"inferred_snapshots":self.inferred,
                 "first":dt.datetime.fromtimestamp(self.first,dt.timezone.utc).isoformat() if self.first is not None else None,
                 "last":dt.datetime.fromtimestamp(self.last,dt.timezone.utc).isoformat() if self.last is not None else None,
                 "base":replay_summary(self.base),"thermal":replay_summary(self.thermal),"solar":replay_summary(self.solar),
-                "long_horizon":self.long_horizon.summary()}
+                "long_horizon":self.long_horizon.summary(),"inertia":self.inertia.report()}
     def weights(self):
         return {"base":self.base.rooms,"thermal":self.thermal.rooms,"solar":self.solar.rooms,
-                "long_horizon":self.long_horizon.rooms}
+                "long_horizon":self.long_horizon.rooms,"inertia":self.inertia.rooms}
 
 def replay_entity_ids(profiles):
     ids=set(REPLAY_CORE)|set(WATCH_SETTINGS)|{DIEMATIC_PROOF,"sun.sun","weather.forecast_maison"}
@@ -1729,6 +1734,13 @@ def main():
     replay_thread.start()
     replay_validators=None
     long_live=None
+    inertia_live=inertia.Inertia()
+    inertia_seeds={}
+    last_inertia_save=0
+    try:
+        saved=json.loads((DATA/"inertia_live.json").read_text())
+        if saved.get("schema")==1:inertia_live=inertia.Inertia(saved.get("rooms",{}))
+    except (OSError,ValueError,TypeError):pass
     last_long_save=0
     last_prune = 0
     last_save = 0
@@ -1851,6 +1863,26 @@ def main():
             except Exception as exc:
                 long_view={"status":"error","error":type(exc).__name__,"control":False}
                 LOG.warning("Previsions multi-horizons: %s",type(exc).__name__)
+            inertia_view={"control":False,"status":"initialisation"}
+            try:
+                if profile_ok:
+                    inertia_live.observe(now,rows,profiles)
+                    if not inertia_seeds and not replay_thread.is_alive():
+                        try:
+                            replay=json.loads((DATA/"history_replay.json").read_text())
+                            inertia_seeds={k:inertia.Inertia(v["inertia"]) for k,v in replay["models"].items() if "inertia" in v and k!="archive_strict"}
+                        except (OSError,ValueError,KeyError):pass
+                    targets={eid:{str(h):dict(zip(("target_c","source"),inertia.target(rows,eid,now+h*3600))) for h in LONG_HOURS} for eid in profiles}
+                    inertia_view={"control":False,"status":"observation","live":inertia_live.report(),
+                      "historical":{k:m.report() for k,m in inertia_seeds.items()},
+                      "scenarios":{k:m.scenarios(now,rows,profiles) for k,m in inertia_seeds.items()},
+                      "future_targets":targets,"weather":{str(h):inertia.weather(rows,now,now+h*3600) for h in LONG_HOURS}}
+                    if now-last_inertia_save>=300:
+                        atomic_json(DATA/"inertia_live.json",{"schema":1,"rooms":inertia_live.rooms})
+                        last_inertia_save=now
+            except Exception as exc:
+                inertia_view={"control":False,"status":"error","error":type(exc).__name__}
+                LOG.warning("Inertie: %s",type(exc).__name__)
             q={}
             for r in rows.values():
                 q[r["q"]]=q.get(r["q"],0)+1
@@ -1863,7 +1895,7 @@ def main():
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
                           settings_journal=journal_view, energy_observation=energy_view, experiments=experiment, diagnostics=diagnostics,
-                          historical_live_validation=replay_live,long_horizon=long_view,
+                          historical_live_validation=replay_live,long_horizon=long_view,inertia=inertia_view,
                           diematic_freshness={"status":rows.get(DIEMATIC_PROOF,{}).get("proof_status","missing"),
                               "proof_age_seconds":round(now-rows[DIEMATIC_PROOF]["s"],1) if number(rows.get(DIEMATIC_PROOF,{}).get("s")) is not None else None,
                               "confirmed_count":sum(r.get("freshness_source")=="modbus_confirmed" for r in rows.values()),
