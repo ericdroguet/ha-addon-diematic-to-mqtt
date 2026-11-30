@@ -71,7 +71,7 @@ def val(rows,eid):
     return num(r.get("s")) if r else None
 
 class Inertia:
-    """Separate observed 30-min night windows, heating/residual/cooling.
+    """Separate observed 30-min night windows (10 min residual), heating/residual/cooling.
     Effective room response, not isolated building fabric or measured watts."""
     def __init__(self,saved=None):
         self.rooms=saved if isinstance(saved,dict) else {}
@@ -105,9 +105,10 @@ class Inertia:
             if phase=="unknown":continue
             if q:
                 q["last"]=t;q["ext_sum"]+=ext*gap;q["seconds"]+=gap
-                if now-q["t"]>=1800:
+                window=600 if phase=="residual" else 1800
+                if now-q["t"]>=window:
                     elapsed=(now-q["t"])/3600
-                    if elapsed<=.55 and abs(t-q["temp"])<=2 and q["seconds"]>0:
+                    if elapsed<=(window+180)/3600 and abs(t-q["temp"])<=2 and q["seconds"]>0:
                         rate=(t-q["temp"])/elapsed
                         diff=q["ext_sum"]/q["seconds"]-(t+q["temp"])/2
                         z=m["phases"][phase];z["n"]+=1;z["sum_rate"]+=rate
@@ -122,7 +123,7 @@ class Inertia:
             out[eid]={"phases":{key:{"windows":z["n"],"mean_c_per_hour":round(z["sum_rate"]/z["n"],3) if z["n"] else None} for key,z in p.items()},
                 "effective_time_constant_h":round(1/k,1) if k is not None and k>.001 else None,
                 "cooling_coefficient_per_hour":k if k is not None and k>0 else None,
-                "validated":False,"scope":"night only; residual 30 min assumed; effective response incl neighbour and internal gains"}
+                "validated":False,"scope":"night only; 10 min residual samples within assumed 30 min decay period; effective response incl neighbour and internal gains"}
         return out
     def scenarios(self,now,rows,profiles):
         out={}
