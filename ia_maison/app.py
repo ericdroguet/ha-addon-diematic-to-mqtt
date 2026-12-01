@@ -1591,9 +1591,47 @@ def knowledge_view():
                 "catalog":CATALOG,"annotations":current["entities"],
                 "events":current["events"][-100:],"event_count":len(current["events"])}
 
+# Read-only report slicing; keep /api/status unchanged for the existing dashboard.
+STATUS_RESPONSE_LIMIT = 40000
+
+def status_report(path):
+    from urllib.parse import unquote
+    parts = [unquote(p) for p in path[len("/api/status/"):].split("/") if p]
+    with LOCK:
+        if parts == ["sections"]:
+            value = {"version": STATUS.get("version"), "last_snapshot": STATUS.get("last_snapshot"),
+                     "sections": {k: len(json.dumps(v, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+                                  for k,v in STATUS.items()},
+                     "usage": "/api/status/<section>/<nested_key_or_list_index>"}
+        elif parts == ["overview"]:
+            value = {k:v for k,v in STATUS.items() if not isinstance(v,(dict,list))}
+            value["quality"] = STATUS.get("quality")
+        else:
+            value = STATUS
+            for part in parts:
+                if isinstance(value,dict) and part in value:
+                    value = value[part]
+                elif isinstance(value,list) and part.isascii() and part.isdigit() and len(part)<=9 and int(part)<len(value):
+                    value = value[int(part)]
+                else:
+                    return 404, b'{"error":"Unknown status section"}'
+        body = json.dumps(value,ensure_ascii=False,allow_nan=False).encode("utf-8")
+        if len(body)>STATUS_RESPONSE_LIMIT:
+            summary = {"too_large":True,"bytes":len(body),"path":path,
+                       "usage":"Append a nested key or list index to the path."}
+            if isinstance(value,dict):
+                summary.update({"available_keys":list(value)[:100],"key_count":len(value)})
+            elif isinstance(value,list):
+                summary["item_count"] = len(value)
+            body = json.dumps(summary,ensure_ascii=False,allow_nan=False).encode("utf-8")
+            if len(body)>STATUS_RESPONSE_LIMIT:
+                body = b'{"too_large":true,"usage":"Request a smaller nested section."}'
+        return 200, body
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
+        status = 200
         if path == "/":
             body = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8").replace("__APP_VERSION__",APP_VERSION).encode("utf-8")
             content_type = "text/html; charset=utf-8"
@@ -1624,6 +1662,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/knowledge":
             body = json.dumps(knowledge_view(),ensure_ascii=False,allow_nan=False).encode()
             content_type = "application/json; charset=utf-8"
+        elif path.startswith("/api/status/"):
+            status, body = status_report(path)
+            content_type = "application/json; charset=utf-8"
         elif path in ("/health", "/api/status"):
             with LOCK:
                 body = json.dumps(STATUS, ensure_ascii=False, allow_nan=False, indent=2).encode()
@@ -1631,7 +1672,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
