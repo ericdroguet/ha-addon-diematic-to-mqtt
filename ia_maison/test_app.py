@@ -484,5 +484,61 @@ class TestInertia(unittest.TestCase):
         self.assertGreater(report["effective_time_constant_h"],0)
         self.assertFalse(report["validated"])
 
+
+class TestHeatObserver(unittest.TestCase):
+    def rows(self,flow=3,dep=50,ret=45,age=10):
+        p="sensor.wilo_circuit_c_"
+        values={p+"debit_estime":flow,p+"compteur_vie_module":100,
+                p+"erreurs_consecutives":0,p+"code_defaut_wilo":0,
+                p+"mode_regulation_brut":4,p+"consigne_bus_relative":64.5,
+                "sensor.shellyplusuni_c88a7beb1558_temperature_2":dep,
+                "sensor.shellyplusuni_c88a7beb1558_temperature":ret}
+        return {k:{"s":v,"q":"ok","age":age,"a":{}} for k,v in values.items()}
+
+    def test_persistent_kwh_and_gaps(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"heat.json"
+            h=app.HeatObserver(p)
+            t=1700000000
+            h.observe(t,self.rows(),60)
+            r=h.observe(t+60,self.rows(),60)
+            self.assertAlmostEqual(r["instant"]["kw"],17.445,places=3)
+            self.assertAlmostEqual(r["total_kwh"],17.445/60,places=4)
+            self.assertAlmostEqual(r["coverage"],1)
+            total=r["total_kwh"]
+            r=h.observe(t+120,self.rows(age=500),60)
+            self.assertFalse(r["instant"]["valid"])
+            self.assertEqual(r["total_kwh"],total)
+            h.observe(t+180,self.rows(),60)
+            r=h.observe(t+600,self.rows(),60)
+            self.assertEqual(r["total_kwh"],total)
+            restarted=app.HeatObserver(p)
+            r=restarted.observe(t+660,self.rows(),60)
+            self.assertEqual(r["total_kwh"],total)
+            r=restarted.observe(t+720,self.rows(),60)
+            self.assertAlmostEqual(r["total_kwh"],2*17.445/60,places=4)
+            for key in ("hours","days","months","years"):
+                self.assertAlmostEqual(sum(x["kwh"] for x in restarted.data[key].values()),2*17.445/60)
+
+    def test_negative_and_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            h=app.HeatObserver(Path(d)/"heat.json")
+            r=h.observe(1700000000,self.rows(dep=40,ret=45),60)
+            self.assertEqual(r["instant"]["kw"],0)
+            self.assertLess(r["instant"]["signed_kw"],0)
+            r=h.observe(1700000060,self.rows(dep=40,ret=45),60)
+            self.assertEqual(r["negative_seconds"],60)
+            self.assertEqual(r["total_kwh"],0)
+            self.assertFalse(h.sample({})["valid"])
+
+    def test_bad_archive_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"heat.json"
+            p.write_text("{")
+            h=app.HeatObserver(p)
+            self.assertEqual(h.observe(1700000000,self.rows(),60)["status"],"error")
+            self.assertEqual(p.read_text(),"{")
+
+
 if __name__=="__main__":
     unittest.main()
