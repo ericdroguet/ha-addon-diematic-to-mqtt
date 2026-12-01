@@ -811,6 +811,148 @@ class EnergyObserver(SettingsJournal):
 
 
 
+# Estimated heat delivered to circuit C (not a calibrated heat meter).
+class HeatObserver:
+    def __init__(self,path):
+        self.path=path
+        self.prev=None
+        self.error=None
+        self.data={"schema":1,"started":None,"last_ts":None,"total_kwh":0.0,
+                   "valid_seconds":0.0,"negative_seconds":0.0,
+                   "hours":{},"days":{},"months":{},"years":{}}
+        try:
+            saved=json.loads(path.read_text())
+            if saved.get("schema")!=1 or any(k not in saved for k in self.data):
+                raise ValueError("heat schema")
+            if any(not isinstance(saved[k],dict) for k in ("hours","days","months","years")):
+                raise ValueError("heat periods")
+            if any(number(saved[k]) is None or saved[k]<0 for k in ("total_kwh","valid_seconds","negative_seconds")):
+                raise ValueError("heat totals")
+            self.data=saved
+        except FileNotFoundError:
+            pass
+        except Exception:
+            self.error="heat_archive_unreadable"
+
+    @staticmethod
+    def sample(rows):
+        prefix="sensor.wilo_circuit_c_"
+        flow=value(rows,prefix+"debit_estime",0,9.5,180)
+        dep=value(rows,"sensor.shellyplusuni_c88a7beb1558_temperature_2",0,95,180)
+        ret=value(rows,"sensor.shellyplusuni_c88a7beb1558_temperature",0,95,180)
+        life=value(rows,prefix+"compteur_vie_module",0,1e12,240)
+        err=value(rows,prefix+"erreurs_consecutives",0,10000)
+        fault=value(rows,prefix+"code_defaut_wilo",0,10000)
+        mode=value(rows,prefix+"mode_regulation_brut",0,255)
+        setpoint=value(rows,prefix+"consigne_bus_relative",0,100)
+        valid=all(x is not None for x in (flow,dep,ret,life)) and err==0 and fault==0
+        delta=dep-ret if dep is not None and ret is not None else None
+        if valid and not -40<=delta<=50:
+            valid=False
+        er=energy_row(0,rows)
+        return {"kw":1.163*flow*max(delta,0) if valid else None,
+                "signed_kw":1.163*flow*delta if valid else None,
+                "flow_m3_h":flow,"delta_c":delta,"supply_c":dep,"return_c":ret,
+                "valid":valid,"negative":valid and delta<0,
+                "outdoor":er["outdoor"],"target":er["target"],"comfort":er["comfort"],
+                "settings":er["settings"],"ecs_pump":er["ecs_pump"],"ecs_electric_on":er["ecs_electric_on"],
+                "mode":mode,"setpoint_pct":setpoint}
+
+    def observe(self,now,rows,interval):
+        from zoneinfo import ZoneInfo
+        if self.error:
+            return {"status":"error","error":self.error,"control":False}
+        sample=self.sample(rows)
+        if self.data["started"] is None:
+            self.data["started"]=now
+        a=self.prev
+        self.prev=(now,sample)
+        # Never bridge a restart, failed snapshot, invalid endpoint or long gap.
+        if a is not None and 0<now-a[0]<=min(330,interval+35) and a[1]["valid"] and sample["valid"]:
+            t,prev=a
+            power=prev["kw"]
+            context=prev["settings"]
+            stable=context is not None and context==sample["settings"] and prev["mode"] is not None and prev["mode"]==sample["mode"] and prev["setpoint_pct"] is not None and prev["setpoint_pct"]==sample["setpoint_pct"]
+            comparable=stable and prev["ecs_pump"]==sample["ecs_pump"]==0 and prev["ecs_electric_on"]==sample["ecs_electric_on"]==0 and all(prev[k] is not None and sample[k] is not None for k in ("outdoor","target","comfort"))
+            tz=ZoneInfo("Europe/Paris")
+            while t<now:
+                hour=int(t//3600)*3600
+                end=min(now,hour+3600)
+                seconds=end-t
+                heat=power*seconds/3600
+                self.data["total_kwh"]+=heat
+                self.data["valid_seconds"]+=seconds
+                neg=seconds if prev["negative"] else 0
+                self.data["negative_seconds"]+=neg
+                local=dt.datetime.fromtimestamp(t,tz)
+                for kind,key in (("hours",str(hour)),("days",local.strftime("%Y-%m-%d")),
+                                 ("months",local.strftime("%Y-%m")),("years",local.strftime("%Y"))):
+                    rec=self.data[kind].setdefault(key,{"kwh":0.0,"seconds":0.0,"negative_seconds":0.0})
+                    rec["kwh"]+=heat
+                    rec["seconds"]+=seconds
+                    rec["negative_seconds"]+=neg
+                    if kind=="hours":
+                        sig={"boiler":context,"wilo_mode":prev["mode"],"wilo_setpoint_pct":prev["setpoint_pct"]}
+                        if "settings" not in rec:
+                            rec.update(settings=sig,mixed=False,context_seconds=0.0,outdoor_sum=0.0,target_sum=0.0,comfort_sum=0.0)
+                        if not comparable or rec["settings"]!=sig:
+                            rec["mixed"]=True
+                        else:
+                            rec["context_seconds"]+=seconds
+                            for k in ("outdoor","target","comfort"):
+                                rec[k+"_sum"]+=prev[k]*seconds
+                t=end
+        self.data["last_ts"]=now
+        self.data["hours"]={k:v for k,v in self.data["hours"].items() if int(k)>=now-90*86400}
+        atomic_json(self.path,self.data)
+        return self.view(now,sample)
+
+    def view(self,now,sample):
+        from zoneinfo import ZoneInfo
+        local=dt.datetime.fromtimestamp(now,ZoneInfo("Europe/Paris"))
+        def period(kind,key,elapsed):
+            r=self.data[kind].get(key)
+            return {"key":key,"kwh":round(r["kwh"],4) if r else None,
+                    "valid_seconds":round(r["seconds"],1) if r else 0,
+                    "coverage":round(min(1,r["seconds"]/elapsed),4) if r and elapsed>0 else 0}
+        elapsed=max(0,now-self.data["started"])
+        result={"status":"observation","control":False,"estimated":True,
+                "source":"Wilo estimated flow x raw Shelly supply-return x 1.163 (water)",
+                "last_ts":now,"started":self.data["started"],
+                "instant":sample,"total_kwh":round(self.data["total_kwh"],4),
+                "valid_seconds":round(self.data["valid_seconds"],1),
+                "coverage":round(min(1,self.data["valid_seconds"]/elapsed),4) if elapsed else 0,
+                "negative_seconds":round(self.data["negative_seconds"],1),
+                "periods":{},"learning":{"status":"collecting","validated":False,"eligible_hours":0,"forecast_next_hour_kwh":None}}
+        boundaries=(("hours",str(int(now//3600)*3600),int(now//3600)*3600),
+                    ("days",local.strftime("%Y-%m-%d"),local.replace(hour=0,minute=0,second=0,microsecond=0).timestamp()),
+                    ("months",local.strftime("%Y-%m"),local.replace(day=1,hour=0,minute=0,second=0,microsecond=0).timestamp()),
+                    ("years",local.strftime("%Y"),local.replace(month=1,day=1,hour=0,minute=0,second=0,microsecond=0).timestamp()))
+        for kind,key,boundary in boundaries:
+            result["periods"][kind]=period(kind,key,now-boundary)
+        hours=[]
+        for k,r in sorted(self.data["hours"].items(),key=lambda x:int(x[0])):
+            if int(k)+3600<=now and r.get("context_seconds",0)>=3240 and r["seconds"]>=3240 and not r.get("mixed",True):
+                n=r["context_seconds"]
+                hours.append({"hour":int(k),"heat_kwh":r["kwh"]*3600/r["seconds"],"settings":r["settings"],
+                              **{a:r[a+"_sum"]/n for a in ("outdoor","target","comfort")}})
+        result["learning"]["eligible_hours"]=len(hours)
+        # Separate, observational learner: comparable whole hours, no ECS, same settings.
+        sig={"boiler":sample["settings"],"wilo_mode":sample["mode"],"wilo_setpoint_pct":sample["setpoint_pct"]}
+        candidates=[h for h in hours if h["settings"]==sig and sample["outdoor"] is not None and sample["target"] is not None
+                    and abs(h["outdoor"]-sample["outdoor"])<=2 and abs(h["target"]-sample["target"])<=0.5]
+        candidates.sort(key=lambda h:abs(h["outdoor"]-sample["outdoor"])+2*abs(h["target"]-sample["target"]))
+        candidates=candidates[:12]
+        result["learning"]["matched_hours"]=len(candidates)
+        if len(candidates)>=6 and len({h["hour"]//86400 for h in candidates})>=2:
+            result["learning"].update(status="experimental_estimate",
+                forecast_next_hour_kwh=round(sum(h["heat_kwh"] for h in candidates)/len(candidates),3))
+        result["recent_hours"]={k:{**v,"kwh":round(v["kwh"],4)} for k,v in sorted(self.data["hours"].items(),key=lambda x:int(x[0]))[-72:]}
+        result["recent_days"]={k:{**v,"kwh":round(v["kwh"],4)} for k,v in sorted(self.data["days"].items())[-31:]}
+        result["months"]=self.data["months"]
+        result["years"]=self.data["years"]
+        return result
+
 # Experimental adviser, no service calls. Only compare measured configurations.
 EXPERIMENT_PARAMS = ("sensor.zone_c_heating_slope","sensor.boiler_max_temp","sensor.trial_valve_band")
 EXPERIMENT_REQUIRED = ("sensor.boiler_max_temp","sensor.zone_c_heating_slope","sensor.trial_valve_band",
@@ -1765,6 +1907,8 @@ def main():
         energy_view={"error":energy.error,"control":False}
         LOG.warning("Observation énergétique: %s",energy.error)
     last_energy_save=0
+    heat=HeatObserver(DATA/"heat_observer.json")
+    heat_view={"status":"initialisation","control":False}
     experiment={"stage":"initialisation","control":False}
     diagnostics={"status":"initialisation","control":False}
     last_diagnostic=0
@@ -1828,6 +1972,13 @@ def main():
                 energy.error=type(exc).__name__
                 energy_view={"error":energy.error,"control":False}
                 LOG.warning("Observation énergétique: %s",energy.error)
+            try:
+                heat_view=heat.observe(now,rows,interval)
+            except Exception as exc:
+                heat.prev=None
+                heat.error=type(exc).__name__
+                heat_view={"status":"error","error":heat.error,"control":False}
+                LOG.warning("Observation chaleur circuit C: %s",heat.error)
             consecutive += 1
             total_cycles += 1
             preds = model.observe(now,rows) if consecutive>=3 else {}
@@ -1935,7 +2086,7 @@ def main():
                           storage_limit_bytes=max_bytes, retention_days=days, poll_seconds=interval,
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
-                          settings_journal=journal_view, energy_observation=energy_view, experiments=experiment, diagnostics=diagnostics,
+                          settings_journal=journal_view, energy_observation=energy_view, heat_observation=heat_view, experiments=experiment, diagnostics=diagnostics,
                           historical_live_validation=replay_live,long_horizon=long_view,inertia=inertia_view,
                           diematic_freshness={"status":rows.get(DIEMATIC_PROOF,{}).get("proof_status","missing"),
                               "proof_age_seconds":round(now-rows[DIEMATIC_PROOF]["s"],1) if number(rows.get(DIEMATIC_PROOF,{}).get("s")) is not None else None,
@@ -1950,6 +2101,7 @@ def main():
                          len(rows),q,len(preds),size)
         except Exception as exc:
             consecutive=0
+            heat.prev=None
             failures += 1
             model.reset_pending()
             model.last=None
@@ -1958,6 +2110,7 @@ def main():
             update_status(phase="degrade", room_predictions={}, consecutive=0,
                           experiments={"stage":"data_error","control":False}, diagnostics={"status":"data_error","control":False},
                           long_horizon={"status":"data_error","control":False},
+                          heat_observation={"status":"data_error","control":False},
                           last_error=type(exc).__name__, session_failures=failures)
             LOG.warning("Observation interrompue: %s",type(exc).__name__)
         time.sleep(max(interval-(time.monotonic()-start),10))
