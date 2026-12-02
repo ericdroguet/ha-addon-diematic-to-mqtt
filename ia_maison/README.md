@@ -121,3 +121,13 @@ Les profils locaux peuvent déclarer solar_cover_memory (liste explicite de inpu
 - Tests : `python -m py_compile app.py thermal.py inertia.py hydraulic.py` puis
   `python -m unittest -v test_app test_thermal test_hydraulic`. Dockerfile exécute
   aussi ces tests avant le lancement de l'app. Toujours `control: false`.
+
+## 0.1.20 — Cohérence énergétique, sans étalonnage arbitraire
+Les bilans appariés 1/6/24 h comparent uniquement les mêmes intervalles valides,
+chauffage circuit C actif et pompe primaire ECS arrêtée. Seuil indicatif 10,5 kWh/L
+avec couverture et dérive de température chaudière contrôlées : jamais un rendement
+mesuré. Données brutes et modèles préexistants conservés, prévision thermique absolue
+non exploitable pour optimisation tant que les mesures ne sont pas étalonnées.
+Valeurs statiques ECS et maximum chaudière affichées avec âge et provenance, sans
+confondre dernier état connu et état confirmé. Tolérance de 0,5 s sur le seuil des
+cycles courts. Jauge et stock estimé distingués, aucun recalage automatique.
