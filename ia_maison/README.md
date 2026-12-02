@@ -55,3 +55,69 @@ Troisième modèle indépendant, comparé au modèle thermique sans solaire sur 
 
 ## 0.1.7 — Mémoire de commande RTS
 Les profils locaux peuvent déclarer solar_cover_memory (liste explicite de input_boolean locaux synchronisés avec les événements des rideaux). Une valeur stable reste exploitable après une heure, sans être assimilée à une mesure physique. L'indice solaire direct est modulé par la fraction de mémoires ouvertes, à poids égaux, approximation non photométrique. Un état absent/invalide exclut le calcul. Ne mapper que les mémoires initialisées et les correspondances confirmées. Le modèle thermique de référence reste indépendant. Aucun appel cloud ni commande d'équipement.
+
+## 0.1.19 — Cycle complet chaudière et apprentissage hydraulique parallèle
+
+### Fonctionnement
+- Nouveau module `hydraulic.py`, sans commande et sans accès Modbus, Danfoss,
+  Netatmo ou météo externe. Il réutilise le même cache HA que la collecte actuelle.
+- Cycle complet = passage arrêt → commande de chauffe (l'un ou l'autre étage),
+  coupure, pic de température observé après coupure, refroidissement jusqu'à la
+  commande de redémarrage suivante. La frontière de redémarrage n'a pas de durée
+  fictive. Les mesures manquantes et l'incertitude d'échantillonnage sont explicites.
+- Le bilan associe départ/retour Shelly, débit estimé, vitesse, hauteur, puissance
+  électrique Wilo, commandes V3V, consignes chaudière et départ, et événements de
+  consigne des pièces mappées. Les commandes V3V ne sont pas une mesure de position.
+  Le ratio idéal (départ - retour)/(chaudière - retour) n'est publié que si les
+  températures sont cohérentes, la circulation est confirmée par commande et débit,
+  et les données de puissance sont valides. La topologie du mélange reste à confirmer.
+- Puissance signée estimée = 1,163 × débit (m³/h) × ΔT (°C), en kW.
+  Cumuls positifs et nets séparés, kWh et variation du compteur de fioul par phase
+  et par cycle, couverture observée, ruptures de compteur exclues. Le fioul est
+  une estimation globale et ne peut pas être alloué uniquement au circuit C.
+  Le compteur thermique antérieur et tous ses cumuls restent inchangés.
+- Le contexte ECS primaire et la résistance électrique sont séparés. Les cycles
+  mixtes ou inconnus ne sont pas présentés comme des cycles chauffage seul.
+- La fraîcheur Diematic confirmée est conservée. Les valeurs Wilo constantes
+  (défaut, erreurs, mode, consigne) peuvent avoir un `last_reported` ancien malgré
+  une liaison active : elles sont corroborées, et non individuellement prouvées,
+  par le compteur de vie changeant et les mesures dynamiques fraîches. Les âges
+  originaux, la qualité et les raisons de blocage sont affichés. Un état indisponible,
+  un défaut non nul ou un compteur de vie figé bloque le calcul de puissance.
+- Fenêtres hydrauliques distinctes de 1 h et 24 h avec durées valides. Les séries
+  et les cycles ne traversent pas les interruptions, redémarrages ou doublons.
+  Les durées de cycles sont estimées à la résolution de collecte (60 s par défaut).
+  L'option locale `poll_seconds` accepte désormais 30 s; aucune fréquence n'est
+  modifiée automatiquement. Au-delà de 60 s le diagnostic signale une résolution
+  insuffisante pour les cycles. 30 s augmente l'archivage et les lectures du cache HA.
+
+### Apprentissage, conservation et validation
+- Les modèles existants (30 min, thermique, solaire, inertie, 1/3/6 h) restent
+  inchangés. Nouveau candidat 30 min avec puissance circuit pondérée par les
+  émetteurs déclarés et la demande, sans prétendre mesurer les watts par pièce.
+  Les radiateurs manuels participent sans demande de thermostat. Les mémoires
+  de chauffe à 5/15/30/60 min ont des coefficients appris, pas de constante physique
+  imposée. En complément, réponse nocturne après arrêt de demande : fenêtres
+  complètes de 60 min pour pièces sans radiateurs manuels, sans ECS primaire,
+  avec climatisation inactive et consigne stable. Les épisodes interrompus sont
+  exclus. La température maximale et son délai décrivent une réponse effective,
+  pas une mesure isolée de l'inertie des radiateurs.
+- Rejeu strict des archives gzip locales fermées, 14 jours / 128 Mio compressés /
+  20 000 relevés maximum. Données historiques sans Wilo ou preuves suffisantes
+  non imputées. Les doublons d'horodatage sont exclus, les boots séparés. Modèle
+  historique évalué chronologiquement, puis modèle parallèle initialisé par ses
+  poids et évalué sur les nouveaux relevés avec compteurs de score remis à zéro.
+  Aucune fusion des cumuls historiques et courants. Le rejeu Recorder antérieur
+  reste inchangé; aucun nouvel accès Recorder ajouté.
+- Fichiers nouveaux dans `/data/observation`: `hydraulic_live.json` (checkpoint
+  atomique toutes les cinq minutes) et `hydraulic_replay.json` (résultat dérivé).
+  Les fichiers existants, profils et archives brutes ne sont ni migrés ni réécrits
+  par ce module. Un fichier courant corrompu est conservé sans écrasement.
+- Interface et API: `/api/status/hydraulic_analysis` et ses sous-sections
+  `instant`, `cycles_24h`, `recent_cycles`, `latest_cycle_trace`, `predictions`,
+  `seeded_predictions`, `replay`, `hydraulic_windows_hours`, `physical_model`.
+  Les dernières traces détaillées et les résumés sont bornés. Les scores comparés
+  sur les mêmes instants ne constituent pas une validation physique ou causale.
+- Tests : `python -m py_compile app.py thermal.py inertia.py hydraulic.py` puis
+  `python -m unittest -v test_app test_thermal test_hydraulic`. Dockerfile exécute
+  aussi ces tests avant le lancement de l'app. Toujours `control: false`.
