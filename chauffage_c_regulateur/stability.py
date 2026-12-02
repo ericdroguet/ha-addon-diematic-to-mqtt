@@ -23,6 +23,73 @@ def round_half(value):
     return round(value * 2) / 2
 
 
+class RecoveryGuard:
+    """Bound upward virtual-setpoint steps near the measured flow limit.
+
+    This is not a safety override. The controller's unsafe path still restores
+    manual targets immediately. All temperatures below are measured flow.
+    """
+    NEAR = 57.0
+    HOLD = 58.0
+    RELEASE = 56.5
+    COOL_S = 300
+    STEP_S = 300
+    RECOVERY_S = 900
+    MAX_STEP = 0.5
+
+    def __init__(self):
+        self.warm = False
+        self.tripped = False
+        self.cool_since = None
+        self.recovery_until = 0.0
+        self.last_rise = None
+
+    def trip(self):
+        self.warm = True
+        self.tripped = True
+        self.cool_since = None
+        self.recovery_until = 0.0
+        self.last_rise = None
+
+    def observe(self, now, departure):
+        if departure >= self.HOLD:
+            self.warm = True
+        if self.tripped:
+            if departure > self.RELEASE:
+                self.cool_since = None
+            elif self.cool_since is None:
+                self.cool_since = now
+            elif now - self.cool_since >= self.COOL_S:
+                self.tripped = False
+                self.warm = False
+                self.recovery_until = now + self.RECOVERY_S
+        elif departure <= self.RELEASE:
+            self.warm = False
+
+    def gate(self, now, departure, target, day, night):
+        if target is None:
+            return None, None
+        if (self.tripped or self.warm) and target > min(day, night) + 1e-8:
+            return None, "reprise: refroidissement" if self.tripped else "protection départ: maintien"
+        if target <= day:
+            return target, None
+        if departure >= self.NEAR or now < self.recovery_until:
+            if self.last_rise is not None and now - self.last_rise < self.STEP_S:
+                return None, "reprise: temporisation"
+            # Virtual targets are sent in half-degree steps. Avoid rounding
+            # upward if an external/manual target is not on that grid.
+            cap = math.floor((day + self.MAX_STEP) * 2 + 1e-8) / 2
+            limited = min(target, cap)
+            if limited <= day:
+                return None, "reprise: aucun pas disponible"
+            return limited, "reprise: hausse limitée"
+        return target, None
+
+    def committed(self, now, old, target):
+        if target > old:
+            self.last_rise = now
+
+
 class Stabilizer:
     def __init__(self, publish):
         self.publish_mqtt = publish

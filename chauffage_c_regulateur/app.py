@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from urllib import request, error
 from fuel_monitor import FuelMonitor
-from stability import Stabilizer
+from stability import Stabilizer, RecoveryGuard
 from thermal_monitor import ThermalMonitor
 from thermal_model import HydraulicModel
 from solar_monitor import SolarMonitor
@@ -592,6 +592,7 @@ class Controller:
     def __init__(self, opts, observer):
         self.observer = observer
         self.opts = opts
+        self.recovery_guard = RecoveryGuard()
         self.last_write = 0
         self.last_command = None
         self.touched = False
@@ -663,6 +664,7 @@ class Controller:
     def restore(self):
         if not self.touched:
             return
+        self.recovery_guard.trip()
         LOG.warning("Retour aux consignes manuelles jour/nuit")
         call_number(ZONE_DAY, self.opts["manual_day"])
         call_number(ZONE_NIGHT, self.opts["manual_night"])
@@ -693,6 +695,7 @@ class Controller:
         safe = (demand.valid >= 8 and good_numbers and mode is not None
                 and mode.get("state") == "AUTO" and val(departure["state"]) <= 60)
         if not safe:
+            self.recovery_guard.trip()
             self.hydraulic_model.reset()
             self.thermal.step(now_cycle, None)
             self.stats.observe('securite', None, 0, 0, self.observer.snapshot, control)
@@ -706,6 +709,8 @@ class Controller:
                 self.restore()
             return
         current = val(day["state"])
+        measured_departure = val(departure["state"])
+        self.recovery_guard.observe(now_cycle, measured_departure)
         # Use the actual Diematic setting rather than an old issued command;
         # manual changes and startup restoration must be reflected immediately.
         previous = current
@@ -808,6 +813,10 @@ class Controller:
         self.stabilizer.observe(time.time(), elapsed, demand.gaps, enabled=True)
         target = self.stabilizer.plan(now, proposed, current, val(night["state"]),
                                       demand.actual_max_gap, opts)
+        target, hold_reason = self.recovery_guard.gate(now_cycle, measured_departure, target,
+                                                       current, val(night["state"]))
+        if hold_reason is not None:
+            self.stabilizer.status = hold_reason
         self.stabilizer.publish()
         if target is None:
             return
@@ -822,6 +831,7 @@ class Controller:
         self.last_command = target
         self.last_write = now
         self.stabilizer.committed(now, current, target)
+        self.recovery_guard.committed(now_cycle, current, target)
         self.stabilizer.publish(force=True)
         LOG.warning("Consigne Diematic jour/nuit -> %.1f °C (filtrage 5 min / confirmation 10 min)", target)
 
