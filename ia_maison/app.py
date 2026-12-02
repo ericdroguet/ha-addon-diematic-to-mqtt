@@ -14,6 +14,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import thermal
 import inertia
+import hydraulic
 
 LOG = logging.getLogger("ia_maison")
 DATA = Path("/data/observation")
@@ -1151,10 +1152,11 @@ def diagnostic_view(journal, now, rows, predictions, shadow_preds):
             finding("hydraulic_low_delta",3,"Faible écart départ-retour circuit C",
                     result["hydraulic"],
                     "Débit élevé relativement à la charge ou faible demande thermique; un débit excessif n'est pas démontré.",
-                    "Attendre la télémétrie Wilo puis comparer deux réglages à demande comparable.",
-                    "Sans débit mesuré, impossible de calculer la puissance thermique ou de chiffrer un gain.")
+                    "Exploiter la télémétrie Wilo et comparer les cycles à demande, météo et réglages comparables; vérifier la couverture des mesures.",
+                    "Le débit Wilo est estimé, pas étalonné. Le faible ΔT seul ne chiffre pas un gain.")
     else:
         result["hydraulic"]={"observed_minutes":round(valid_sec/60,1),"mean_delta_c":None}
+    result["hydraulic"]["window_hours"]=1
     # Explicitly explain model input blockers instead of a silent empty prediction.
     blockers=[]
     for eid,lo,hi in (("sensor.ext_temp",-40,55),("sensor.zone_c_departure_temp",0,100)):
@@ -1876,7 +1878,7 @@ def main():
     global KNOWLEDGE,CATALOG,PROFILES
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     options = json.loads(Path("/data/options.json").read_text())
-    interval = max(60, min(300, int(options.get("poll_seconds",60))))
+    interval = max(30, min(300, int(options.get("poll_seconds",60))))
     days = max(30,min(365,int(options.get("retention_days",365))))
     max_bytes = max(1,min(8,int(options.get("max_storage_gib",5))))*1024**3
     DATA.mkdir(parents=True, exist_ok=True)
@@ -1909,6 +1911,22 @@ def main():
     last_energy_save=0
     heat=HeatObserver(DATA/"heat_observer.json")
     heat_view={"status":"initialisation","control":False}
+    hydraulic_path=DATA/"hydraulic_live.json"
+    hydraulic_saved,hydraulic_error=hydraulic.read_state(hydraulic_path)
+    hydraulic_tracker=hydraulic.Tracker(hydraulic_saved.get("tracker"))
+    hydraulic_model=hydraulic.Candidate(hydraulic_saved.get("rooms"))
+    hydraulic_seed=hydraulic.Candidate(hydraulic_saved["seeded_rooms"]) if "seeded_rooms" in hydraulic_saved else None
+    last_hydraulic_save=0
+    hydraulic_replay_report={"status":"running","control":False}
+    def run_hydraulic_replay():
+        nonlocal hydraulic_replay_report
+        try:
+            hydraulic_replay_report=hydraulic.replay(DATA,(PROFILES or {}).get("rooms",{}),time.time(),features,atomic_json)
+        except Exception as exc:
+            hydraulic_replay_report={"status":"error","error":type(exc).__name__,"control":False}
+            LOG.warning("Rejeu hydraulique: %s",type(exc).__name__)
+    hydraulic_thread=threading.Thread(target=run_hydraulic_replay,daemon=True)
+    hydraulic_thread.start()
     experiment={"stage":"initialisation","control":False}
     diagnostics={"status":"initialisation","control":False}
     last_diagnostic=0
@@ -2022,9 +2040,39 @@ def main():
             except Exception as exc:
                 experiment={"stage":"data_error","error":type(exc).__name__,"control":False}
                 LOG.warning("Conseiller experimental: %s",type(exc).__name__)
+            hydraulic_view={"status":"initialisation","control":False}
+            try:
+                hs=hydraulic_tracker.observe(now,rows,profiles,BOOT)
+                reference=dict(shadow_preds)
+                reference.update(solar_preds)
+                hp=hydraulic_model.observe(now,rows,profiles,features(rows),hs,reference) if profile_ok else {}
+                if hydraulic_seed is None and not hydraulic_thread.is_alive() and hydraulic_replay_report.get("status") in ("complete","partial"):
+                    replay_state,replay_error=hydraulic.read_state(DATA/"hydraulic_replay.json")
+                    if not replay_error and replay_state.get("rooms"):
+                        # Only historical weights transfer; live validation scores start at zero.
+                        seeded={eid:{**{k:v for k,v in m.items() if k!="residual"},**{k:0 for k in ("n","ae","baseline_ae","paired_n","paired_ae","reference_ae")}} for eid,m in replay_state["rooms"].items() if m["n"]>0}
+                        if seeded:hydraulic_seed=hydraulic.Candidate(seeded)
+                seeded_predictions=hydraulic_seed.observe(now,rows,profiles,features(rows),hs,reference) if hydraulic_seed is not None and profile_ok else {}
+                hydraulic_view=hydraulic_tracker.report(now)
+                hydraulic_view.update(predictions=hp,seeded_predictions=seeded_predictions,replay=hydraulic_replay_report,
+                    persistence_error=hydraulic_error,configured_poll_seconds=interval,
+                    sampling_warning="Intervalle supérieur à 60 s: cycles non exploitables" if interval>60 else None,
+                    physical_model=hydraulic.PHYSICAL_MODEL)
+                if not hydraulic_error and now-last_hydraulic_save>=300:
+                    payload={"schema":1,"tracker":hydraulic_tracker.state(),"rooms":hydraulic_model.rooms}
+                    if hydraulic_seed is not None:payload["seeded_rooms"]=hydraulic_seed.rooms
+                    atomic_json(hydraulic_path,payload)
+                    last_hydraulic_save=now
+            except Exception as exc:
+                hydraulic_tracker.reset();hydraulic_model.reset()
+                if hydraulic_seed is not None:hydraulic_seed.reset()
+                hydraulic_view={"status":"error","error":type(exc).__name__,"control":False,"replay":hydraulic_replay_report}
+                LOG.warning("Observation hydraulique: %s",type(exc).__name__)
             if now-last_diagnostic>=300:
                 try:
                     diagnostics=diagnostic_view(journal,now,rows,preds,shadow_preds)
+                    diagnostics["full_cycles"]=hydraulic_view.get("cycles_24h",{})
+                    diagnostics["hydraulic_windows_hours"]=hydraulic_view.get("hydraulic_windows_hours",{})
                     last_diagnostic=now
                 except Exception as exc:
                     diagnostics={"status":"data_error","error":type(exc).__name__,"control":False}
@@ -2087,7 +2135,7 @@ def main():
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
                           settings_journal=journal_view, energy_observation=energy_view, heat_observation=heat_view, experiments=experiment, diagnostics=diagnostics,
-                          historical_live_validation=replay_live,long_horizon=long_view,inertia=inertia_view,
+                          historical_live_validation=replay_live,long_horizon=long_view,inertia=inertia_view,hydraulic_analysis=hydraulic_view,
                           diematic_freshness={"status":rows.get(DIEMATIC_PROOF,{}).get("proof_status","missing"),
                               "proof_age_seconds":round(now-rows[DIEMATIC_PROOF]["s"],1) if number(rows.get(DIEMATIC_PROOF,{}).get("s")) is not None else None,
                               "confirmed_count":sum(r.get("freshness_source")=="modbus_confirmed" for r in rows.values()),
@@ -2102,6 +2150,8 @@ def main():
         except Exception as exc:
             consecutive=0
             heat.prev=None
+            hydraulic_tracker.reset();hydraulic_model.reset()
+            if hydraulic_seed is not None:hydraulic_seed.reset()
             failures += 1
             model.reset_pending()
             model.last=None
@@ -2111,6 +2161,7 @@ def main():
                           experiments={"stage":"data_error","control":False}, diagnostics={"status":"data_error","control":False},
                           long_horizon={"status":"data_error","control":False},
                           heat_observation={"status":"data_error","control":False},
+                          hydraulic_analysis={"status":"data_error","control":False},
                           last_error=type(exc).__name__, session_failures=failures)
             LOG.warning("Observation interrompue: %s",type(exc).__name__)
         time.sleep(max(interval-(time.monotonic()-start),10))
