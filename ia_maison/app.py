@@ -15,6 +15,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import thermal
 import inertia
 import hydraulic
+from decision_preview import Preview, page as decision_preview_page
+import knowledge_preview
+DECISION_PREVIEW = Preview()
 
 LOG = logging.getLogger("ia_maison")
 DATA = Path("/data/observation")
@@ -1779,8 +1782,39 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         status = 200
         if path == "/":
-            body = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8").replace("__APP_VERSION__",APP_VERSION).encode("utf-8")
+            body = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8").replace("__APP_VERSION__",APP_VERSION).replace("</body>", '<p><a href="decision-preview/">Journal IA Maison 2.0 — lecture seule</a></p></body>').encode("utf-8")
             content_type = "text/html; charset=utf-8"
+        elif path == "/decision-preview/":
+            body=decision_preview_page()
+            content_type="text/html; charset=utf-8"
+        elif path == "/decision-preview/data":
+            with LOCK:
+                preview_journal=STATUS.get("settings_journal",{})
+                preview_energy=STATUS.get("energy_observation",{})
+                body=json.dumps(DECISION_PREVIEW.view(preview_journal,preview_energy),ensure_ascii=False,allow_nan=False).encode()
+            content_type="application/json; charset=utf-8"
+        elif path == "/decision-preview/reference":
+            with KNOWLEDGE_LOCK:
+                ref=knowledge_preview.reference(PROFILES,KNOWLEDGE)
+            body=json.dumps(ref,ensure_ascii=False,allow_nan=False).encode()
+            content_type="application/json; charset=utf-8"
+        elif path == "/decision-preview/archive-index":
+            body=json.dumps(knowledge_preview.archive_index(DATA,time.time()),allow_nan=False).encode()
+            content_type="application/json; charset=utf-8"
+        elif path == "/decision-preview/archive-hour":
+            from urllib.parse import urlsplit, parse_qs
+            query=parse_qs(urlsplit(self.path).query)
+            hour=query.get("hour",[""])[0]
+            room=query.get("room",["climate.cuisine_2"])[0]
+            with KNOWLEDGE_LOCK:
+                allowed=set((PROFILES or {}).get("rooms",{})) | set(knowledge_preview.ROOMS)
+            try:
+                if room not in allowed:raise ValueError("Pièce inconnue")
+                result=knowledge_preview.archive_hour(DATA,hour,time.time(),[room])
+            except ValueError as exc:
+                status=400;result={"error":str(exc),"control":False}
+            body=json.dumps(result,ensure_ascii=False,allow_nan=False).encode()
+            content_type="application/json; charset=utf-8"
         elif path == "/api/thermal/profiles":
             with KNOWLEDGE_LOCK:
                 body=json.dumps({"writable":PROFILES is not None,"profiles":PROFILES},ensure_ascii=False,allow_nan=False).encode()
@@ -2150,10 +2184,16 @@ def main():
                               "predictions":shadow_preds,"error":shadow_error,"control":False},
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
                               "predictions":solar_preds,"error":solar_error,"control":False})
+            try:
+                DECISION_PREVIEW.observe(now,rows)
+            except Exception:
+                DECISION_PREVIEW.fail()
+                LOG.warning("Aperçu journal 2.0 indisponible; collecte existante conservée")
             if consecutive<=3 or consecutive%10==0:
                 LOG.info("Collecte: %s entites, qualite=%s, modeles=%s, archive=%s octets",
                          len(rows),q,len(preds),size)
         except Exception as exc:
+            DECISION_PREVIEW.fail()
             consecutive=0
             heat.prev=None
             hydraulic_tracker.reset();hydraulic_model.reset()

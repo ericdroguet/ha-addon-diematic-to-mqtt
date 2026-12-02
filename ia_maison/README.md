@@ -131,3 +131,6 @@ non exploitable pour optimisation tant que les mesures ne sont pas étalonnées.
 Valeurs statiques ECS et maximum chaudière affichées avec âge et provenance, sans
 confondre dernier état connu et état confirmé. Tolérance de 0,5 s sur le seuil des
 cycles courts. Jauge et stock estimé distingués, aucun recalage automatique.
+
+## 0.2.0 Preview — consultation seule
+Journal accessible depuis le tableau de bord historique (lien en bas). Lecture du cache existant, profils et annotations déjà chargés, navigation dans les archives fermées. Pas de migration ni de commande. Le moteur de décision et le cockpit de recherche G restent hors production. Aucune économie attribuée. Même slug, mêmes options et rétention. Retour possible par restauration de la sauvegarde ciblée de l'application.
