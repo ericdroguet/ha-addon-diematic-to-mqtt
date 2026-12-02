@@ -140,4 +140,36 @@ class TestHydraulic(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'state.json';p.write_text('{broken');o,error=h.read_state(p);self.assertTrue(error);self.assertEqual(o,{});self.assertEqual(p.read_text(),'{broken')
 
+class TestEnergyValidation(unittest.TestCase):
+    def test_paired_excess_screen_and_boundary(self):
+        intervals=[(i*60,(i+1)*60,0.3,0.02,55.,55.) for i in range(60)]
+        v=h.paired_balance(intervals,3600,1)
+        self.assertAlmostEqual(v['apparent_kwh_per_l'],15)
+        self.assertEqual(v['status'],'above_fuel_energy_screen')
+        self.assertFalse(v['efficiency_valid'])
+        intervals[-1]=(*intervals[-1][:-1],65.)
+        self.assertEqual(h.paired_balance(intervals,3600,1)['status'],'boiler_storage_boundary_uncertain')
+    def test_partial_window_no_extrapolation(self):
+        v=h.paired_balance([(0,60,.3,.02,55,55)],60,1)
+        self.assertEqual(v['signed_heat_kwh_raw'],.3)
+        self.assertEqual(v['status'],'insufficient_paired_coverage')
+        self.assertAlmostEqual(v['coverage'],1/60)
+    def test_same_valid_intervals_only_and_restart(self):
+        tr=h.Tracker()
+        for i in range(8):
+            r=snapshot(i,ecs=int(i==3),fuel=1 if i>=6 else 100+i*.05)
+            if i==4:r[h.D]['q']='unavailable'
+            tr.observe(i*60,r,PROFILE,'boot')
+        self.assertEqual(len(tr.balance_window),2)
+        self.assertEqual(h.Tracker(tr.state()).balance_window,tr.balance_window)
+    def test_stale_static_data_not_promoted(self):
+        r=snapshot(1);r['switch.chauffe_eau']=row('off',60000);r['sensor.chauffe_eau_puissance']=row(0,60000);r['sensor.boiler_max_temp']=row(75,60000)
+        s=h.sample(r,PROFILE)
+        self.assertIsNone(s['electric']);self.assertIsNone(s['electric_w']);self.assertIsNone(s['boiler_max'])
+        self.assertEqual(s['electric_last_known']['value'],'off');self.assertEqual(s['boiler_max_last_known']['value'],75)
+    def test_short_cycle_jitter(self):
+        tr=h.Tracker()
+        for i,b in enumerate([0,1,1,1,1,0,1]):tr.observe(i*60.001,snapshot(i,b),PROFILE,'boot')
+        self.assertEqual(tr.report(361)['cycles_24h']['heating_only']['short_on_le_4min'],1)
+
 if __name__=='__main__':unittest.main()
