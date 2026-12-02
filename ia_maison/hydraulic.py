@@ -17,6 +17,10 @@ ROOM_MAX_AGE = 3600
 MAX_GAP = 95  # minute samples; never join across a missing observation
 TAUS = (5, 15, 30, 60)
 MAX_CYCLES = 720
+# Screening only: not a calibrated PCI, heat meter, or efficiency estimate.
+FUEL_PCI_KWH_L = 10.0
+BALANCE_ALERT_KWH_L = 10.5
+SHORT_CYCLE_JITTER_S = 0.5
 PHYSICAL_MODEL = {
     'boiler': 'GT226: burner stage commands heat the boiler; boiler temperature can keep rising after cutoff due to stored heat. Restart is a new cycle, not just an ON duration.',
     'mixing': 'Circuit C V3V mixes boiler hot water with return water to regulate supply. Open/close commands are not measured position. Mixing fraction is an ideal proxy only if temperatures represent the same hydraulic junction.',
@@ -50,6 +54,51 @@ def val(rows, eid, lo, hi, age=180):
 def flag(rows, eid, age=180):
     r = fresh(rows, eid, age)
     return int(r['s'] == 'on') if r and r.get('s') in ('on', 'off') else None
+
+
+def cached_value(rows, eid, lo=None, hi=None):
+    """Last known value, with its source age. Never upgrade freshness."""
+    r=rows.get(eid,{})
+    v=r.get('s') if r.get('q')=='ok' else None
+    if lo is not None:
+        v=num(v)
+        if v is not None and not lo<=v<=hi:v=None
+    elif v not in ('on','off'):v=None
+    return {'value':v,'age_seconds':num(r.get('age')),'quality':r.get('q','missing'),
+            'report_source':r.get('report_source','unknown')}
+
+
+def fuel_delta(a,b,seconds):
+    if a is None or b is None:return None
+    d=b-a
+    return d if 0<=d<=8*seconds/3600+.08 else None
+
+
+def paired_balance(intervals,now,hours):
+    """Same observed intervals only, heating circuit active, primary ECS off.
+    Raw estimates; exclude gaps and invalid fuel changes, never extrapolate.
+    A ratio above PCI is a screening flag, not proof of a faulty instrument.
+    """
+    sec=heat=fuel=0.; first=last=None; n=0
+    for a,b,kwh,liters,boiler_a,boiler_b in intervals:
+        overlap=max(0.,min(b,now)-max(a,now-hours*3600))
+        if overlap<=0 or b<=a:continue
+        weight=overlap/(b-a)
+        sec+=overlap;heat+=kwh*weight;fuel+=liters*weight;n+=1
+        if n==1:first=boiler_a
+        last=boiler_b
+    coverage=min(1.,sec/(hours*3600))
+    ratio=heat/fuel if fuel>=.1 else None
+    drift=last-first if first is not None and last is not None else None
+    status='insufficient_paired_coverage'
+    if coverage>=.9 and fuel>=.5 and drift is not None and abs(drift)<=3:
+        status='above_fuel_energy_screen' if ratio>BALANCE_ALERT_KWH_L else 'no_excess_detected_not_calibrated'
+    elif coverage>=.9 and fuel>=.5:status='boiler_storage_boundary_uncertain'
+    return {'hours':hours,'paired_minutes':sec/60,'coverage':coverage,'intervals':n,
+            'signed_heat_kwh_raw':heat if sec else None,'fuel_l_estimated':fuel if sec else None,
+            'fuel_energy_kwh_reference':fuel*FUEL_PCI_KWH_L if sec else None,
+            'apparent_kwh_per_l':ratio,'boiler_boundary_delta_c':drift,'status':status,
+            'calibrated':False,'efficiency_valid':False}
 
 
 def sample(rows, profiles):
@@ -91,12 +140,18 @@ def sample(rows, profiles):
             'pump':c_pump,'ecs':flag(rows,B+'hot_water_pump'),
             'electric':flag(rows,'switch.chauffe_eau',600),
             'electric_w':val(rows,'sensor.chauffe_eau_puissance',0,10000,600),
+            'electric_last_known':cached_value(rows,'switch.chauffe_eau'),
+            'electric_w_last_known':cached_value(rows,'sensor.chauffe_eau_puissance',0,10000),
             'valve_open':op,'valve_close':cl,
             'valve_command': 'conflict' if op==cl==1 else ('open' if op==1 and cl==0 else 'close' if cl==1 and op==0 else 'idle' if op==cl==0 else 'unknown'),
             'mix_proxy':mix,'target_departure':val(rows,'sensor.zone_c_target_temp',0,110),
             'diematic_departure':val(rows,'sensor.zone_c_departure_temp',0,110),
             'boiler_target':val(rows,'sensor.boiler_calculated_temp',0,120),
             'boiler_max':val(rows,'sensor.boiler_max_temp',0,120,3600),
+            'boiler_max_last_known':cached_value(rows,'sensor.boiler_max_temp',0,120),
+            'boiler_max_setting':cached_value(rows,'number.boiler_max_temp_set',0,120),
+            'fuel_gauge_pct':cached_value(rows,'sensor.fioul_remplissage_cuve_corrige',0,100),
+            'fuel_stock_estimated_l':cached_value(rows,'sensor.fioul_stock_physique_estime',0,1e6),
             'outdoor':val(rows,'sensor.ext_temp',-40,55,1800),
             'head_m':w('hauteur_manometrique',0,30),'rpm':w('vitesse_moteur',0,10000),
             'electric_pump_w':w('puissance_electrique',0,2000),
@@ -128,8 +183,8 @@ def summarize_cycle(points):
         if a['kw'] is not None and b['kw'] is not None:
             z['valid_seconds']+=gap; z['positive_kwh']+=max(a['kw'],0)*gap/3600; z['signed_kwh']+=a['kw']*gap/3600
         if a['fuel_l'] is not None and b['fuel_l'] is not None:
-            diff=b['fuel_l']-a['fuel_l']
-            if 0<=diff<=8*gap/3600+.08:
+            diff=fuel_delta(a['fuel_l'],b['fuel_l'],gap)
+            if diff is not None:
                 z['fuel_l_observed']+=diff; z['fuel_seconds']+=gap
             else: fuel_reset+=1
         for key in ('flow','delta','rpm','head_m','electric_pump_w','mix_proxy','outdoor','target_departure','supply','return'):
@@ -168,6 +223,7 @@ class Tracker:
         for k in ('positive_kwh','signed_kwh','valid_seconds','observed_seconds','complete_cycles','discarded_cycles'):
             self.totals.setdefault(k,0.)
         self.prev=None; self.points=[]; self.life=None; self.life_changed=None
+        self.balance_window=collections.deque((saved.get('balance_window',[]) if saved else [])[-3000:])
         self.memory=None; self.instant=None; self.boot=None; self.last_seen=saved.get('last_seen') if saved else None; self.window=collections.deque((saved.get('window',[]) if saved else [])[-3000:])
     def reset(self):
         if self.points:self.totals['discarded_cycles']+=1
@@ -186,6 +242,7 @@ class Tracker:
         self.life=s['life']
         s['heartbeat_confirmed']=self.life_changed is not None and 0<=t-self.life_changed<=240
         s['kw']=1.163*s['flow']*s['delta'] if s['raw_valid'] and s['heartbeat_confirmed'] else None
+        s['power_calibrated']=False
         s['wilo_static_quality']='corroborated_not_individually_confirmed' if s['heartbeat_confirmed'] else 'unconfirmed'
         if not s['heartbeat_confirmed']:s['mode']=s['setpoint_pct']=None
         s['power_blockers']=[k for k,ok in (('flow',s['flow'] is not None),('shelly_delta',s['delta'] is not None and -40<=s['delta']<=50),('wilo_heartbeat',s['heartbeat_confirmed']),('wilo_errors',s['err']==0),('wilo_fault',s['fault']==0)) if not ok]
@@ -197,6 +254,9 @@ class Tracker:
                 kwh=p['kw']*gap/3600
                 self.totals['signed_kwh']+=kwh; self.totals['positive_kwh']+=max(0,kwh);self.totals['valid_seconds']+=gap
                 self.window.append((pt,t,p['delta'],p['kw'],p['pump'],p['ecs']))
+                fuel=fuel_delta(p['fuel_l'],s['fuel_l'],gap)
+                if fuel is not None and p['pump']==s['pump']==1 and p['ecs']==s['ecs']==0:
+                    self.balance_window.append((pt,t,kwh,fuel,p['boiler'],s['boiler']))
                 if self.memory is None: self.memory=[0.]*len(TAUS)
                 self.memory=[m*math.exp(-gap/(60*tau))+max(0,p['kw'])*(1-math.exp(-gap/(60*tau))) for m,tau in zip(self.memory,TAUS)]
             if p['burner'] is None or s['burner'] is None:
@@ -213,8 +273,9 @@ class Tracker:
                     self.points=[]; self.totals['discarded_cycles']+=1
         self.prev=t,s; self.instant=s
         while self.window and self.window[0][1]<t-86400:self.window.popleft()
+        while self.balance_window and self.balance_window[0][1]<t-86400:self.balance_window.popleft()
         return s
-    def state(self):return {'cycles':self.cycles,'totals':self.totals,'window':list(self.window),'last_seen':self.last_seen}
+    def state(self):return {'cycles':self.cycles,'totals':self.totals,'window':list(self.window),'balance_window':list(self.balance_window),'last_seen':self.last_seen}
     def report(self,now):
         windows={}
         for h in (1,24):
@@ -225,8 +286,8 @@ class Tracker:
         grouped={}
         for k in ('heating_only','ecs_active','mixed','unknown'):
             c=[x for x in recent if x['context']==k]
-            grouped[k]={'count':len(c),'mean_on_min':sum(x['on_s'] for x in c)/60/len(c) if c else None,'mean_off_min':sum(x['off_s'] for x in c)/60/len(c) if c else None,'mean_period_min':sum(x['duration_s'] for x in c)/60/len(c) if c else None,'short_on_le_4min':sum(x['on_s']<=240 for x in c)}
-        return {'control':False,'causal':False,'status':'observation','instant':{k:v for k,v in (self.instant or {}).items() if k!='rooms'},'cycles_24h':grouped,'recent_cycles':[{k:v for k,v in c.items() if k!='trace'} for c in recent[-5:]],'latest_cycle_trace':recent[-1].get('trace',[]) if recent else [], 'totals_since_activation':self.totals.copy(),'energy_coverage_observed':self.totals['valid_seconds']/self.totals['observed_seconds'] if self.totals['observed_seconds'] else None,'hydraulic_windows_hours':windows,'windows_scope':'observed intervals since activation; gaps excluded; checkpoint every five minutes','active_cycle_start':self.points[0][0] if self.points else None,'limitations':'Estimated flow; sampled command edges, not flame; no valve position or measured room heat; gap or reboot interrupts a cycle. Signed and positive energies are separate estimates.'}
+            grouped[k]={'count':len(c),'mean_on_min':sum(x['on_s'] for x in c)/60/len(c) if c else None,'mean_off_min':sum(x['off_s'] for x in c)/60/len(c) if c else None,'mean_period_min':sum(x['duration_s'] for x in c)/60/len(c) if c else None,'short_on_le_4min':sum(x['on_s']<=240+SHORT_CYCLE_JITTER_S for x in c)}
+        return {'control':False,'causal':False,'status':'observation','instant':{k:v for k,v in (self.instant or {}).items() if k!='rooms'},'cycles_24h':grouped,'recent_cycles':[{k:v for k,v in c.items() if k!='trace'} for c in recent[-5:]],'latest_cycle_trace':recent[-1].get('trace',[]) if recent else [], 'totals_since_activation':self.totals.copy(),'energy_coverage_observed':self.totals['valid_seconds']/self.totals['observed_seconds'] if self.totals['observed_seconds'] else None,'hydraulic_windows_hours':windows,'energy_validation':{'status':'uncalibrated','usable_for_efficiency':False,'usable_for_optimization':False,'fuel_source':'burner runtime estimate, not meter','heat_source':'Wilo estimated flow and contact probes','pci_reference_kwh_l':FUEL_PCI_KWH_L,'screen_kwh_l':BALANCE_ALERT_KWH_L,'paired_windows':{str(h):paired_balance(self.balance_window,now,h) for h in (1,6,24)},'limitations':'Only matching valid intervals, primary DHW off, circuit pump on; boundary temperature and coverage checks are screening, not an efficiency measurement. No correction applied.'},'short_cycle_jitter_seconds':SHORT_CYCLE_JITTER_S,'windows_scope':'observed intervals since activation; gaps excluded; checkpoint every five minutes','active_cycle_start':self.points[0][0] if self.points else None,'limitations':'Estimated flow; sampled command edges, not flame; no valve position or measured room heat; gap or reboot interrupts a cycle. Signed and positive energies are separate estimates.'}
 
 
 class Candidate:
