@@ -168,6 +168,8 @@ def clean(raw, now):
         elif state is None and not attrs:
             quality = "unsupported_state"
         out[eid] = {"s": state, "a": attrs, "age": age, "q": quality}
+        if eid in ("sensor.boiler_max_temp","number.boiler_max_temp_set","switch.chauffe_eau","sensor.chauffe_eau_puissance","sensor.fioul_remplissage_cuve_corrige","sensor.fioul_stock_physique_estime"):
+            out[eid]["report_source"]="last_reported" if r.get("last_reported") else "last_updated_fallback"
     confirm_diematic(out,now)
     return out
 
@@ -1992,6 +1994,10 @@ def main():
                 LOG.warning("Observation énergétique: %s",energy.error)
             try:
                 heat_view=heat.observe(now,rows,interval)
+                if heat_view.get("status")=="observation":
+                    heat_view["calibrated"]=False
+                    heat_view["usable_for_optimization"]=False
+                    heat_view["learning"].update(status="uncalibrated_raw_observation",forecast_next_hour_kwh=None,validated=False)
             except Exception as exc:
                 heat.prev=None
                 heat.error=type(exc).__name__
