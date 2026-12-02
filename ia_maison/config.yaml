@@ -1,5 +1,5 @@
 name: "IA Maison - Meylan"
-version: "0.1.18"
+version: "0.1.19"
 slug: ia_maison
 description: "Observation locale et apprentissage thermique sans commande"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
@@ -19,6 +19,6 @@ options:
   retention_days: 365
   max_storage_gib: 5
 schema:
-  poll_seconds: "int(60,300)"
+  poll_seconds: "int(30,300)"
   retention_days: "int(30,365)"
   max_storage_gib: "int(1,8)"
