@@ -45,6 +45,7 @@ DANFOSS_HISTORY_LIMIT = 24 * 3600
 DANFOSS_TELEMETRY = {"current_temperature", "hvac_action"}
 DANFOSS_EXTERNAL = "intervention_danfoss_ou_attribution_invalide_aucun_ecrasement"
 RECORDER_EXCLUDED_ATTRS = {"attribution", "restored", "supported_features"}
+DANFOSS_CAPABILITY_ATTRS = {"hvac_modes", "min_temp", "max_temp", "target_temp_step"}
 
 def n(v):
     try:
@@ -483,9 +484,12 @@ def state_version(row):
     return (row.get("state"), a(row), stamp(row.get("last_updated") or row.get("last_changed")))
 
 
-def recorder_version(row):
-    state, attrs, updated = state_version(row)
-    return state, {key:value for key,value in attrs.items() if key not in RECORDER_EXCLUDED_ATTRS}, updated
+def recorder_attributes_match(recorded, live, capabilities):
+    recorded_attrs = a(recorded)
+    live_attrs = a(live)
+    omitted = RECORDER_EXCLUDED_ATTRS | (capabilities - recorded_attrs.keys())
+    return ({key:value for key,value in recorded_attrs.items() if key not in omitted}
+            == {key:value for key,value in live_attrs.items() if key not in omitted})
 
 
 def telemetry_only(previous, current):
@@ -496,21 +500,29 @@ def telemetry_only(previous, current):
             and bool(changed) and changed <= DANFOSS_TELEMETRY)
 
 
-def danfoss_history_matches(history, rows, order, sent_at, confirmed_at, confirmed_update, now):
+def danfoss_history_blocker(history, rows, order, sent_at, confirmed_at, confirmed_update, now):
+    if not history:
+        return "recorder_reponse_absente_ou_invalide"
     eid = order["eid"]
     live = rows[eid]
     past = history.get(eid, [])
     for selector in (DANFOSS[eid], HOUSE_MODE, HOUSE_STATE):
         entries = history.get(selector, [])
-        current = recorder_version(rows[selector])
-        if (len(entries)!=1 or recorder_version(entries[0])[:2]!=current[:2]
-            or current[2] is None or current[2]>sent_at):
-            return False
+        current = rows[selector]
+        if not entries:
+            return "selecteur_absent_du_recorder"
+        if len(entries)!=1 or state_version(current)[2] is None or state_version(current)[2]>sent_at:
+            return "continuite_selecteur_non_prouvee"
+        if entries[0].get("state")!=current.get("state"):
+            return "etat_selecteur_non_concordant"
+        if not recorder_attributes_match(entries[0],current,{"options"}):
+            return "attributs_selecteur_non_concordants"
     versions = [state_version(row)[2] for row in past]
-    if not versions or any(t is None or t > now for t in versions):
-        return False
-    if any(first >= second for first, second in zip(versions, versions[1:])):
-        return False
+    if not versions:
+        return "thermostat_absent_du_recorder"
+    if (any(t is None or t > now for t in versions)
+        or any(first >= second for first, second in zip(versions, versions[1:]))):
+        return "chronologie_recorder_invalide"
     # Legacy journals have the confirmed write context and confirmation time but
     # lack the update timestamp. Require a recorded baseline -> boost transition
     # between dispatch and confirmation, with the same mode and program.
@@ -521,17 +533,22 @@ def danfoss_history_matches(history, rows, order, sent_at, confirmed_at, confirm
             continue
         if confirmed_update is None:
             if i == 0 or setpoint(past[i-1], eid) != order["before"]:
-                return False
+                return "consigne_initiale_absente_du_recorder"
             before = past[i-1]
             if before.get("state") != past[i].get("state") or any(
                 a(before).get(key) != a(past[i]).get(key)
                 for key in ("room_state", "schedule", "at_home_setpoint", "away_setpoint")
             ):
-                return False
-        return (i < len(past)-1 and recorder_version(past[-1]) == recorder_version(live)
-                and all(telemetry_only(prev, cur) and ("context" not in cur or unlinked_report(cur))
-                        for prev, cur in zip(past[i:], past[i+1:])))
-    return False
+                return "programme_modifie_a_la_commande"
+        if i==len(past)-1 or versions[-1]!=state_version(live)[2] or past[-1].get("state")!=live.get("state"):
+            return "dernier_etat_recorder_non_concordant"
+        if not recorder_attributes_match(past[-1],live,DANFOSS_CAPABILITY_ATTRS):
+            return "attributs_thermostat_non_concordants"
+        if not all(telemetry_only(prev, cur) and ("context" not in cur or unlinked_report(cur))
+                   for prev, cur in zip(past[i:], past[i+1:])):
+            return "changement_thermostat_non_thermique"
+        return None
+    return "commande_confirmee_absente_du_recorder"
 
 
 def confirmed_danfoss_session(data, now):
@@ -865,7 +882,10 @@ class Coordinator:
             return
         if not owned:
             history = self.backend.danfoss_history(eid,data["sent_at"]-1,now)
-            if not danfoss_history_matches(history,rows,order,data["sent_at"],confirmed_at,data.get("confirmed_update"),now):
+            blocker = danfoss_history_blocker(
+                history,rows,order,data["sent_at"],confirmed_at,data.get("confirmed_update"),now)
+            if blocker:
+                self.last["danfoss_history_blocker"] = blocker
                 self.blocked("historique_danfoss_non_probant")
                 if not recovering:
                     self.trial = None

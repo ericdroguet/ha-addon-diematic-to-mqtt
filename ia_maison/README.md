@@ -295,3 +295,17 @@ observation en mémoire peut continuer jusqu'à dix minutes si les
 conditions restent comparables. Ce suivi en lecture seule n'alimente
 pas l'apprentissage. Un redémarrage abandonne cette évaluation
 en mémoire et conserve le journal.
+
+## 0.2.4.2 — rapprochement des états Recorder
+
+Recorder peut omettre `options` sur les sélecteurs et les capacités
+`hvac_modes`, `min_temp`, `max_temp` et `target_temp_step` sur Danfoss.
+Le rapprochement tolère ces absences précises. Une valeur enregistrée
+doit concorder avec la relecture. Les valeurs de consigne et de mode,
+la continuité des sélecteurs et les horodatages restent vérifiés.
+
+Le champ `decision.danfoss_history_blocker` dans
+`/api/status/house_control` détaille le prédicat qui a bloqué la reprise
+sans exposer de valeurs issues du journal ou de Recorder. Si le propriétaire
+a lui-même rétabli la consigne attendue, l'add-on peut clôturer la session
+après relecture, sans appel au service de chauffage ni effacement du journal.

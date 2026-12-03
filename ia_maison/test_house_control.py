@@ -406,7 +406,12 @@ class RESTCycleTest(unittest.TestCase):
         self.receipt_empty=False
         self.history=[]
         cold(self.rows,self.eid,20.4)
-        self.rows[self.eid]["attributes"]["supported_features"]=1
+        self.rows[self.eid]["attributes"].update(
+            supported_features=1,hvac_modes=["auto","heat"],min_temp=6,max_temp=28,target_temp_step=.5)
+        self.rows[h.DANFOSS[self.eid]]["attributes"]["options"]=["schedule","manual"]
+        self.rows[h.HOUSE_MODE]["attributes"]["options"]=["schedule","pause"]
+        self.rows[h.HOUSE_STATE]["attributes"]["options"]=["at_home","away"]
+        self.recorder_selector_overrides={}
         self.pending=None
         self.backend=h.Backend("synthetic-rest-token",self.open)
         self.backend.guard.old_regulator_stopped=lambda:True
@@ -430,10 +435,18 @@ class RESTCycleTest(unittest.TestCase):
             self.assertEqual(ids,[self.eid,h.DANFOSS[self.eid],h.HOUSE_MODE,h.HOUSE_STATE])
             # Recorder's full REST response omits contexts. Selector states at
             # the query boundary can have a synthetic timestamp.
-            data=[[{k:v for k,v in row.items() if k!="context"} | {
-                "attributes":{k:v for k,v in row["attributes"].items() if k!="supported_features"}
-            } for row in self.history]]
-            data.extend([[{**self.rows[e],"last_updated":iso(T+59)}] for e in ids[1:]])
+            def recorded(row, omitted):
+                return {k:v for k,v in row.items() if k!="context"} | {
+                    "attributes":{k:v for k,v in row["attributes"].items() if k not in omitted}
+                }
+
+            data=[[recorded(row,{"supported_features","hvac_modes","min_temp","max_temp","target_temp_step"})
+                   for row in self.history]]
+            for eid in ids[1:]:
+                row=recorded(self.rows[eid],{"options"})
+                row["last_updated"]=iso(T+59)
+                row["attributes"].update(self.recorder_selector_overrides.get(eid,{}))
+                data.append([row])
         elif request.get_method()=="GET":
             self.assertEqual(path,h.ROOT+"/states")
             data=list(self.rows.values())
@@ -581,8 +594,40 @@ class RESTCycleTest(unittest.TestCase):
         self.history[-1]["attributes"]["temperature"]=22.5
         self.ambient_report(1100)
         self.assertEqual(self.tick(1200)["phase"],"attention")
+        self.assertEqual(self.controller.last["danfoss_history_blocker"],"changement_thermostat_non_thermique")
         self.history=self.history[-1:]
         self.assertEqual(self.tick(1260)["phase"],"attention")
+        self.assertEqual(self.controller.last["danfoss_history_blocker"],"commande_confirmee_absente_du_recorder")
+        self.assertEqual(self.actions,[22.])
+
+    def test_recorded_selector_attributes_must_match_when_present(self):
+        self.begin_danfoss()
+        self.ambient_report(600)
+        self.recorder_selector_overrides[h.HOUSE_MODE]={"options":["schedule","at_home"]}
+        self.assertEqual(self.tick(1200)["phase"],"attention")
+        self.assertEqual(self.controller.last["danfoss_history_blocker"],"attributs_selecteur_non_concordants")
+        self.assertEqual(self.actions,[22.])
+
+    def test_missing_thermostat_policy_attribute_is_not_treated_as_a_capability(self):
+        self.begin_danfoss()
+        self.ambient_report(600)
+        self.history[-1]["attributes"].pop("at_home_setpoint")
+        self.assertEqual(self.tick(1200)["phase"],"attention")
+        self.assertEqual(self.controller.last["danfoss_history_blocker"],"attributs_thermostat_non_concordants")
+        self.assertEqual(self.actions,[22.])
+
+    def test_manual_restore_closes_legacy_attention_without_recorder_or_command(self):
+        self.begin_danfoss()
+        self.controller.data["order"].pop("slot_end")
+        self.controller.data.pop("confirmed_update")
+        self.controller.mark(T+601,"changement_externe_ou_observation_invalide_aucun_ecrasement",phase="attention")
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.ambient_report(1100,user_id="human")
+        self.rows[self.eid]["attributes"]["temperature"]=21.5
+        with patch.object(self.backend,"danfoss_history",side_effect=AssertionError("unexpected history read")):
+            done=self.tick(1200)
+        self.assertEqual(done["phase"],"idle")
+        self.assertEqual(done["reason"],"consigne_initiale_deja_retablie")
         self.assertEqual(self.actions,[22.])
 
     def test_reread_detects_manual_change_after_history_lookup(self):
@@ -656,7 +701,7 @@ class DashboardTest(unittest.TestCase):
             self.assertFalse(live["enabled"])
             with urlopen(root+"/",timeout=3) as res:body=res.read().decode()
             self.assertIn("Pilotage maison",body)
-            self.assertIn("0.2.4.1",body)
+            self.assertIn("0.2.4.2",body)
         finally:
             server.shutdown();server.server_close();t.join(3)
             with app.LOCK:app.STATUS.clear();app.STATUS.update(old)
