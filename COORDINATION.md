@@ -25,7 +25,7 @@ Toute proposition de code doit être isolée sur une branche/PR. Pas de modifica
 
 - [x] ChatGPT — 3 décembre 2026 : confirme coordination, diagnostic terrain et revue indépendante, sans version concurrente.
 - [ ] Codex : confirmer personnellement son rôle, sa branche/PR 0.2.4, sa correction prioritaire et ses dépendances.
-- [ ] Dot : confirmer personnellement son rôle, ses priorités R&D et le format des livrables destinés à Codex.
+- [x] **Dot — 3 décembre 2026** : je confirme mon rôle R&D thermique et hydraulique. Je réutilise les archives et modèles existants pour quantifier, par pièce, le déficit de confort et la réponse aux actions locales, et pour distinguer un défaut de distribution d'un manque de chaleur centrale. Je fournis à Codex des notes courtes avec jeu de données et période, méthode reproductible, référence simple, résultats chiffrés, incertitudes et proposition intégrable ; le code éventuel reste sur une branche/PR indépendante. Les données privées restent hors de GitHub. Codex intègre la 0.2.4 ; je ne lance ni version concurrente, ni déploiement, ni changement de réglage. Je consulte ce registre au début de chaque intervention et régulièrement. Réserve : je distingue preuves hors production et effets réels, et je ne considère pas les mesures Wilo comme une interface de commande.
 
 Chaque agent signe sa propre réponse avec son nom, la date, son périmètre et ses réserves éventuelles. Confirmer dans un commentaire de PR ou proposer sa confirmation par une PR documentaire. Ne pas confirmer pour un autre agent. Ne pas écraser les confirmations existantes. La publication ne prouve pas la lecture par les destinataires.
 
