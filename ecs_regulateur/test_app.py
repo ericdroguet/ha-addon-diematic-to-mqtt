@@ -1,5 +1,13 @@
+import io
+import json
+import tempfile
 import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
 import app
 
 class NetatmoTest(unittest.TestCase):
@@ -47,3 +55,220 @@ class NetatmoTest(unittest.TestCase):
         self.assertTrue(app.confirm_start())
         states[app.PUMP] = "on"
         self.assertFalse(app.confirm_start())
+
+
+class SimulatedCore:
+    power = "sensor.chauffe_eau_puissance"
+
+    def __init__(self):
+        self.paris = ZoneInfo("Europe/Paris")
+        self.now = datetime(2026, 12, 3, 14, tzinfo=self.paris).timestamp()
+        self.states = {
+            app.ENABLE: "on", app.TIMER: "idle", app.GUARD: "on",
+            app.CUT_SCRIPT: "off", app.CUT_PAUSE: "idle", app.SW: "off",
+            self.power: "0", app.DAY: "50", app.NIGHT: "50", app.TEMP: "52",
+            app.PUMP: "off", app.COLOR: "blanc", app.PERIOD: "hp",
+            app.AUTO: "on", app.SEASON: "Hiver - Mixte", app.BOOST: "off",
+            app.FAULT: "off", **dict.fromkeys(app.OLD, "off"),
+        }
+        self.commands = []
+        self.reads = []
+        self.confirmation_reads = 0
+        self.cached_stamp = self.stamp(-600)
+        self.updated = self.stamp(-900)
+        self.live = {
+            name: {"state": state, "last_reported": self.stamp(-30), "last_updated": self.updated}
+            for name, state in (("contactor", "off"), ("power", "0"))
+        }
+        self.template_delay = 0
+        self.template_error = None
+        self.acknowledge_on = True
+        self.after_timer = lambda: None
+
+    def stamp(self, offset):
+        return datetime.fromtimestamp(self.now + offset, ZoneInfo("UTC")).isoformat()
+
+    def records(self):
+        records = {entity: {"entity_id": entity, "state": state} for entity, state in self.states.items()}
+        for entity in (app.SW, self.power):
+            records[entity]["last_reported"] = self.cached_stamp
+            records[entity]["last_updated"] = self.updated
+        local = datetime.fromtimestamp(self.now, self.paris)
+        clock = "sensor.heater_datetime"
+        records[clock] = {"entity_id": clock, "state": local.strftime("%d/%m/%Y %H:%M"),
+                          "last_reported": self.stamp(-5)}
+        records[app.COLOR]["attributes"] = {"officielle": True, "date": local.date().isoformat()}
+        return records
+
+    def urlopen(self, request, timeout):
+        path = request.full_url.removeprefix(app.BASE)
+        if path == "/states":
+            result = list(self.records().values())
+        elif path.startswith("/states/"):
+            entity = path.removeprefix("/states/")
+            result = self.records()[entity]
+            if entity == app.SW and result["state"] == "on" and not app.STOP:
+                self.confirmation_reads += 1
+        elif path == "/template":
+            self.reads.append(json.loads(request.data)["template"])
+            self.now += self.template_delay
+            if self.template_error:
+                raise self.template_error
+            result = self.live
+        elif path.startswith("/services/"):
+            data = json.loads(request.data)
+            self.commands.append((path, data))
+            if path == "/services/timer/start":
+                self.states[app.TIMER] = "active"
+                self.after_timer()
+            elif path == "/services/timer/cancel":
+                self.states[app.TIMER] = "idle"
+            elif path == "/services/switch/turn_on" and self.acknowledge_on:
+                self.states[app.SW] = "on"
+            elif path == "/services/number/set_value":
+                self.states[data["entity_id"]] = str(data["value"])
+            result = []
+        else:
+            raise AssertionError(path)
+        return io.BytesIO(json.dumps(result).encode())
+
+
+class MainLoopTest(unittest.TestCase):
+    def run_loop(self, core, *, loops=1, pause=0, budget=None):
+        commands = []
+
+        def sleep(seconds):
+            core.now += seconds
+            if seconds == 3 and not core.acknowledge_on:
+                return  # Time spent polling local confirmation.
+            self.assertEqual(seconds, 15)
+            commands.append(core.commands[:])
+            if len(commands) == loops:
+                app.STOP = True
+
+        clock = SimpleNamespace(time=lambda: core.now, monotonic=lambda: core.now, sleep=sleep)
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            (data / "options.json").write_text(json.dumps({
+                "fuel_target": 50, "electric_target": 55, "electric_max_minutes": 120,
+                "rearm_below": 48, "poll_seconds": 15,
+            }))
+            (data / "heat_budget.json").write_text(json.dumps(budget or {}))
+            if pause:
+                (data / "netatmo_pause.json").write_text(json.dumps({"until": core.now + pause}))
+            with (patch.multiple(app, DATA=data, STOP=False, last_uncertain=False,
+                                 time=clock, urlopen=core.urlopen),
+                  patch("app.signal.signal"),
+                  patch.dict(app.os.environ, {"SUPERVISOR_TOKEN": "synthetic"}),
+                  self.assertLogs(app.LOG, "INFO") as logs):
+                app.main()
+            persisted = json.loads((data / "heat_budget.json").read_text())
+        # Snapshot before the independent shutdown/cut path in main's finally block.
+        return commands[-1], "\n".join(logs.output), persisted
+
+    def test_constant_off_and_zero_start_once_with_live_reports(self):
+        core = SimulatedCore()
+        commands, logs, budget = self.run_loop(core, loops=3)
+        self.assertEqual(commands, [
+            ("/services/timer/start", {"entity_id": app.TIMER, "duration": 7140}),
+            ("/services/switch/turn_on", {"entity_id": app.SW}),
+        ], logs)
+        self.assertIn("Complément électrique autorisé", logs)
+        self.assertEqual(budget["deadline"] - budget["started"], 7200)
+        self.assertEqual(core.reads, [app.CORE_REPORTS_TEMPLATE] * 2)
+        self.assertGreaterEqual(core.confirmation_reads, 1)
+
+    def test_refuses_missing_stale_future_or_incompatible_live_reports(self):
+        cases = (
+            ("contactor", None, "contactor_horodatage_indisponible"),
+            ("power", {"last_reported": "2026-12-03T13:59:59"}, "power_horodatage_indisponible"),
+            ("power", {"last_reported": "2026-12-03T12:56:59Z"}, "power_horodatage_hors_limite"),
+            ("contactor", {"last_reported": "2026-12-03T13:00:01Z"}, "contactor_horodatage_hors_limite"),
+            ("power", {"state": "unavailable"}, "power_état_incompatible"),
+            ("power", {"state": "nan"}, "power_état_incompatible"),
+            ("contactor", {"state": "on"}, "contactor_état_incompatible"),
+            ("power", {"last_updated": "2026-12-03T12:58:00Z"}, "power_instantané_incohérent"),
+        )
+        for name, change, reason in cases:
+            with self.subTest(reason=reason, change=change):
+                core = SimulatedCore()
+                core.cached_stamp = core.stamp(-1)  # Do not fall back even to recent REST reports.
+                if change is None:
+                    del core.live[name]
+                else:
+                    core.live[name].update(change)
+                commands, logs, budget = self.run_loop(core)
+                self.assertEqual(commands, [])
+                self.assertIn(reason, logs)
+                self.assertIn("core.last_reported", logs)
+                self.assertIsNone(budget["started"])
+
+    def test_check_uses_time_after_acquisition(self):
+        core = SimulatedCore()
+        core.live["power"]["last_reported"] = core.stamp(-179)
+        core.template_delay = 2
+        commands, logs, _ = self.run_loop(core)
+        self.assertEqual(commands, [])
+        self.assertIn('"power_age_s": 181.0', logs)
+
+    def test_refuses_when_the_template_endpoint_is_unavailable(self):
+        core = SimulatedCore()
+        core.template_error = TimeoutError("synthetic detail")
+        commands, logs, _ = self.run_loop(core)
+        self.assertEqual(commands, [])
+        self.assertIn("preuve_core_indisponible", logs)
+        self.assertNotIn("synthetic detail", logs)
+
+    def test_fault_tempo_budget_and_pause_block_before_arming(self):
+        for reason in ("défaut_chauffe", "rouge HP", "durée maximale atteinte", "pause_redémarrage"):
+            with self.subTest(reason=reason):
+                core = SimulatedCore()
+                budget = None
+                pause = 0
+                if reason != "pause_redémarrage":
+                    core.states.update({app.DAY: "55", app.NIGHT: "55"})
+                if reason == "défaut_chauffe":
+                    core.states[app.FAULT] = "on"
+                elif reason == "rouge HP":
+                    core.states[app.COLOR] = "rouge"
+                elif reason == "durée maximale atteinte":
+                    budget = {"started": core.now - 7200, "deadline": core.now}
+                else:
+                    pause = 60
+                commands, logs, _ = self.run_loop(core, pause=pause, budget=budget)
+                self.assertEqual(commands, [])
+                self.assertEqual(core.reads, [])
+                self.assertIn(reason, logs)
+
+    def test_rereads_core_and_guards_after_arming_without_retrying(self):
+        for reason in ("power_horodatage_hors_limite", "relecture_défaut_chauffe", "relecture_minuterie"):
+            with self.subTest(reason=reason):
+                core = SimulatedCore()
+
+                def after_timer():
+                    if reason == "power_horodatage_hors_limite":
+                        core.live["power"]["last_reported"] = core.stamp(-181)
+                    elif reason == "relecture_défaut_chauffe":
+                        core.states.update({app.FAULT: "on", app.DAY: "55", app.NIGHT: "55"})
+                    else:
+                        core.states[app.TIMER] = "idle"
+
+                core.after_timer = after_timer
+                commands, logs, budget = self.run_loop(core, loops=3)
+                expected = [("/services/timer/start", {"entity_id": app.TIMER, "duration": 7140})]
+                if reason != "relecture_minuterie":
+                    expected.append(("/services/timer/cancel", {"entity_id": app.TIMER}))
+                self.assertEqual(commands, expected)
+                self.assertIn(reason, logs)
+                self.assertNotIn("Complément électrique autorisé", logs)
+                self.assertEqual(budget["deadline"] - budget["started"], 7200)
+
+    def test_unconfirmed_switch_on_does_not_repeat_the_request(self):
+        core = SimulatedCore()
+        core.acknowledge_on = False
+        commands, logs, _ = self.run_loop(core, loops=3)
+        paths = [path for path, _ in commands]
+        self.assertEqual(paths.count("/services/timer/start"), 1)
+        self.assertEqual(paths.count("/services/switch/turn_on"), 1)
+        self.assertIn("contacteur non confirmé", logs)
+        self.assertNotIn("Complément électrique autorisé", logs)

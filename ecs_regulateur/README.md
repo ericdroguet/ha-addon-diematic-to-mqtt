@@ -44,3 +44,9 @@ La fraîcheur ECS est vérifiée via l'horloge de la même trame Diematic (120 s
 ### 0.1.4
 
 Les lectures restent locales. Une seule tentative ON par complément, avec confirmation locale jusqu'à 45 s. Une tentative ON ambiguë ou refusée laisse une pause persistante de 60 min et un cycle verrouillé ; pas de reprise automatique du même complément. Toute coupure passe par script.ecs_netatmo_coupure, partagé avec le parachute HA, qui ne commande que sur état ON connu et démarre timer.ecs_netatmo_pause_coupure (120 s restaurables) avant la commande. Pas de commande pour un état indisponible. Une coupure non confirmée déclenche une notification locale ; le secours fioul est indépendant. Le thermostat matériel demeure indispensable, car aucune commande cloud ne garantit la coupure en cas de panne.
+
+### 0.2.2 – fraîcheur des états électriques
+
+Avant d'armer la minuterie, puis avant d'envoyer l'ordre ON, le régulateur demande à Home Assistant de rendre un template fixe en lecture seule. Il obtient ensemble les états et les `last_reported` du contacteur et du capteur de puissance dans le cache Core, sans sollicitation directe de Netatmo. Les valeurs doivent être cohérentes avec la relecture des états, indiquer OFF et 0 W, et dater chacune de 180 s au plus. Une preuve invalide ou un rendu indisponible bloque le départ.
+
+Le journal indique le premier blocage dans `electric_start_blocker` et, si la lecture a été tentée, sa source et les âges dans `electric_proof`. Une validation qui échoue après armement laisse la coupure de sécurité disponible tant que l'arrêt du contacteur reste incertain. L'échéance du budget et la pause de reprise restent persistantes.
