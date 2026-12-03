@@ -74,10 +74,51 @@ def sample(rows, now, target):
     retrieved = attrs.get("retrieved_at")
     if ent.get("q")!="ok" or type(retrieved) not in (int,float) or not 0<=now-retrieved<=MAX_AGE or target<now:
         return None
-    # Open-Meteo's irradiance is the average for the hour ending at this timestamp.
-    hour = math.ceil(target/3600)*3600
-    values = attrs.get("hourly",{}).get(str(hour))
-    return {**values,"t":hour,"source":"open_meteo","retrieved_at":retrieved} if values is not None else None
+    before = math.floor(target/3600)*3600
+    after = math.ceil(target/3600)*3600
+    hourly = attrs.get("hourly",{})
+    left,right = hourly.get(str(before)),hourly.get(str(after))
+    if left is None or right is None:
+        return None
+    # Temperature, wind and cloud are instantaneous hourly samples. GHI is
+    # a preceding-hour mean and retains that resolution at sub-hour leads.
+    weight = (target-before)/3600
+    values = {key:left[key]+(right[key]-left[key])*weight for key in ("temp","wind","cloud")}
+    return {**values,"ghi":right["ghi"],"t":target,"ghi_hour_ending":after,
+            "source":"open_meteo","retrieved_at":retrieved}
+
+
+class ArchiveForecasts:
+    """Keep the first complete forecast per issuance in each hourly archive."""
+    def __init__(self):
+        self.hour = None
+        self.written = set()
+        self.retrieved = {}
+
+    def encode(self, row, now):
+        hour = int(now//3600)
+        if hour!=self.hour:
+            self.hour=hour
+            self.written.clear()
+        rows = row["entities"]
+        record = rows.get(ENTITY,{})
+        attrs = record.get("a",{})
+        issued = attrs.get("retrieved_at")
+        if "hourly" not in attrs or issued not in self.written:
+            return row, issued if "hourly" in attrs else None
+        compact = {key:value for key,value in attrs.items() if key!="hourly"}
+        return {**row,"entities":{**rows,ENTITY:{**record,"a":compact}}},None
+
+    def restore(self, rows, observed_at):
+        record = rows.get(ENTITY,{})
+        attrs = record.get("a",{})
+        issued = attrs.get("retrieved_at")
+        if type(issued) not in (int,float) or not 0<=observed_at-issued<=MAX_AGE:
+            return
+        if "hourly" in attrs:
+            self.retrieved[issued] = attrs["hourly"]
+        elif issued in self.retrieved:
+            attrs["hourly"] = self.retrieved[issued]
 
 
 class ForecastCache:
@@ -147,4 +188,5 @@ class ForecastCache:
         rows[ENTITY] = {"q":"ok","s":"open_meteo","age":now-retrieved,
                         "a":{"source":"open_meteo","retrieved_at":retrieved,"error":error,
                              "forecast_kwh_m2":forecasts,
-                             "hourly":{str(t):values for t,values in hourly.items() if now<=t<=now+73*3600}}}
+                             "hourly":{str(t):values for t,values in hourly.items()
+                                       if retrieved-3600<=t<=retrieved+MAX_AGE+73*3600}}}

@@ -14,6 +14,14 @@ départ mesuré et demandé à 2, 3 et 2 °C. Il borne aussi à 3 °C les
 Un cycle ne sert qu'une fois. Le rejeu hydraulique produit la même
 comparaison à partir des archives horaires, avec ses propres limites.
 
+L'état initial des pièces est comparé sur le déficit et l'évolution
+de température observée pendant les cinq à dix minutes précédentes.
+Les apports solaires sont rapprochés par la période jour/nuit,
+l'élévation du soleil et la nébulosité disponibles dans Home Assistant.
+Les cycles qui chevauchent la transition jour/nuit, manquent de
+relevés ou présentent un rapport de durée supérieur à deux sont
+écartés. La durée reste affichée comme variable observée.
+
 Le rapport compare le débit estimé, le ΔT, la puissance thermique estimée,
 la puissance électrique Wilo, la hauteur, les tours moteur, le déficit
 moyen des pièces observées et le fioul estimé par heure. Le statut

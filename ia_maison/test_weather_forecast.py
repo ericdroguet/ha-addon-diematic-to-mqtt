@@ -1,9 +1,11 @@
 import datetime as dt
+import gzip
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import app
@@ -77,6 +79,71 @@ class ForecastCacheTest(unittest.TestCase):
         data["hourly"]["time"][1]=data["hourly"]["time"][0]
         with self.assertRaises(ValueError):
             wx.decode(data)
+
+    def test_request_has_explicit_time_units_and_five_day_window(self):
+        body=json.dumps(payload()).encode()
+
+        class Response:
+            def __init__(self,url):
+                self.url=url
+
+            def __enter__(self):return self
+            def __exit__(self,*args):return None
+            def geturl(self):return self.url
+            def read(self,size):
+                return body[:size]
+
+        def open_forecast(url,timeout):
+            self.assertEqual(timeout,8)
+            path=urlsplit(url)
+            self.assertEqual((path.scheme,path.netloc,path.path),("https","api.open-meteo.com","/v1/forecast"))
+            params=parse_qs(path.query)
+            self.assertEqual(params["timezone"],["GMT"])
+            self.assertEqual(params["timeformat"],["unixtime"])
+            self.assertEqual(params["wind_speed_unit"],["kmh"])
+            self.assertEqual(params["forecast_days"],["5"])
+            self.assertNotIn("apikey",params)
+            return Response(url)
+
+        self.assertEqual(len(wx.decode(wx.fetch(open_forecast))),90)
+
+    def test_half_hour_interpolates_temperature_but_keeps_ending_hour_ghi(self):
+        data=payload()
+        data["hourly"]["temperature_2m"][:2]=[4,10]
+        data["hourly"]["shortwave_radiation"][:2]=[0,240]
+        self.acquire.return_value=data
+        self.cache.refresh()
+        rows={}
+        self.cache.inject(rows,NOW)
+        half_hour=inertia.weather(rows,NOW,NOW+1800)
+        self.assertEqual((half_hour["temp"],half_hour["ghi"],half_hour["ghi_hour_ending"]),
+                         (7,240,NOW+3600))
+
+    def test_archives_store_one_series_per_hour_and_can_replay_it(self):
+        self.cache.refresh()
+        root=self.path.parent
+        archive=wx.ArchiveForecasts()
+        rows={}
+        self.cache.inject(rows,NOW)
+        with unittest.mock.patch("app.shutil.disk_usage") as disk:
+            disk.return_value.free=10*1024**3
+            for when in (NOW,NOW+60,NOW+3600):
+                self.cache.inject(rows,when)
+                self.assertGreater(app.archive(root,{"ts":when,"entities":rows},when,
+                                               weather_archive=archive),0)
+        paths=sorted(root.glob("obs-*.gz"))
+        with gzip.open(paths[0],"rt") as file:
+            first,next_row=(json.loads(line) for line in file)
+        self.assertIn("hourly",first["entities"][wx.ENTITY]["a"])
+        self.assertNotIn("hourly",next_row["entities"][wx.ENTITY]["a"])
+        replay=wx.ArchiveForecasts()
+        replay.restore(next_row["entities"],NOW+60)
+        self.assertIsNone(inertia.weather(next_row["entities"],NOW+60,NOW+1800))
+        replay.restore(first["entities"],NOW)
+        replay.restore(next_row["entities"],NOW+60)
+        self.assertEqual(inertia.weather(next_row["entities"],NOW+60,NOW+1800)["temp"],8)
+        with gzip.open(paths[1],"rt") as file:
+            self.assertIn("hourly",json.loads(file.readline())["entities"][wx.ENTITY]["a"])
 
     def test_future_retrieval_cannot_feed_historical_replay(self):
         self.cache.refresh()

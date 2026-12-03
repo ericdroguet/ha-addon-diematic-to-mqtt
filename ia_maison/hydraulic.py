@@ -135,6 +135,8 @@ def sample(rows, profiles):
     mix = None
     if None not in (boiler, dep, ret) and boiler-ret >= 5 and ret <= dep <= boiler:
         mix = (dep-ret)/(boiler-ret)
+    sun=fresh(rows,"sun.sun",1800)
+    weather=fresh(rows,"weather.forecast_maison",7200)
     return {'burner':burner,'stage1':a,'stage2':b,'boiler':boiler,'supply':dep,'return':ret,
             'delta':delta,'flow':flow,'life':life,'err':err,'fault':fault,
             'raw_valid':None not in (flow, delta, life) and err == fault == 0 and -40 <= delta <= 50,
@@ -159,10 +161,12 @@ def sample(rows, profiles):
             'mode':w('mode_regulation_brut',0,255,float('inf')),'setpoint_pct':w('consigne_bus_relative',0,100,float('inf')),
             'wilo_static_ages_seconds':static_ages,'wilo_static_quality':'known_states_pending_heartbeat_corroboration',
             'fuel_l':val(rows,'sensor.fioul_suivi_fin_total',0,1e9,600),
-            'rooms':rooms,'rooms_expected':len(profiles)}
+            'rooms':rooms,'rooms_expected':len(profiles),
+            'sun_elevation':thermal.bounded(sun.get("a",{}).get("elevation"),-90,90) if sun else None,
+            'cloud_coverage':thermal.bounded(weather.get("a",{}).get("cloud_coverage"),0,100) if weather else None}
 
 
-def summarize_cycle(points):
+def summarize_cycle(points, wilo_initial=None):
     # points start at observed OFF->ON and finish at the next OFF->ON.
     start,end=points[0][0],points[-1][0]
     stop=next(t for t,s in points if s['burner']==0)
@@ -173,7 +177,7 @@ def summarize_cycle(points):
     phase={k:{'seconds':0.,'valid_seconds':0.,'positive_kwh':0.,'signed_kwh':0.,'fuel_l_observed':0.,'fuel_seconds':0.} for k in ('burner_on','post_cut_rise','off_cooling','off_unknown','restart_boundary')}
     valve=collections.Counter(); stages=collections.Counter(); ecs=set(); electric=set(); room_changes=0; action_changes=0
     weighted=collections.defaultdict(float); secs=collections.Counter(); fuel_reset=0
-    wilo_regime=wilo_observation.cycle_context([sample for _,sample in points])
+    wilo_regime=wilo_observation.cycle_context([sample for _,sample in points],wilo_initial)
     for (t,a),(u,b) in zip(points,points[1:]):
         gap=u-t
         k='burner_on' if t<stop else 'off_unknown' if peak_t is None else 'post_cut_rise' if t<peak_t else 'off_cooling'
@@ -230,11 +234,13 @@ class Tracker:
         for k in ('positive_kwh','signed_kwh','valid_seconds','observed_seconds','complete_cycles','discarded_cycles'):
             self.totals.setdefault(k,0.)
         self.prev=None; self.points=[]; self.life=None; self.life_changed=None
+        self.wilo_previous=collections.deque(maxlen=24);self.wilo_initial=None
         self.balance_window=collections.deque((saved.get('balance_window',[]) if saved else [])[-3000:])
         self.memory=None; self.instant=None; self.boot=None; self.last_seen=saved.get('last_seen') if saved else None; self.window=collections.deque((saved.get('window',[]) if saved else [])[-3000:])
     def reset(self):
         if self.points:self.totals['discarded_cycles']+=1
         self.prev=None; self.points=[]; self.life=None; self.life_changed=None; self.memory=None; self.instant=None
+        self.wilo_previous.clear();self.wilo_initial=None
     def observe(self,t,rows,profiles,boot):
         if self.boot!=boot or (self.prev and not 0<t-self.prev[0]<=MAX_GAP):self.reset()
         self.boot=boot
@@ -271,14 +277,16 @@ class Tracker:
                 self.points=[]
             elif p['burner']==0 and s['burner']==1:
                 if self.points:
-                    self.points.append((t,s)); self.cycles.append(summarize_cycle(self.points)); self.cycles=self.cycles[-MAX_CYCLES:];self.totals['complete_cycles']+=1
+                    self.points.append((t,s)); self.cycles.append(summarize_cycle(self.points,self.wilo_initial)); self.cycles=self.cycles[-MAX_CYCLES:];self.totals['complete_cycles']+=1
                     if len(self.cycles)>20:self.cycles[-21].pop('trace',None)
                 self.points=[(t,s)]
+                self.wilo_initial=wilo_observation.initial_room_state(t,s,self.wilo_previous)
             elif self.points:
                 self.points.append((t,s))
                 if t-self.points[0][0]>21600:
                     self.points=[]; self.totals['discarded_cycles']+=1
         self.prev=t,s; self.instant=s
+        self.wilo_previous.append((t,s))
         while self.window and self.window[0][1]<t-86400:self.window.popleft()
         while self.balance_window and self.balance_window[0][1]<t-86400:self.balance_window.popleft()
         return s

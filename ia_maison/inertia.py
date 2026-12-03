@@ -64,7 +64,7 @@ def weather(rows,now,t):
     if independent is not None:
         return independent
     r=rows.get(WX,{});a=r.get("a",{});issued=num(a.get("issued"))
-    if r.get("q")!="ok" or issued is None or not -60<=now-issued<=10800 or t<now:return None
+    if r.get("q")!="ok" or issued is None or not 0<=now-issued<=10800 or t<now:return None
     vals=[q for q in a.get("hourly",[]) if isinstance(q,dict) and num(q.get("t")) is not None]
     if not vals:return None
     q=min(vals,key=lambda q:abs(q["t"]-t))

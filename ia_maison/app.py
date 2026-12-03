@@ -211,12 +211,15 @@ def atomic_json(path, data):
     finally:
         os.close(fd)
 
-def archive(root, row, now, remaining_bytes=None):
+def archive(root, row, now, remaining_bytes=None, *, weather_archive=None):
     if shutil.disk_usage(root).free < 5 * 1024**3:
         raise OSError("reserve disque de 5 Gio atteinte")
     hour = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y%m%d-%H")
     path = root / ("obs-" + hour + "-" + BOOT + ".jsonl.gz")
     # Each sample is a standalone gzip member with CRC; never append to a prior boot.
+    issued = None
+    if weather_archive is not None:
+        row,issued=weather_archive.encode(row,now)
     payload = json.dumps(row, allow_nan=False, separators=(",", ":")).encode() + b"\n"
     blob = gzip.compress(payload, compresslevel=3)
     if remaining_bytes is not None and len(blob)>remaining_bytes:
@@ -225,6 +228,8 @@ def archive(root, row, now, remaining_bytes=None):
         f.write(blob)
         f.flush()
         os.fsync(f.fileno())
+    if issued is not None:
+        weather_archive.written.add(issued)
     return len(blob)
 
 def value(rows, eid, lo, hi, max_age=None):
@@ -1571,16 +1576,21 @@ def historical_worker(root,profiles,cutoff):
             except (ValueError,OSError):
                 report["archive_errors"]+=1
         ids=set(replay_entity_ids(profiles))
+        archived_weather={weather_forecast.ENTITY,inertia.WX,
+                          *(f"sensor.chauffage_c_solaire_prevision_solar_{h}h" for h in (6,24,72))}
         for hour,paths in sorted(groups.items()):
             batch=[]
             for p in paths:
                 try:
+                    forecasts=weather_forecast.ArchiveForecasts()
                     with gzip.open(p,"rt",encoding="utf-8") as f:
                         for line in f:
                             row=json.loads(line)
                             t=number(row.get("ts"))
                             if t is not None and hour<=t<hour+3600 and isinstance(row.get("entities"),dict):
-                                batch.append((t,{k:v for k,v in row["entities"].items() if k in ids}))
+                                forecasts.restore(row["entities"],t)
+                                batch.append((t,{k:v for k,v in row["entities"].items()
+                                                 if k in ids or k in archived_weather}))
                     report["archive_files"]+=1
                 except (OSError,EOFError,ValueError,UnicodeError):
                     report["archive_errors"]+=1
@@ -1950,6 +1960,7 @@ def main():
     forecast_opener=_safe_opener()
     forecast_cache=weather_forecast.ForecastCache(
         DATA/"weather_forecast.json",atomic_json,lambda:weather_forecast.fetch(forecast_opener))
+    weather_archive=weather_forecast.ArchiveForecasts()
     threading.Thread(target=forecast_cache.run,args=(stopping,),name="weather-forecast",daemon=True).start()
     house_enabled=options.get("house_control_enabled") is True
     house=Coordinator(DATA/"house_control.json",HouseBackend(os.environ.get("SUPERVISOR_TOKEN","")),
@@ -2084,7 +2095,7 @@ def main():
             if storage<max_bytes:
                 try:
                     size=archive(DATA,{"schema":1,"ts":now,"boot":BOOT,"entities":rows},now,
-                                 remaining_bytes=max_bytes-storage)
+                                 remaining_bytes=max_bytes-storage,weather_archive=weather_archive)
                 except OSError as exc:
                     LOG.warning("Archivage suspendu: %s",exc)
             try:
@@ -2247,7 +2258,9 @@ def main():
                       "weather":{str(h):inertia.weather(rows,now,now+h*3600) for h in (.5,*LONG_HOURS)},
                       "weather_cache":{"available":rows[weather_forecast.ENTITY]["q"]=="ok",
                                        "age_seconds":rows[weather_forecast.ENTITY]["age"],
-                                       "error":rows[weather_forecast.ENTITY]["a"]["error"]}}
+                                       "error":rows[weather_forecast.ENTITY]["a"]["error"],
+                                       "outdoor_observed_c":value(rows,"sensor.ext_temp",-40,55,1800),
+                                       "outdoor_model_c":(weather_forecast.sample(rows,now,now) or {}).get("temp")}}
                     if now-last_inertia_save>=300:
                         atomic_json(DATA/"inertia_live.json",{"schema":1,"rooms":inertia_live.rooms})
                         last_inertia_save=now

@@ -306,6 +306,11 @@ utilisable trois heures au maximum. Une donnée absente, périmée ou aux
 unités inattendues reste indisponible. Les échéances sont calculées en UTC,
 y compris au changement d'heure en France.
 
+À 30 minutes, température, vent et nébulosité sont interpolés entre
+deux échéances horaires du modèle. Le rayonnement conserve la moyenne de
+l'heure se terminant à l'horodatage indiqué. Le tableau distingue la
+température extérieure mesurée de la température du modèle.
+
 Le contexte météo fournit la température, le rayonnement global en W/m²,
 le vent en km/h et la nébulosité en pourcentage. Les cumuls en kWh/m²
 sur 6, 24 et 72 heures exigent un horizon complet. Les scénarios
@@ -323,6 +328,13 @@ utiliser un lot récupéré après l'observation. Les fichiers d'historique
 existants restent lisibles. Le backtest énergétique conserve sa référence
 à dernière température connue et ne réinterprète pas les archives en
 prévisions ayant existé à l'époque.
+
+Chaque fichier horaire garde un exemplaire complet par lot de
+prévisions. Les lignes suivantes conservent la date de récupération
+et leurs cumuls, et le rejeu restaure la série uniquement à partir
+d'une ligne précédente du même fichier. Les consommateurs hérités
+peuvent toujours lire leurs anciennes entités si elles sont disponibles.
+Le nouveau cache n'émet aucune entité MQTT sous les anciens noms.
 
 
 ## 0.2.4.2 — reprise Danfoss et quarantaine locale
