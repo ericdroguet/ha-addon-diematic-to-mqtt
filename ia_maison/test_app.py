@@ -17,6 +17,16 @@ class TestObservation(unittest.TestCase):
         self.assertIsNone(app.number("inf"))
     def test_unavailable_outdoor(self):
         self.assertEqual(app.features({"sensor.ext_temp":{"q":"unavailable","s":0}}),{})
+    def test_archive_full_quota_preserves_existing_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            with patch("app.shutil.disk_usage",return_value=type("Disk",(),{"free":10*1024**3})()):
+                app.archive(root,{"ts":1},1700000000)
+                path=next(root.glob("obs-*.jsonl.gz"))
+                before=path.read_bytes()
+                self.assertEqual(app.archive(root,{"ts":2},1700000000,remaining_bytes=1),0)
+                self.assertEqual(path.read_bytes(),before)
+
     def test_archive(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)

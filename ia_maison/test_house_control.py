@@ -51,6 +51,7 @@ class Fake:
         eid,target,_=self.actions[-1]
         for key in h.refs_for(eid):
             row=rows[key];row["context"]={"id":f"write-{len(self.actions)}-{key}"}
+            row["last_updated"]=iso(now)
             if eid==h.DAY:row["state"]=str(target)
             else:row["attributes"]["temperature"]=target
         if eid==h.LEAD:rows[h.EVE]["attributes"]["temperature"]=target
@@ -111,6 +112,20 @@ class DecisionTest(unittest.TestCase):
         with patch.object(h,"environment",return_value={"outside_30m":5,"ghi":30,"sun":15,"cloud":60}):
             p=d.run(r,{},T)["order"]
         self.assertEqual((p["eid"],p["want"]),(h.DAY,22.5))
+    def test_near_zero_flow_blocks_boost_in_a_cold_room(self):
+        r=snapshot()
+        cold(r,"climate.salon_tv")
+        r[h.FLOW]["state"]="0.08"
+        self.assertEqual(self.pick(r)["reason"],"circulation_hydraulique_quasi_nulle")
+        self.assertIsNone(self.pick(r)["order"])
+
+    def test_stale_room_measurement_still_blocks_action(self):
+        r=snapshot()
+        eid="climate.salon_tv"
+        cold(r,eid)
+        r[eid]["last_reported"]=iso(T-h.ROOM_REPORT_AGE-60)
+        self.assertIsNone(self.pick(r)["order"])
+
     def test_keeps_signed_delta(self):
         r=snapshot();r["sensor.shellyplusuni_c88a7beb1558_temperature"]["state"]="55"
         d=self.pick(r);self.assertEqual(d["hydraulic"]["delta"],-3.);self.assertLess(d["hydraulic"]["kw"],0.)
@@ -148,17 +163,53 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(self.c.reply()["session"]["events"][-1]["end_temp"],21.5)
         cold(self.r,"climate.salon_tv")
         self.assertEqual(self.tick(T+300),"idle");self.assertEqual(len(self.f.actions),2)
-    def test_escalates_once_when_local_response_is_insufficient(self):
+    def test_poor_response_changes_next_decision_and_survives_restart(self):
+        eid="climate.cuisine_2"
+        self.c.decision.history.extend(
+            (T-offset,{eid:(20.3,21.5)}) for offset in (480,360,240,120))
         self.start()
-        self.assertEqual(self.tick(T+540),"pending")
-        self.assertEqual(self.f.actions[-1],("climate.cuisine_2",23.,21.5))
-        self.f.apply(self.r,T+540)
-        self.assertEqual(self.tick(T+600),"active")
-        self.assertEqual(self.tick(T+660),"active")
-        self.assertEqual(len(self.f.actions),2)
-        self.r["climate.cuisine_2"]["attributes"]["current_temperature"]=21.5
-        self.assertEqual(self.tick(T+720),"returning")
-        self.assertEqual(self.f.actions[-1],("climate.cuisine_2",21.5,21.5))
+        for minute in range(3,20):
+            self.assertEqual(self.tick(T+minute*60),"active")
+        self.assertEqual(self.tick(T+20*60),"returning")
+        self.f.apply(self.r,T+20*60)
+        self.assertEqual(self.tick(T+21*60),"idle")
+        key=h.trial_key(eid,22.)
+        self.assertEqual(self.c.data["learning"][key]["result"],"defavorable")
+
+        self.c=h.Coordinator(self.path,self.f,True)
+        cold(self.r,"climate.salon_tv",20.4)
+        self.tick(T+70*60)
+        self.assertEqual(self.tick(T+71*60),"pending")
+        self.assertEqual(self.f.actions,[(eid,22.,21.5),(eid,21.5,21.5),
+                                         ("climate.salon_tv",22.,21.5)])
+
+    def test_interrupted_trial_does_not_teach_a_bad_response(self):
+        self.start()
+        self.c=h.Coordinator(self.path,self.f,True)
+        self.tick(T+20*60)
+        self.f.apply(self.r,T+20*60)
+        self.tick(T+21*60)
+        self.assertEqual(self.c.data.get("learning"),{})
+
+    def test_stable_policy_values_overcome_false_block_on_salon_tv(self):
+        self.r=snapshot()
+        eid="climate.salon_tv"
+        cold(self.r,eid,20.6)
+        for t in (T,T+60):
+            advance(self.r,t)
+            for e in (h.HOUSE_MODE,h.HOUSE_STATE,h.DANFOSS[eid]):
+                self.r[e].pop("last_reported",None)
+                self.r[e]["last_updated"]=iso(t-86400)
+            self.c.step(self.r,{},t)
+        self.assertEqual(self.f.actions,[(eid,22.,21.5)])
+
+    def test_failed_local_trial_can_be_reconsidered_after_weather_changes(self):
+        eid="climate.cuisine_2"
+        self.c.data["learning"]={h.trial_key(eid,22.):{
+            "result":"defavorable","at":T-3600,"outside":10.,"supply":52.,"goal":21.5}}
+        self.start()
+        self.assertEqual(self.f.actions,[(eid,22.,21.5)])
+
     def test_disablement_is_readonly(self):
         self.c.enabled=False;self.tick(T);self.tick(T+60);self.assertEqual(self.f.actions,[])
     def test_protects_manual_even_when_same_numeric_setting(self):
@@ -190,6 +241,48 @@ class CoordinatorTest(unittest.TestCase):
         self.assertTrue(h.legacy_journals_clear(base))
         p.write_text('{"schema":1,"current":{"phase":"manual_attention"},"history":[]}')
         self.assertFalse(h.legacy_journals_clear(base))
+    def begin_reduction(self):
+        self.r=snapshot()
+        self.c.decision.history.extend(
+            (T-offset,{e:(21.8,21.5) for e in h.DANFOSS}) for offset in (480,360,240,120))
+        weather=patch.object(h,"environment",return_value={
+            "outside_30m":5., "ghi":300., "sun":25., "cloud":20.})
+        weather.start()
+        self.addCleanup(weather.stop)
+        self.assertEqual(self.tick(T),"idle")
+        self.assertEqual(self.tick(T+60),"idle")
+        self.assertEqual(self.c.last["dispatch_blocker"],"attente_compteur_vie_wilo")
+        self.r[h.WILO+"compteur_vie_module"]["state"]="22001"
+        self.assertEqual(self.tick(T+120),"pending")
+        self.assertEqual(self.f.actions,[(h.DAY,22.5,23.)])
+        self.f.apply(self.r,T+120)
+        self.assertEqual(self.tick(T+180),"active")
+
+    def test_solar_reduction_delivers_cooler_water_and_preserves_comfort(self):
+        self.begin_reduction()
+        for minute in range(4,21):
+            self.r[h.PROOF]["attributes"]["zone_c_departure_temp"]-=.12
+            for eid in h.DANFOSS:
+                self.r[eid]["attributes"]["current_temperature"]-=.012
+            self.assertEqual(self.tick(T+minute*60),"active")
+        self.assertEqual(self.tick(T+21*60),"returning")
+        self.f.apply(self.r,T+21*60)
+        self.assertEqual(self.tick(T+22*60),"idle")
+        result=self.c.data["learning"][h.trial_key(h.DAY,22.5)]
+        self.assertEqual(result["result"],"marge_preservee")
+        self.assertLess(result["supply_change_c"],-1)
+        self.assertLessEqual(result["worst_gap_c"],0)
+
+    def test_reduction_restores_when_a_room_cools_but_waits_for_ecs(self):
+        self.begin_reduction()
+        cold(self.r,"climate.salon_tv",21.1)
+        self.r[h.PROOF]["attributes"]["hot_water_pump"]="on"
+        self.assertEqual(self.tick(T+240),"active")
+        self.assertEqual(self.f.actions,[(h.DAY,22.5,23.)])
+        self.r[h.PROOF]["attributes"]["hot_water_pump"]="off"
+        self.assertEqual(self.tick(T+300),"returning")
+        self.assertEqual(self.f.actions[-1],(h.DAY,23.,23.))
+
     def test_allowlist_rejects_wilo_ecs_and_arbitrary_ac(self):
         b=h.Backend("",opener=lambda *args: self.fail("unexpected I/O"))
         for e in ("climate.cuisine",h.FLOW,"climate.hot_water_climate"):
@@ -218,11 +311,134 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(set(receipt),{h.LEAD,h.FOLLOWER})
         self.assertEqual(calls,[(h.ROOT+"/services/climate/set_temperature",{"entity_id":[h.LEAD,h.FOLLOWER],"temperature":22.},"POST")])
         self.assertIsNone(self.write(h.LEAD,22.,21.5,[r[h.LEAD]])[0])
+    def test_service_response_uses_the_final_change_for_each_entity(self):
+        r=snapshot()
+        eid="climate.salon_tv"
+        final=r[eid]
+        intermediate=copy.deepcopy(final)
+        intermediate["attributes"]["temperature"]=22.
+        self.assertIsNone(self.write(eid,22.,21.5,[intermediate,final])[0])
+        self.assertEqual(self.write(eid,22.,21.5,[final,intermediate])[0],{eid:h.ctx(intermediate)})
+
     def test_diematic_sends_virtual_day_only(self):
         r=snapshot();r[h.DAY]["state"]="23.5"
         receipt,calls=self.write(h.DAY,23.5,23.,[r[h.DAY]])
         self.assertEqual(set(receipt),{h.DAY})
         self.assertEqual(calls,[(h.ROOT+"/services/number/set_value",{"entity_id":h.DAY,"value":23.5},"POST")])
+
+
+class RESTCycleTest(unittest.TestCase):
+    """Minimal stock Core REST payloads, with independent service and GET views."""
+
+    def setUp(self):
+        import app
+
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path=Path(tmp.name)/"journal.json"
+        self.rows=snapshot()
+        self.eid="climate.salon_tv"
+        self.now=T
+        self.actions=[]
+        self.receipt_empty=False
+        cold(self.rows,self.eid,20.4)
+        self.pending=None
+        self.backend=h.Backend("synthetic-rest-token",self.open)
+        self.backend.guard.old_regulator_stopped=lambda:True
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.app=app
+        env=patch.dict("os.environ",{"SUPERVISOR_TOKEN":"synthetic-rest-token"})
+        env.start()
+        self.addCleanup(env.stop)
+        opener=patch.object(app.urllib.request,"urlopen",self.open)
+        opener.start()
+        self.addCleanup(opener.stop)
+
+    def open(self, request, timeout):
+        path=request.full_url
+        if request.get_method()=="GET":
+            self.assertEqual(path,h.ROOT+"/states")
+            data=list(self.rows.values())
+        else:
+            self.assertEqual(path,h.ROOT+"/services/climate/set_temperature")
+            # Disk state exists before any service call, including after a restart.
+            journal=json.loads(self.path.read_text())
+            self.assertIn(journal["phase"],("pending","returning"))
+            command=json.loads(request.data)
+            self.assertEqual(command["entity_id"],self.eid)
+            self.actions.append(command["temperature"])
+            state=copy.deepcopy(self.rows[self.eid])
+            state["attributes"]["temperature"]=command["temperature"]
+            state["context"]={"id":f"synthetic-ha-{len(self.actions)}","parent_id":None,"user_id":None}
+            state["last_updated"]=iso(self.now)
+            state["last_reported"]=iso(self.now)
+            self.pending=state
+            data=[] if self.receipt_empty else [state]
+
+        class Response:
+            def __enter__(self):return self
+            def __exit__(self,*args):return None
+            def geturl(self):return path
+            def getcode(self):return 200
+            def read(self,*args):return json.dumps(data).encode()
+
+        return Response()
+
+    def tick(self,elapsed):
+        self.now=T+elapsed
+        advance(self.rows,self.now)
+        # Core can serve the same cached JSON even though these policy states are valid.
+        for eid in (h.HOUSE_MODE,h.HOUSE_STATE,h.DANFOSS[self.eid]):
+            for key in ("last_reported","last_updated","last_changed"):
+                self.rows[eid][key]=iso(T-86400)
+        raw=self.app.read_states()
+        def reread():
+            return {r["entity_id"]:r for r in self.app.read_states()}
+        return self.controller.step({r["entity_id"]:r for r in raw},self.app.clean(raw,self.now),
+                                    self.now,reread)["session"]
+
+    def test_command_confirmation_response_and_return_using_stock_rest_shapes(self):
+        self.assertEqual(self.tick(0)["phase"],"idle")
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.tick(120)["phase"],"pending")
+        # A report with the right context and temperature still needs an
+        # attribute update dated after dispatch.
+        self.rows[self.eid]={**self.pending,"last_updated":iso(T-60)}
+        self.assertEqual(self.tick(140)["phase"],"pending")
+        self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(180)["phase"],"active")
+        for elapsed in range(240,481,60):
+            self.rows[self.eid]["attributes"]["current_temperature"]+=.15
+            self.assertEqual(self.tick(elapsed)["phase"],"active")
+        self.rows[self.eid]["attributes"]["current_temperature"]=21.5
+        self.assertEqual(self.tick(600)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        done=self.tick(660)
+        self.assertEqual(done["phase"],"idle")
+        self.assertEqual(done["last_evaluation"]["result"],"amelioration_observee")
+        self.assertEqual(self.actions,[22.,21.5])
+
+    def test_power_loss_after_service_returns_only_owned_target_without_learning(self):
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.rows[self.eid]=self.pending
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.assertEqual(self.tick(1200)["phase"],"active")
+        self.assertIsNone(self.controller.trial)
+        self.assertEqual(self.tick(1260)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(1320)["phase"],"idle")
+        self.assertEqual(self.actions,[22.,21.5])
+        self.assertFalse(self.controller.data["learning"])
+
+    def test_http_success_without_context_is_not_replayed_or_claimed(self):
+        self.receipt_empty=True
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.rows[self.eid]=self.pending
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.assertEqual(self.tick(240)["phase"],"attention")
+        self.assertEqual(self.actions,[22.])
 
 class DashboardTest(unittest.TestCase):
     def test_decision_served_from_normal_ingress_routes(self):
@@ -245,7 +461,7 @@ class DashboardTest(unittest.TestCase):
             self.assertFalse(live["enabled"])
             with urlopen(root+"/",timeout=3) as res:body=res.read().decode()
             self.assertIn("Pilotage maison",body)
-            self.assertIn("0.2.3",body)
+            self.assertIn("0.2.4",body)
         finally:
             server.shutdown();server.server_close();t.join(3)
             with app.LOCK:app.STATUS.clear();app.STATUS.update(old)
