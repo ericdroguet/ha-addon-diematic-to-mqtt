@@ -394,3 +394,22 @@ Pour les thermostats en quarantaine, la vérification groupée du cache de
 Home Assistant utilise le seuil de 420 s exigé par la preuve d'isolement.
 Un rapport réellement plus ancien reste insuffisant. Les autres pièces
 conservent le seuil de 1 200 s et la vérification ne sollicite pas Danfoss.
+
+## 0.2.4.4 — confirmation Danfoss dès l'accusé
+
+Après avoir journalisé une intention puis un accusé attribuable,
+IA Maison relit une fois le cache de Home Assistant via le Supervisor.
+Cette lecture bornée à un délai réseau de trois secondes respecte les
+mêmes exigences que la confirmation au cycle normal. La consigne et le
+contexte doivent correspondre à l'accusé, l'état doit avoir été mis à jour
+après l'intention et la politique de la pièce et de la maison doit rester
+compatible. Cela réduit le délai pendant lequel un rapport ambiant peut
+remplacer le contexte avant confirmation. La restitution suit la même
+procédure.
+
+Si la lecture ne confirme pas la commande, le cycle normal reprend
+la vérification. La consigne visible seule ne prouve pas l'attribution.
+Le journal conserve l'intention et l'accusé même en cas d'interruption,
+sans réémission automatique. Le statut peut distinguer un accusé absent,
+un état indisponible, une consigne ou un contexte différent, une date
+incompatible et un changement de politique.

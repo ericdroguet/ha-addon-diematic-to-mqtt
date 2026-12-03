@@ -4,6 +4,7 @@ from __future__ import annotations
 import collections
 import datetime as dt
 import gzip
+from http.client import HTTPException
 import json
 import math
 import os
@@ -34,6 +35,7 @@ PROOF = "sensor.diematic_read_confirmation"
 DEPART = "sensor.zone_c_departure_temp"
 FLOW = "sensor.wilo_circuit_c_debit_estime"
 WILO = "sensor.wilo_circuit_c_"
+FUEL_TOTAL = "sensor.fioul_suivi_fin_total"
 ROOT = "http://supervisor/core/api"
 KEYS = frozenset((*DANFOSS, LEAD, DAY))
 BOOST_MINUTES, COOLDOWN_MINUTES = 20, 45
@@ -394,6 +396,29 @@ class Backend:
     def __init__(self,token,opener=None):
         self.token=token;self.open=opener or _safe_opener();self.guard=SupervisedTransport(token)
     def clear(self):return self.guard.old_regulator_stopped()
+    def read_confirmation(self, eid):
+        """One short read of Core's cache, immediately after a Danfoss receipt."""
+        if eid not in DANFOSS:
+            return {}
+        url=ROOT+"/states"
+        req=request.Request(url,headers={"Authorization":"Bearer "+self.token})
+        limit=8*1024**2
+        try:
+            with self.open(req,timeout=3) as resp:
+                if resp.geturl()!=url or resp.getcode()!=200:
+                    return {}
+                body=resp.read(limit+1)
+                if getattr(resp,"length",None):
+                    return {}
+            entries=json.loads(body) if len(body)<=limit else None
+        except (OSError,HTTPException,ValueError):
+            return {}
+        if not isinstance(entries,list):
+            return {}
+        wanted=(eid,DANFOSS[eid],HOUSE_MODE,HOUSE_STATE,FUEL_TOTAL)
+        return {row["entity_id"]:row for row in entries
+                if isinstance(row,dict) and row.get("entity_id") in wanted}
+
     def danfoss_history(self, eid, start, end):
         if eid not in DANFOSS or not 0 < end-start <= DANFOSS_HISTORY_LIMIT:
             return {}
@@ -468,15 +493,35 @@ def ownership(rows,p,which,target):
 
 
 def attributed_readback(rows, order, receipt, target, sent_at, now):
-    if not ownership(rows,{**order,"received":receipt},"received",target):
-        return False
+    return confirmation_blocker(rows,order,receipt,target,sent_at,now) is None
+
+
+def confirmation_blocker(rows, order, receipt, target, sent_at, now):
+    if not isinstance(receipt,dict) or set(receipt)!=refs_for(order["eid"]) or not all(receipt.values()):
+        return "service_ha_sans_contexte_attribuable"
     # In a StateChanged result, the setpoint write changes the state or its
     # attributes. A newer last_reported without last_updated is not that change.
-    for eid in receipt:
-        updated=stamp(rows[eid].get("last_updated"))
+    for eid,expected_context in receipt.items():
+        row=rows.get(eid,{})
+        if row.get("state") in (None,"unknown","unavailable"):
+            return "etat_relecture_ha_indisponible"
+        if setpoint(row,eid)!=target:
+            return "consigne_relecture_ha_non_concordante"
+        if ctx(row)!=expected_context:
+            return "contexte_relecture_ha_non_concordant"
+        updated=stamp(row.get("last_updated"))
         if updated is None or not sent_at<=updated<=now+5:
-            return False
-    return True
+            return "date_relecture_ha_hors_commande"
+    eid=order["eid"]
+    if eid in DANFOSS:
+        schedule=a(rows[eid]).get("schedule")
+        original_slot=order.get("slot_end") or window(schedule,sent_at)
+        selectors=(DANFOSS[eid],HOUSE_MODE,HOUSE_STATE)
+        if (a(rows[eid]).get("restored") or not same_policy(rows,order,now) or original_slot!=window(schedule,now)
+            or any((updated:=stamp(rows.get(key,{}).get("last_updated"))) is None or updated>sent_at
+                   for key in selectors)):
+            return "politique_relecture_danfoss_non_concordante"
+    return None
 
 
 def unlinked_report(row):
@@ -797,7 +842,7 @@ def sunlight(weather):
 
 
 def fuel_state(rows, now):
-    value=n(fresh(rows,"sensor.fioul_suivi_fin_total",now,600).get("state"))
+    value=n(fresh(rows,FUEL_TOTAL,now,600).get("state"))
     return value if value is not None and 0<=value<=1e9 else None
 
 class Coordinator:
@@ -866,7 +911,7 @@ class Coordinator:
         learning=self.learn(p,outcome)
         self.mark(now,reason,phase="idle",order=None,owned=None,receipt=None,cooldown=cooldown,
                   last_completed=now,end_temp=n(a(rows.get(p["zone"],{})).get("current_temperature")),
-                  trial_outcome=None,learning=learning,last_evaluation=outcome)
+                  trial_outcome=None,learning=learning,last_evaluation=outcome,confirmation_blocker=None)
 
     def finish_evaluation(self, order, now, *, confirmed):
         outcome=self.data.get("trial_outcome") if confirmed else None
@@ -904,16 +949,41 @@ class Coordinator:
         reason="intention_commande" if phase=="pending" else "intention_retour"
         self.post_return_trial=None
         self.mark(now,reason,phase=phase,order=order,sent_at=now,receipt=None,trial_outcome=trial_outcome,
-                  confirmed_update=None)
+                  confirmed_update=None,confirmation_blocker=None)
         self.live_dispatch=now
         receipt=self.backend.write(order["eid"],target,order["before"])
         if receipt and all(receipt[e]!=prior[e] for e in receipt):
             self.store(receipt=receipt)
+            if order["eid"] in DANFOSS:
+                rows=self.backend.read_confirmation(order["eid"])
+                self.check_confirmation(rows,self.clock() if self.clock else now)
         else:
             self.blocked("service_ha_sans_contexte_attribuable")
 
     def blocked(self,reason):
         self.last["dispatch_blocker"]=reason
+
+    def check_confirmation(self, rows, now):
+        phase=self.data["phase"]
+        order=self.data["order"]
+        target=order["want"] if phase=="pending" else order["before"]
+        receipt=self.data.get("receipt")
+        sent_at=self.data["sent_at"]
+        blocker=confirmation_blocker(rows,order,receipt,target,sent_at,now)
+        if blocker:
+            self.blocked(blocker)
+            if now-sent_at>self.confirm_timeout:
+                self.mark(now,"commande_ou_retour_non_attribuable_verifier_manuellement",phase="attention",
+                          confirmation_blocker=blocker)
+            return
+        if phase=="returning":
+            self.complete(order,now,"retour_confirme_dans_ha",rows)
+            return
+        self.mark(now,"commande_confirmee_dans_ha",phase="active",owned=receipt,
+                  confirmed_update=state_version(rows[order["eid"]])[2] if order["eid"] in DANFOSS else None)
+        if (self.live_dispatch==sent_at and now-sent_at<=self.confirm_timeout
+            and self.last.get("circuit") and order.get("baseline")):
+            self.trial=Trial(order,self.last,rows,now)
 
     def quarantine_danfoss(self, now, reason):
         command = {key:self.data.get(key) for key in ("order","owned","receipt","sent_at","confirmed_update")}
@@ -925,12 +995,14 @@ class Coordinator:
         incidents[eid]={"reason":reason,"opened_at":now,"command":command}
         if self.last.get("danfoss_history_blocker"):
             incidents[eid]["recorder_reason"]=self.last["danfoss_history_blocker"]
+        if self.data.get("confirmation_blocker"):
+            incidents[eid]["confirmation_blocker"]=self.data["confirmation_blocker"]
         self.trial = None
         self.post_return_trial = None
         self.isolation_reports.pop(eid,None)
         self.mark(now,"quarantaine_danfoss",danfoss_incidents=incidents,phase="idle",
                   order=None,owned=None,receipt=None,confirmed_update=None,trial_outcome=None,
-                  last_evaluation={"result":"effet_non_mesurable","at":now})
+                  confirmation_blocker=None,last_evaluation={"result":"effet_non_mesurable","at":now})
 
     def observe_incidents(self, rows, now, reread):
         unresolved = self.unresolved_incidents()
@@ -1154,21 +1226,7 @@ class Coordinator:
                 self.quarantine_danfoss(now,self.last.get("dispatch_blocker") or self.data["reason"])
             return
         if phase in ("pending","returning"):
-            wanted=p["want"] if phase=="pending" else p["before"]
-            rece=self.data.get("receipt")
-            sent_at=self.data["sent_at"]
-            if rece and attributed_readback(rows,p,rece,wanted,sent_at,now):
-                if phase=="pending":
-                    self.mark(now,"commande_confirmee_dans_ha",phase="active",owned=rece,
-                              confirmed_update=state_version(rows[p["eid"]])[2] if p["eid"] in DANFOSS else None)
-                    if (self.live_dispatch==sent_at and now-sent_at<=self.confirm_timeout
-                        and self.last.get("circuit") and p.get("baseline")):
-                        self.trial=Trial(p,self.last,rows,now)
-                else:self.complete(p,now,"retour_confirme_dans_ha",rows)
-            elif now-sent_at>self.confirm_timeout:
-                self.mark(now,"commande_ou_retour_non_attribuable_verifier_manuellement",phase="attention")
-            else:
-                self.blocked("confirmation_ha_en_attente" if rece else "service_ha_sans_contexte_attribuable")
+            self.check_confirmation(rows,now)
             return
         if phase=="active":
             if p["eid"] in DANFOSS:

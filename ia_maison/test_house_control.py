@@ -45,6 +45,7 @@ def eve(rows,t=T,temp=20.0):
 class Fake:
     def __init__(self):self.actions=[];self.bus=True;self.confirm=True
     def clear(self):return self.bus
+    def read_confirmation(self,eid):return {}
     def write(self,eid,target,baseline):
         self.actions.append((eid,target,baseline))
         return {key:f"write-{len(self.actions)}-{key}" for key in h.refs_for(eid)} if self.confirm else None
@@ -446,6 +447,8 @@ class RESTCycleTest(unittest.TestCase):
         self.actions=[]
         self.commands=[]
         self.receipt_empty=False
+        self.fast_read=None
+        self.fast_reads=0
         self.history=[]
         cold(self.rows,self.eid,20.4)
         self.rows[self.eid]["attributes"].update(
@@ -491,7 +494,11 @@ class RESTCycleTest(unittest.TestCase):
                 data.append([row])
         elif request.get_method()=="GET":
             self.assertEqual(path,h.ROOT+"/states")
-            data=list(self.rows.values())
+            if timeout==3:
+                self.fast_reads+=1
+                data=list((self.fast_read() if self.fast_read else self.rows).values())
+            else:
+                data=list(self.rows.values())
         else:
             self.assertEqual(path,h.ROOT+"/services/climate/set_temperature")
             # Disk state exists before any service call, including after a restart.
@@ -575,6 +582,139 @@ class RESTCycleTest(unittest.TestCase):
         self.rows[self.eid]=self.pending
         self.controller=h.Coordinator(self.path,self.backend,True)
         self.assertEqual(self.tick(240)["phase"],"attention")
+        self.assertEqual(self.fast_reads,0)
+        self.assertEqual(self.actions,[22.])
+
+    def acknowledged_snapshot(self):
+        stored=json.loads(self.path.read_text())
+        eid=self.pending["entity_id"]
+        self.assertIn(stored["phase"],("pending","returning"))
+        self.assertEqual(stored["receipt"],{eid:h.ctx(self.pending)})
+        return {**copy.deepcopy(self.rows),eid:copy.deepcopy(self.pending)}
+
+    def test_confirms_before_ambient_update_and_restores_at_deadline(self):
+        self.fast_read=self.acknowledged_snapshot
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"active")
+        self.assertEqual(self.fast_reads,1)
+        self.history=[copy.deepcopy(self.rows[self.eid]),copy.deepcopy(self.pending)]
+        self.rows[self.eid]=self.pending
+        self.ambient_report(66)
+        self.assertEqual(self.tick(120)["phase"],"active")
+        done=self.tick(1200)
+        self.assertEqual(done["reason"],"retour_confirme_dans_ha")
+        self.assertEqual(done["phase"],"idle")
+        self.assertEqual(self.fast_reads,2)
+        self.assertEqual(self.actions,[22.,21.5])
+
+    def finish_fast_fuel_trial(self):
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"active")
+        initial_fuel=self.controller.trial.fuel
+        self.rows[self.eid]=self.pending
+        for elapsed in range(120,1200,60):
+            put(self.rows,h.FUEL_TOTAL,100+(elapsed-60)*.0001,T+elapsed)
+            self.assertEqual(self.tick(elapsed)["phase"],"active")
+        put(self.rows,h.FUEL_TOTAL,100.114,T+1200)
+        done=self.tick(1200)
+        self.assertEqual(done["reason"],"retour_confirme_dans_ha")
+        self.assertEqual(done["phase"],"idle")
+        self.assertEqual(self.fast_reads,2)
+        self.assertEqual(self.actions,[22.,21.5])
+        evaluation=done["last_evaluation"]["fuel_delta_l"]
+        record=done["learning"][h.trial_key(self.eid,22.)]["fuel_delta_l"]
+        self.assertEqual(evaluation,record)
+        return initial_fuel,evaluation
+
+    def test_fast_confirmation_preserves_fuel_delta_in_evaluation_and_learning(self):
+        put(self.rows,h.FUEL_TOTAL,100,T)
+        self.fast_read=self.acknowledged_snapshot
+        initial_fuel,delta=self.finish_fast_fuel_trial()
+        self.assertEqual(initial_fuel,100)
+        self.assertAlmostEqual(delta,.114)
+
+    def test_missing_fuel_reference_is_not_inferred_from_later_reads(self):
+        self.fast_read=self.acknowledged_snapshot
+        self.assertEqual(self.finish_fast_fuel_trial(),(None,None))
+
+    def test_stale_fuel_reference_is_not_inferred_from_later_reads(self):
+        put(self.rows,h.FUEL_TOTAL,100,T)
+
+        def stale_fuel():
+            rows=self.acknowledged_snapshot()
+            rows[h.FUEL_TOTAL].update(last_reported=iso(T-601),last_updated=iso(T-601))
+            return rows
+
+        self.fast_read=stale_fuel
+        self.assertEqual(self.finish_fast_fuel_trial(),(None,None))
+
+    def test_invalid_fuel_reference_is_not_inferred_from_later_reads(self):
+        put(self.rows,h.FUEL_TOTAL,"nan",T)
+        self.fast_read=self.acknowledged_snapshot
+        self.assertEqual(self.finish_fast_fuel_trial(),(None,None))
+
+    def test_context_already_replaced_is_never_claimed_from_matching_target(self):
+        def context_changed():
+            rows=self.acknowledged_snapshot()
+            rows[self.eid]["context"]["id"]="ordinary-ambient-report"
+            self.rows=rows
+            return rows
+
+        self.fast_read=context_changed
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.controller.last["dispatch_blocker"],"contexte_relecture_ha_non_concordant")
+        self.assertEqual(self.tick(240)["phase"],"attention")
+        incident=self.tick(300)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["confirmation_blocker"],"contexte_relecture_ha_non_concordant")
+        self.assertEqual(self.fast_reads,1)
+        self.assertEqual(self.actions,[22.])
+
+    def test_fast_read_without_post_intent_update_waits_for_normal_poll(self):
+        def cached():
+            rows=self.acknowledged_snapshot()
+            rows[self.eid]["last_updated"]=iso(T-1)
+            return rows
+
+        self.fast_read=cached
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.controller.last["dispatch_blocker"],"date_relecture_ha_hors_commande")
+        self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(120)["phase"],"active")
+        self.assertEqual(self.actions,[22.])
+
+    def test_external_mode_change_blocks_matching_receipt(self):
+        def manually_changed():
+            rows=self.acknowledged_snapshot()
+            put(rows,h.DANFOSS[self.eid],"manual",self.now)
+            self.rows=rows
+            return rows
+
+        self.fast_read=manually_changed
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.controller.last["dispatch_blocker"],"politique_relecture_danfoss_non_concordante")
+        self.assertEqual(self.tick(240)["phase"],"attention")
+        self.assertEqual(self.actions,[22.])
+
+    def test_interruption_during_fast_read_preserves_receipt_and_never_resends(self):
+        def interrupted():
+            self.acknowledged_snapshot()
+            raise KeyboardInterrupt
+
+        self.fast_read=interrupted
+        self.tick(0)
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick(60)
+        saved=json.loads(self.path.read_text())
+        self.assertEqual(saved["phase"],"pending")
+        self.assertEqual(saved["receipt"],{self.eid:h.ctx(self.pending)})
+        self.rows[self.eid]=self.pending
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.assertEqual(self.tick(120)["phase"],"active")
+        self.assertIsNone(self.controller.trial)
+        self.assertEqual(self.fast_reads,1)
         self.assertEqual(self.actions,[22.])
 
     def begin_danfoss(self):
@@ -809,7 +949,7 @@ class DashboardTest(unittest.TestCase):
             self.assertFalse(live["enabled"])
             with urlopen(root+"/",timeout=3) as res:body=res.read().decode()
             self.assertIn("Pilotage maison",body)
-            self.assertIn("0.2.4.3",body)
+            self.assertIn("0.2.4.4",body)
         finally:
             server.shutdown();server.server_close();t.join(3)
             with app.LOCK:app.STATUS.clear();app.STATUS.update(old)
