@@ -169,10 +169,13 @@ class PilotRunner:
                     return {"status":"held","reason":"confirmer_ou_clore_la_session_ceci_n_est_pas_un_ordre"}
                 state,raw=self._data()
                 if state is None or raw.current_c>=START:
-                    return {"status":"held","reason":"pas_de_deficit_ou_mode_non_verifie"}
+                    self.last_reason="pas_de_deficit_ou_mode_non_verifie"
+                    return {"status":"held","reason":self.last_reason}
                 uid=uuid4().hex
                 ack=(OWNER,ROOM,state.context_id,state.state_iso,START,END,uid,True)
-                return self._dispatch(self.core.begin(state,self.clock(),uid,ack,accept_manual_fallback=True))
+                result=self._dispatch(self.core.begin(state,self.clock(),uid,ack,accept_manual_fallback=True))
+                self.last_reason=result.get("reason")
+                return result
             if key=="restore" and r is not None and r.phase=="active":
                 s,_=self._data()
                 return self._restore(s,r)

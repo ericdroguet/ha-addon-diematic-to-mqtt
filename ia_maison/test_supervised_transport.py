@@ -165,7 +165,7 @@ class TestTransport(unittest.TestCase):
         self.assertEqual(self.f.posts,[])
 
     def test_stale_report_and_malformed_schedule_rejected(self):
-        self.f.now=1250
+        self.f.now=1500
         self.assertIsNone(self.t.read_room(ROOM))
         self.f.now=1000
         self.f.schedule["tuesday"]=["06:00-22:00","20:00-23:00"]

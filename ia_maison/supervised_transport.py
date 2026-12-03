@@ -28,6 +28,7 @@ _MODE_URLS=tuple((key,_CORE+"/states/"+entity,entity) for key,entity in (
     ("house_state","sensor.meylan_house_state")))
 _MAX_BYTES=256*1024
 _MAX_AGE_S=180
+_MAX_REPORT_AGE_S=420
 _TIMEOUT_S=4
 _OPTIMISTIC_WINDOW_S=30
 
@@ -114,7 +115,7 @@ def _current(row,entity,now):
     if not isinstance(row,dict) or row.get("entity_id")!=entity:
         return None
     reported,updated=(_time(row.get(k)) for k in ("last_reported","last_updated"))
-    if (None in (reported,updated) or not -5<=now-reported<=_MAX_AGE_S or
+    if (None in (reported,updated) or not -5<=now-reported<=_MAX_REPORT_AGE_S or
             not 0<=updated<=reported):
         return None
     return reported,updated

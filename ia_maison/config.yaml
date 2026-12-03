@@ -1,7 +1,7 @@
 name: "IA Maison - Meylan"
-version: "0.2.1-pilot.3"
+version: "0.2.2"
 slug: ia_maison
-description: "Candidat corrigé - pilotage Salon TV supervisé désactivé par défaut"
+description: "Régulation bornée circuit C selon les pièces, opt-in"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
 arch:
   - aarch64
@@ -18,11 +18,13 @@ panel_icon: mdi:brain
 panel_title: IA Maison
 options:
   supervised_pilot_enabled: false
+  active_circuit_c_enabled: false
   poll_seconds: 60
   retention_days: 365
   max_storage_gib: 5
 schema:
   supervised_pilot_enabled: bool
+  active_circuit_c_enabled: bool
   poll_seconds: "int(30,300)"
   retention_days: "int(30,365)"
   max_storage_gib: "int(1,8)"

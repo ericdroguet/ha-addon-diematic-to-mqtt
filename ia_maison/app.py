@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import thermal
 import inertia
 import hydraulic
+from active_control import Controller as ActiveController, Backend as ActiveBackend
 from phase_observer import PhaseObserver, empty_view as empty_phase_view
 from supervised_web import SupervisedWeb
 from supervised_runner import PilotRunner
@@ -1944,6 +1945,15 @@ def main():
                                   supervised_pilot_enabled=pilot.get("enabled") is True,
                                   supervised_pilot_state=pilot.get("status"), autonomous_control=False)
             threading.Thread(target=watch_pilot,daemon=True,name="supervised-pilot").start()
+    def active_read():
+        raw=read_states();return raw,clean(raw,time.time())
+    active=ActiveController(DATA/"active_control.json",ActiveBackend(os.environ.get("SUPERVISOR_TOKEN",""),active_read),enabled=options.get("active_circuit_c_enabled") is True)
+    # Do not run two independent command authorities simultaneously.
+    if active.enabled and options.get("supervised_pilot_enabled") is True:
+        active.enabled=False
+        active.error="desactiver_le_pilote_salon_tv_avant_regulation_c"
+    active.seed(DATA,time.time())
+    update_status(active_circuit_c=active.view())
     KNOWLEDGE = load_knowledge(DATA/"human_knowledge.json")
     model_path = DATA/"model.json"
     model = Learner(load_model(model_path))
@@ -2205,7 +2215,7 @@ def main():
             q={}
             for r in rows.values():
                 q[r["q"]]=q.get(r["q"],0)+1
-            update_status(phase="observation", last_snapshot=dt.datetime.fromtimestamp(now,dt.timezone.utc).isoformat(),
+            update_status(phase="regulation_c" if active.enabled else "observation", last_snapshot=dt.datetime.fromtimestamp(now,dt.timezone.utc).isoformat(),
                           entities=len(rows), quality=q, room_predictions=preds, snapshot_bytes=size,
                           boot=BOOT, consecutive=consecutive, last_error=None,
                           session_samples=total_cycles, session_failures=failures,
@@ -2223,6 +2233,11 @@ def main():
                               "predictions":shadow_preds,"error":shadow_error,"control":False},
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
                               "predictions":solar_preds,"error":solar_error,"control":False})
+            try:
+                active_view=active.step(rows,now)
+                update_status(active_circuit_c=active_view,autonomous_control=active.enabled,control=active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
+            except Exception as exc:
+                LOG.warning("Controle circuit C: %s",type(exc).__name__)
             try:
                 DECISION_PREVIEW.observe(now,rows)
             except Exception:
