@@ -804,7 +804,7 @@ class EnergyObserver(SettingsJournal):
         for hours in (6,24,72):
             forecast=weather_rows[:hours]
             sources={row.get("source") for row in forecast}
-            use_forecast=None not in sources and len(sources)==1
+            use_forecast=len(sources)==1 and None not in sources and all(row.get("temp") is not None for row in forecast)
             temperatures=[row["temp"] for row in forecast] if use_forecast else None
             predictions[str(hours)]={}
             for key in ("fuel_l","electric_kwh","ecs_kwh"):

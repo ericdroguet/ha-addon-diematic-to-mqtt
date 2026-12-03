@@ -138,7 +138,7 @@ class Inertia:
             gain=max(0.,(h["sum_rate"]-k*h["sum_diff"])/h["n"]);pred=t;hs={};daylight=False
             for i in range(1,73):
                 tt=now+i*300;wx=weather(rows,now,tt);goal,source=target(rows,eid,tt)
-                if wx is None or goal is None:break
+                if wx is None or wx.get("temp") is None or goal is None:break
                 daylight=daylight or (wx.get("ghi") is None or wx["ghi"]>20)
                 pred+=(k*(wx["temp"]-pred)+gain*int(pred<goal))/12
                 if i in (12,36,72):hs[str(i//12)]={"temperature_c":round(pred,2),"target_c":goal,"target_source":source,"outdoor_c":wx["temp"],"solar_not_modelled":daylight}

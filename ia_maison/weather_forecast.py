@@ -1,4 +1,5 @@
 """Read-only local forecast cache, independent of the circuit C regulator."""
+from http.client import HTTPException, IncompleteRead
 import json
 import math
 import threading
@@ -24,18 +25,19 @@ def decode(payload):
     times = hourly["time"]
     if not isinstance(times, list) or not 1 <= len(times) <= 144:
         raise ValueError("Nombre d'heures inattendu")
-    for field, (_, unit, _, _) in FIELDS.items():
-        if units.get(field) != unit or not isinstance(hourly[field], list) or len(hourly[field]) != len(times):
-            raise ValueError("Unités ou séries météo inattendues")
+    series = {field:hourly[field] for field,(_,unit,_,_) in FIELDS.items()
+              if units.get(field)==unit and isinstance(hourly.get(field),list) and len(hourly[field])==len(times)}
     rows = {}
     previous = None
     for i, t in enumerate(times):
         if type(t) is not int or t % 3600 or (previous is not None and t <= previous):
             raise ValueError("Horodatage météo invalide")
         previous = t
-        values = {key:hourly[field][i] for field,(key,_,_,_) in FIELDS.items()}
-        if all(type(values[key]) in (int,float) and low<=values[key]<=high
-               for key,_,low,high in FIELDS.values()):
+        values = {}
+        for field,(key,_,low,high) in FIELDS.items():
+            value = series[field][i] if field in series else None
+            values[key] = value if type(value) in (int,float) and low<=value<=high else None
+        if any(value is not None for value in values.values()):
             rows[t] = values
     return rows
 
@@ -50,8 +52,11 @@ def fetch(opener=urlopen):
         if response.geturl()!=url:
             raise OSError("Redirection météo inattendue")
         body = response.read(128 * 1024 + 1)
+        remaining = getattr(response,"length",None)
     if len(body)>128 * 1024:
         raise ValueError("Réponse météo trop longue")
+    if remaining:
+        raise IncompleteRead(body,remaining)
     return json.loads(body)
 
 
@@ -61,10 +66,10 @@ def solar_total(hourly, start, end):
         return None
     total=0.
     for t in range((math.floor(start/3600)+1)*3600,math.ceil(end/3600)*3600+1,3600):
-        row=hourly.get(t)
-        if row is None:
+        ghi=hourly.get(t,{}).get("ghi")
+        if ghi is None:
             return None
-        total+=row["ghi"]*(min(t,end)-max(t-3600,start))
+        total+=ghi*(min(t,end)-max(t-3600,start))
     return round(total/3600000,3)
 
 
@@ -77,14 +82,17 @@ def sample(rows, now, target):
     before = math.floor(target/3600)*3600
     after = math.ceil(target/3600)*3600
     hourly = attrs.get("hourly",{})
-    left,right = hourly.get(str(before)),hourly.get(str(after))
-    if left is None or right is None:
-        return None
+    left,right = hourly.get(str(before),{}),hourly.get(str(after),{})
     # Temperature, wind and cloud are instantaneous hourly samples. GHI is
     # a preceding-hour mean and retains that resolution at sub-hour leads.
     weight = (target-before)/3600
-    values = {key:left[key]+(right[key]-left[key])*weight for key in ("temp","wind","cloud")}
-    return {**values,"ghi":right["ghi"],"t":target,"ghi_hour_ending":after,
+    values = {"ghi":right.get("ghi")}
+    for key in ("temp","wind","cloud"):
+        a,b = left.get(key),right.get(key)
+        values[key] = a+(b-a)*weight if a is not None and b is not None else None
+    if all(value is None for value in values.values()):
+        return None
+    return {**values,"t":target,"ghi_hour_ending":after,
             "source":"open_meteo","retrieved_at":retrieved}
 
 
@@ -149,13 +157,15 @@ class ForecastCache:
             if not hourly:
                 raise ValueError("Prévisions absentes")
             retrieved = self.clock()
-        except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        except (OSError,HTTPException,ValueError,TypeError,KeyError,AttributeError,OverflowError):
             with self.lock:
                 self.error = "acquisition_indisponible"
             return
         error = None
         try:
-            saved = {key:payload[key] for key in ("hourly","hourly_units")}
+            saved = {"hourly":{"time":list(hourly),
+                               **{field:[row[key] for row in hourly.values()] for field,(key,_,_,_) in FIELDS.items()}},
+                     "hourly_units":{field:unit for field,(_,unit,_,_) in FIELDS.items()}}
             self.save(self.path,{"schema":1,"retrieved_at":retrieved,"payload":saved})
         except (OSError,ValueError,TypeError):
             error = "cache_non_persiste"

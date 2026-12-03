@@ -306,6 +306,13 @@ utilisable trois heures au maximum. Une donnée absente, périmée ou aux
 unités inattendues reste indisponible. Les échéances sont calculées en UTC,
 y compris au changement d'heure en France.
 
+Une réponse HTTP tronquée laisse le cache à son âge initial et le
+travailleur réessaie au prochain rafraîchissement. Les variables sont
+validées séparément. Un trou de rayonnement invalide le cumul solaire
+concerné, tandis que les températures disponibles restent utilisables
+par les projections d'énergie. Une interpolation exige les deux
+valeurs de la variable concernée aux heures adjacentes.
+
 À 30 minutes, température, vent et nébulosité sont interpolés entre
 deux échéances horaires du modèle. Le rayonnement conserve la moyenne de
 l'heure se terminant à l'horodatage indiqué. Le tableau distingue la

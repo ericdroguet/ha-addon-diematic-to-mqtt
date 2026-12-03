@@ -1,5 +1,7 @@
 import datetime as dt
 import gzip
+from http.client import HTTPResponse
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -59,22 +61,98 @@ class ForecastCacheTest(unittest.TestCase):
         restarted.inject(rows,NOW+wx.MAX_AGE+1)
         self.assertIsNone(inertia.weather(rows,NOW+wx.MAX_AGE+1,NOW+wx.MAX_AGE+2))
 
-    def test_gap_does_not_produce_missing_instant_or_whole_horizon(self):
+    def test_worker_retries_after_truncated_chunked_response(self):
+        self.cache.refresh()
+        original=self.path.read_bytes()
+        time_now=NOW+wx.REFRESH_SECONDS
+        self.cache.clock=lambda:time_now
+
+        class Socket:
+            def makefile(self, mode):
+                return io.BytesIO(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{}")
+
+        def truncated(url,timeout):
+            response=HTTPResponse(Socket(),url=url)
+            response.begin()
+            return response
+
+        def acquire():
+            return wx.fetch(truncated) if await_next.call_count==0 else payload()
+
+        def wait_until_retry(seconds):
+            nonlocal time_now
+            self.assertEqual(seconds,wx.REFRESH_SECONDS)
+            if await_next.call_count==1:
+                self.assertEqual(self.cache.error,"acquisition_indisponible")
+                self.assertEqual(self.cache.snapshot[0],NOW)
+                self.assertEqual(self.path.read_bytes(),original)
+                time_now+=seconds
+                return False
+            return True
+
+        await_next=Mock(side_effect=wait_until_retry)
+        stop=Mock(wait=await_next)
+        stop.is_set.return_value=False
+        self.cache.acquire=acquire
+        self.cache.run(stop)
+        self.assertEqual(await_next.call_count,2)
+        self.assertIsNone(self.cache.error)
+        self.assertEqual(self.cache.snapshot[0],time_now)
+        self.assertEqual(json.loads(self.path.read_text())["retrieved_at"],time_now)
+
+    def test_missing_ghi_leaves_forecast_temperature_for_energy(self):
         data=payload()
-        data["hourly"]["shortwave_radiation"][2]=None
+        data["hourly"]["shortwave_radiation"][1]=None
+        data["hourly"]["temperature_2m"][:3]=[8,10,12]
         self.acquire.return_value=data
         self.cache.refresh()
         rows={}
         self.cache.inject(rows,NOW)
-        self.assertIsNone(inertia.weather(rows,NOW,NOW+5400))
+        half_hour=inertia.weather(rows,NOW,NOW+1800)
+        self.assertEqual((half_hour["temp"],half_hour["ghi"]),(9,None))
+        hourly=inertia.weather(rows,NOW,NOW+3600)
+        self.assertEqual((hourly["temp"],hourly["ghi"]),(10,None))
         self.assertEqual(thermal.solar_context(rows)["forecast_kwh_m2"],{})
-        self.assertEqual(wx.solar_total(wx.decode(payload()),NOW+1800,NOW+3600),.05)
+        self.assertEqual(wx.solar_total(wx.decode(data),NOW+3600,NOW+5400),.05)
+        self.assertIsNone(house_control.environment(rows,NOW)["ghi"])
+        energy=self.energy_observer()
+        forecast=energy.view(NOW,rows)["conditional_forecasts"]["6"]["fuel_l"]
+        self.assertEqual(forecast["weather_source"],"open_meteo")
+        self.assertAlmostEqual(forecast["estimate"],6)
+
+    def energy_observer(self):
+        energy=app.EnergyObserver(self.path.with_name("energy.json"))
+        settings={"boiler_max":70}
+        energy.data["prev"]={"settings":settings,"outdoor":20}
+        for day in (1,2,3):
+            for offset in range(6):
+                start=NOW-day*86400+offset*3600
+                hour=app.new_energy_hour(start,settings)
+                hour.update(coverage=3600,sums={"outdoor":9*3600,"fuel_l":1},
+                            seconds={"outdoor":3600,"fuel_l":3600})
+                energy.data["hours"][str(start)]=hour
+        return energy
+
+    def test_missing_temperature_preserves_radiation_and_uses_energy_fallback(self):
+        data=payload()
+        data["hourly"]["temperature_2m"][1]=None
+        self.acquire.return_value=data
+        self.cache.refresh()
+        rows={}
+        self.cache.inject(rows,NOW)
+        half_hour=inertia.weather(rows,NOW,NOW+1800)
+        self.assertEqual((half_hour["temp"],half_hour["ghi"]),(None,100))
+        self.assertEqual(thermal.solar_context(rows)["forecast_kwh_m2"]["6"],.6)
+        forecast=self.energy_observer().view(NOW,rows)["conditional_forecasts"]["6"]["fuel_l"]
+        self.assertEqual(forecast["weather_source"],"observed_constant")
+        self.assertIsNone(forecast["estimate"])
 
     def test_wrong_units_and_duplicate_times_fail(self):
         data=payload()
         data["hourly_units"]["wind_speed_10m"]="m/s"
-        with self.assertRaises(ValueError):
-            wx.decode(data)
+        sample=wx.decode(data)[NOW]
+        self.assertIsNone(sample["wind"])
+        self.assertEqual(sample["temp"],8)
         data=payload()
         data["hourly"]["time"][1]=data["hourly"]["time"][0]
         with self.assertRaises(ValueError):
@@ -115,9 +193,11 @@ class ForecastCacheTest(unittest.TestCase):
         self.cache.refresh()
         rows={}
         self.cache.inject(rows,NOW)
-        half_hour=inertia.weather(rows,NOW,NOW+1800)
-        self.assertEqual((half_hour["temp"],half_hour["ghi"],half_hour["ghi_hour_ending"]),
-                         (7,240,NOW+3600))
+        for minutes in (1,30,59):
+            with self.subTest(minutes=minutes):
+                out=inertia.weather(rows,NOW,NOW+minutes*60)
+                self.assertAlmostEqual(out["temp"],4+minutes/10)
+                self.assertEqual((out["ghi"],out["ghi_hour_ending"]),(240,NOW+3600))
 
     def test_archives_store_one_series_per_hour_and_can_replay_it(self):
         self.cache.refresh()
