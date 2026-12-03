@@ -1,5 +1,5 @@
 name: "IA Maison - Meylan"
-version: "0.2.4"
+version: "0.2.4.1"
 slug: ia_maison
 description: "Régulation de la maison avec apprentissage après commande"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"

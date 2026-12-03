@@ -71,6 +71,60 @@ def fresh(rows,eid,now,age=MAX_REPORT):
     t=stamp(row.get("last_reported") or row.get("last_updated"))
     return row if t is not None and -5 <= now-t <= age and row.get("state") not in (None,"unknown","unavailable") else {}
 
+
+def refresh_room_reports(raw, now, token, opener):
+    """Recover live HA State report times with one bounded, read-only render."""
+    candidates={}
+    for row in raw:
+        eid=row.get("entity_id")
+        if (eid in DANFOSS or eid in (EVE,LEAD,FOLLOWER)) and row.get("state") in ("auto","heat"):
+            if ctx(row) and stamp(row.get("last_updated")) is not None and not fresh({eid:row},eid,now,ROOM_REPORT_AGE):
+                candidates[eid]=row
+    if not candidates:
+        return
+    template=(
+        "{% set result=namespace(rows=[]) %}"
+        "{% for eid in "+json.dumps(sorted(candidates))+" %}"
+        "{% set s=states[eid] %}"
+        "{% if s is not none and s.state not in ['unknown','unavailable'] %}"
+        "{% set result.rows=result.rows+[{'entity_id':eid,'state':s.state,"
+        "'context':s.context.id,'reported':s.last_reported.isoformat(),"
+        "'updated':s.last_updated.isoformat()}] %}"
+        "{% endif %}{% endfor %}{{ result.rows | to_json }}"
+    )
+    url=ROOT+"/template"
+    req=request.Request(url,data=json.dumps({"template":template}).encode(),method="POST",
+                        headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+    try:
+        with opener(req,timeout=3) as response:
+            if response.geturl()!=url or response.getcode()!=200:
+                return
+            payload=response.read(32769)
+        if len(payload)>32768:
+            return
+        reports=json.loads(payload)
+    except (OSError,ValueError):
+        return
+    if not isinstance(reports,list):
+        return
+    for report in reports:
+        if not isinstance(report,dict):
+            continue
+        eid=report.get("entity_id")
+        row=candidates.get(eid) if isinstance(eid,str) else None
+        if row is None or report.get("state")!=row["state"] or report.get("context")!=ctx(row):
+            continue
+        updated=stamp(report.get("updated"))
+        reported=stamp(report.get("reported"))
+        previous=stamp(row.get("last_reported"))
+        if (updated is None or reported is None or updated!=stamp(row["last_updated"])
+            or reported<updated or not -5<=now-reported<=ROOM_REPORT_AGE
+            or previous is not None and reported<=previous):
+            continue
+        row["last_reported"]=report["reported"]
+        row["ia_report_source"]="ha_live_state"
+
+
 def setpoint(row,eid):
     return n(row.get("state") if eid==DAY else a(row).get("temperature"))
 
@@ -100,13 +154,19 @@ def zone_data(rows,now):
         # Registry anchored to known radiators; detect replacement/missing mode, never treat a split as a radiator.
         expected=n(attr.get("at_home_setpoint")); current=n(attr.get("current_temperature"))
         end=window(attr.get("schedule"),now)
-        if state(rows,mode)=="manual" or r.get("state")=="heat":
+        raw=rows.get(eid,{})
+        if state(rows,mode)=="manual" or raw.get("state")=="heat":
             rejected[eid]="manuel_preserve";continue
-        if not (r.get("state")=="auto" and attr.get("room_state")=="Normal"
-                and state(rows,mode)=="schedule" and ctx(r)):
-            rejected[eid]=("mode_programme_piece_non_confirme" if state(rows,mode)!="schedule"
-                           else "thermostat_auto_ou_mesure_non_confirme")
-            continue
+        if state(rows,mode)!="schedule":
+            rejected[eid]="mode_programme_piece_non_confirme";continue
+        if raw.get("state") in (None,"unknown","unavailable"):
+            rejected[eid]="thermostat_indisponible";continue
+        if not r:
+            rejected[eid]="rapport_thermostat_trop_ancien_ou_absent";continue
+        if not ctx(r):
+            rejected[eid]="contexte_thermostat_absent";continue
+        if r.get("state")!="auto" or attr.get("room_state")!="Normal":
+            rejected[eid]="thermostat_auto_ou_mesure_non_confirme";continue
         if end is None or expected is None or not 16<=expected<=23:
             rejected[eid]="hors_confort_programme";continue
         if setpoint(r,eid)!=expected:
@@ -114,7 +174,8 @@ def zone_data(rows,now):
         if current is None or not 10<=current<=31:
             rejected[eid]="temperature_non_confirmee";continue
         result[eid]={"kind":"Danfoss","eid":eid,"t":current,"target":expected,"end":end,
-                     "action":attr.get("hvac_action"),"refs":{eid:ctx(r)}}
+                     "action":attr.get("hvac_action"),"refs":{eid:ctx(r)},
+                     "report_source":r.get("ia_report_source","ha_rest")}
     group=fresh(rows,EVE,now,ROOM_REPORT_AGE)
     lead=fresh(rows,LEAD,now,ROOM_REPORT_AGE);follower=fresh(rows,FOLLOWER,now,ROOM_REPORT_AGE)
     transition=stamp(a(rows.get(EVE_PLAN,{})).get("next_event"))
@@ -285,7 +346,9 @@ class Decision:
             if sum(z["slope_30m"] is not None and z["slope_30m"]<.1 for z in cold_present)>=3:
                 target_c=23.5
         # Watch unavailable and scheduled zones, not just the warm subset. Manual zones aren't overwritten.
-        coverage=not any(v in {"mode_programme_piece_non_confirme", "thermostat_auto_ou_mesure_non_confirme"}
+        coverage=not any(v in {"mode_programme_piece_non_confirme", "thermostat_auto_ou_mesure_non_confirme",
+                               "thermostat_indisponible", "rapport_thermostat_trop_ancien_ou_absent",
+                               "contexte_thermostat_absent", "temperature_non_confirmee"}
                          for v in skipped.values())
         manual_cold = False
         for eid,reason in skipped.items():

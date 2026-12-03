@@ -238,3 +238,19 @@ vers la régulation locale même si IA Maison s'arrête. La décision devra
 appartenir à un seul pilote et céder la main en cas de défaut, de perte de
 liaison ou d'intervention manuelle. L'opération de mémorisation actuelle
 n'offre pas ce contrat. La 0.2.4 utilise uniquement la télémétrie Wilo.
+
+## 0.2.4.1 — horodatage des thermostats stables
+
+Si la réponse REST d'un thermostat participant au pilotage maison paraît
+trop ancienne, IA Maison demande en un seul appel au moteur de modèles de
+Home Assistant l'horodatage de rapport de son état en mémoire. Ce rendu lit
+le cache de Home Assistant, sans interroger les appareils ni appeler un
+service de chauffage. L'horodatage n'est repris que si le contexte, le mode
+et `last_updated` correspondent exactement à l'état REST initial. Une
+mesure réellement ancienne, une réponse indisponible ou un changement
+concurrent ne sont pas requalifiés. Les motifs de rejet distinguent
+désormais l'âge du rapport, l'indisponibilité, le contexte et le mode.
+
+La limite d'âge des mesures, le seuil de correction de confort et les
+protections hydrauliques restent en vigueur. L'absence de correction à un
+écart de 0,3 °C est compatible avec une pièce effectivement analysée.

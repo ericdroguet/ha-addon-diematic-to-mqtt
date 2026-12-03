@@ -140,6 +140,68 @@ class DecisionTest(unittest.TestCase):
             self.assertEqual(d.history[0][1]["climate.salon_tv"],(20.3,21.5))
             self.assertEqual(p.read_bytes(),before)
 
+
+class ReportFreshnessTest(unittest.TestCase):
+    def setUp(self):
+        self.rows=snapshot()
+        self.eid="climate.cuisine_2"
+        self.row=self.rows[self.eid]
+        cold(self.rows,self.eid,21.2)
+        self.old=iso(T-3600)
+        self.row.update(last_reported=self.old,last_updated=self.old)
+        self.report={"entity_id":self.eid,"state":"auto","context":h.ctx(self.row),
+                     "reported":iso(T-60),"updated":self.old}
+        self.calls=[]
+
+    def opener(self, req, timeout):
+        self.calls.append((req,timeout))
+        payload=json.dumps([self.report]).encode()
+
+        class Response:
+            def __enter__(self):return self
+            def __exit__(self,*args):return None
+            def geturl(self):return h.ROOT+"/template"
+            def getcode(self):return 200
+            def read(self,*args):return payload
+
+        return Response()
+
+    def refresh(self):
+        h.refresh_room_reports(list(self.rows.values()),T,"synthetic-token",self.opener)
+
+    def test_constant_room_enters_analysis_without_forcing_a_correction(self):
+        before=h.Decision().run(self.rows,{},T)
+        self.assertEqual(before["excluded"][self.eid],"rapport_thermostat_trop_ancien_ou_absent")
+        self.refresh()
+        self.assertEqual(len(self.calls),1)
+        request,timeout=self.calls[0]
+        self.assertEqual((request.full_url,timeout),(h.ROOT+"/template",3))
+        self.assertIn(self.eid,json.loads(request.data)["template"])
+        self.assertNotIn("climate.salon_tv",json.loads(request.data)["template"])
+        after=h.Decision().run(self.rows,{},T)
+        self.assertEqual(after["zones"][self.eid]["report_source"],"ha_live_state")
+        self.assertEqual(after["zones"][self.eid]["gap"],.3)
+        self.assertIsNone(after["order"])
+        self.assertEqual(self.row["last_updated"],self.old)
+        self.refresh()
+        self.assertEqual(len(self.calls),1)
+
+    def test_rejects_changed_or_unreliable_live_state(self):
+        for fields in ({"context":"other"},{"updated":iso(T-120)},
+                       {"state":"unavailable"},{"reported":iso(T-1800)},
+                       {"reported":iso(T+60)},{"entity_id":[]}):
+            with self.subTest(fields=fields), patch.dict(self.report,fields):
+                self.refresh()
+                self.assertEqual(self.row["last_reported"],self.old)
+                self.assertNotIn(self.eid,h.zone_data(self.rows,T)[0])
+
+    def test_failed_live_read_keeps_original_snapshot(self):
+        with patch.object(self,"opener",side_effect=TimeoutError):
+            self.refresh()
+        self.assertEqual(self.row["last_reported"],self.old)
+        self.assertIn("climate.salon_tv",h.zone_data(self.rows,T)[0])
+
+
 class CoordinatorTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
@@ -461,7 +523,7 @@ class DashboardTest(unittest.TestCase):
             self.assertFalse(live["enabled"])
             with urlopen(root+"/",timeout=3) as res:body=res.read().decode()
             self.assertIn("Pilotage maison",body)
-            self.assertIn("0.2.4",body)
+            self.assertIn("0.2.4.1",body)
         finally:
             server.shutdown();server.server_close();t.join(3)
             with app.LOCK:app.STATUS.clear();app.STATUS.update(old)
