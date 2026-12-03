@@ -1,4 +1,4 @@
-"""ECS 0.2.1: live thermostat with persistent wall-clock heating allowance."""
+"""ECS thermostat with persistent wall-clock heating allowance."""
 import json, logging, os, time, signal
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -18,8 +18,11 @@ GUARD = "automation.ecs_hybride_parachute_electrique"
 CUT_SCRIPT = "script.ecs_netatmo_coupure"
 CUT_PAUSE = "timer.ecs_netatmo_pause_coupure"
 START_PAUSE = 3600
+START_RETRY_DELAY = 120
+MAX_REPORT_AGE = 180
 last_uncertain = False
 SW = "switch.chauffe_eau"
+POWER = "sensor.chauffe_eau_puissance"
 DAY = "number.hot_water_temp_day"
 NIGHT = "number.hot_water_temp_night"
 TEMP = "sensor.hot_water_temp"
@@ -34,6 +37,18 @@ OLD = ("automation.ecs_consigne_fioul_tempo",
        "automation.ecs_resistance_selon_tempo_et_temperature")
 STOP = False
 
+# /states can serve cached JSON after an unchanged report. Render the live
+# State objects together from the Core cache, without asking the integration.
+CORE_REPORTS_TEMPLATE = """
+{% macro report(entity) -%}
+  {{ ({'state': entity.state, 'last_reported': entity.last_reported.isoformat(),
+       'last_updated': entity.last_updated.isoformat()}
+      if entity is not none else none) | to_json }}
+{%- endmacro %}
+{"contactor": {{ report(states.switch.chauffe_eau) }},
+ "power": {{ report(states.sensor.chauffe_eau_puissance) }}}
+"""
+
 def api(path, payload=None):
     req = Request(BASE + path, data=json.dumps(payload).encode() if payload is not None else None,
                   headers={"Authorization": "Bearer " + os.environ["SUPERVISOR_TOKEN"],
@@ -43,6 +58,9 @@ def api(path, payload=None):
 
 def get(entity):
     return api("/states/" + entity)["state"]
+
+def read_states():
+    return {record["entity_id"]: record for record in api("/states")}
 
 def call(service, entity, **data):
     return api("/services/" + service, {"entity_id": entity, **data})
@@ -121,6 +139,113 @@ def official(records, now):
     return (attrs.get("officielle") is True and attrs.get("date") == date
             and records.get(PERIOD, {}).get("state") == ("hc" if local.hour >= 22 or local.hour < 6 else "hp"))
 
+def validity_blocker(records, now, temp):
+    def val(entity):
+        return records.get(entity, {}).get("state")
+
+    checks = (
+        ("autorisation", val(ENABLE) == "on"),
+        ("parachute", val(GUARD) == "on"),
+        ("anciennes_automatisations", all(val(entity) == "off" for entity in OLD)),
+        ("mode_mixte", val(AUTO) == "on" and val(SEASON) == "Hiver - Mixte"),
+        ("dérogation_manuelle", val(BOOST) == "off"),
+        ("défaut_chauffe", val(FAULT) == "off"),
+        ("tempo", official(records, now) and val(COLOR) in ("bleu", "blanc", "rouge")),
+        ("température_diematic", temp is not None),
+        ("état_pompe", val(PUMP) in ("on", "off")),
+        ("état_contacteur", val(SW) in ("on", "off")),
+        ("état_minuterie", val(TIMER) in ("idle", "active")),
+        ("état_coupure", val(CUT_SCRIPT) in ("on", "off") and val(CUT_PAUSE) in ("active", "idle")),
+    )
+    return next((reason for reason, passed in checks if not passed), None)
+
+def matches_number(state, expected):
+    try:
+        return isinstance(state, str) and float(state) == expected
+    except ValueError:
+        return False
+
+def state_timestamp(record, field):
+    try:
+        stamp = datetime.fromisoformat(record[field])
+        if stamp.tzinfo is not None:
+            return stamp.timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        pass
+    return None
+
+def live_zero_proof(records):
+    evidence = {"source": "core.last_reported", "contactor_age_s": None, "power_age_s": None}
+    try:
+        reports = api("/template", {"template": CORE_REPORTS_TEMPLATE})
+    except (OSError, ValueError):
+        return "preuve_core_indisponible", evidence
+    now = time.time()
+    if not isinstance(reports, dict):
+        return "preuve_core_indisponible", evidence
+
+    blocker = None
+    for name, entity in (("contactor", SW), ("power", POWER)):
+        report = reports.get(name)
+        reported = state_timestamp(report, "last_reported")
+        age = now - reported if reported is not None else None
+        evidence[name + "_age_s"] = round(age, 1) if age is not None else None
+        if blocker is not None:
+            continue
+        if age is None:
+            blocker = name + "_horodatage_indisponible"
+        elif not 0 <= age <= MAX_REPORT_AGE:
+            blocker = name + "_horodatage_hors_limite"
+        else:
+            snapshot = records.get(entity, {})
+            updated = state_timestamp(report, "last_updated")
+            if updated is None or updated > reported or updated != state_timestamp(snapshot, "last_updated"):
+                blocker = name + "_instantané_incohérent"
+                continue
+            values = (report.get("state"), snapshot.get("state"))
+            compatible = all(value == "off" for value in values) if entity == SW else all(
+                matches_number(value, 0) for value in values)
+            if not compatible:
+                blocker = name + "_état_incompatible"
+    return blocker, evidence
+
+def final_blocker(records, now, timer_state):
+    def val(entity):
+        return records.get(entity, {}).get("state")
+
+    temp = fresh_temperature(records, now)
+    blocker = validity_blocker(records, now, temp)
+    if blocker is not None:
+        return blocker
+    checks = (
+        ("consignes_fioul", matches_number(val(DAY), 50) and matches_number(val(NIGHT), 50)),
+        ("pompe_active", val(PUMP) == "off"),
+        ("contacteur", val(SW) == "off"),
+        ("minuterie", val(TIMER) == timer_state),
+        ("pause_coupure", val(CUT_PAUSE) == "idle" and val(CUT_SCRIPT) == "off"),
+        ("plage_température", 50 <= temp < 55),
+        ("rouge_hp", not (val(COLOR) == "rouge" and val(PERIOD) == "hp")),
+    )
+    return next((reason for reason, passed in checks if not passed), None)
+
+def read_start_check(timer_state):
+    try:
+        records = read_states()
+    except (OSError, ValueError, KeyError, TypeError):
+        return "relecture_indisponible", None
+    blocker = final_blocker(records, time.time(), timer_state)
+    if blocker is not None:
+        return "relecture_" + blocker, None
+    blocker, evidence = live_zero_proof(records)
+    if blocker is not None:
+        return blocker, evidence
+    blocker = final_blocker(records, time.time(), timer_state)
+    return ("relecture_" + blocker if blocker is not None else None), evidence
+
+def timer_duration(budget, settings, now):
+    deadline = min(budget.deadline, budget.started + settings.electric_max_minutes * 60)
+    return min(7140, int(deadline - now) - 60)
+
 def save_budget(budget):
     p = DATA / "heat_budget.tmp"
     with p.open("w") as f:
@@ -177,12 +302,12 @@ def main():
     owned = False
     last = None
     last_log = 0
-    LOG.info("ECS 0.2.1 : thermostat 50/55, échéance persistante, reprise sur conditions réelles")
+    LOG.info("ECS 0.2.2 : thermostat 50/55, échéance persistante, reprise sur conditions réelles")
     try:
         while not STOP:
-            now = time.time()
             try:
-                rec = {r["entity_id"]: r for r in api("/states")}
+                rec = read_states()
+                now = time.time()
                 def val(e): return rec.get(e, {}).get("state")
                 temp = fresh_temperature(rec, now)
                 enabled = val(ENABLE) == "on"
@@ -206,14 +331,9 @@ def main():
                         last = ("manual", manual_safe)
                     time.sleep(interval)
                     continue
-                valid = (enabled and val(GUARD) == "on" and all(val(e) == "off" for e in OLD)
-                         and val(AUTO) == "on" and val(SEASON) == "Hiver - Mixte"
-                         and val(BOOST) == "off" and val(FAULT) == "off"
-                         and official(rec, now) and temp is not None
-                         and val(PUMP) in ("on", "off") and val(SW) in ("on", "off")
-                         and val(TIMER) in ("idle", "active")
-                         and val(COLOR) in ("bleu", "blanc", "rouge")
-                         and val(CUT_SCRIPT) in ("on", "off") and val(CUT_PAUSE) in ("active", "idle"))
+                blocker = validity_blocker(rec, now, temp)
+                valid = blocker is None
+                proof = None
                 proposal = budget_decision(b, settings, now=now, temp=temp, color=val(COLOR),
                                            period=val(PERIOD), pump=val(PUMP), valid=valid)
                 save_budget(b)
@@ -226,66 +346,64 @@ def main():
                 else:
                     owned = True
                     if not proposal.electric:
+                        blocker = proposal.reason
                         cut()
                         fuel(50 if proposal.phase == "expired" and val(PERIOD) == "hc" else proposal.fuel_target)
                     elif val(SW) == "on":
                         # Only an owned, bounded, running allowance may continue.
                         if (b.deadline is None or val(TIMER) != "active"
                                 or val(DAY) not in ("50","50.0") or val(NIGHT) not in ("50","50.0")):
+                            blocker = "complément_en_cours_non_borné"
                             cut()
                             fuel(55)
                     else:
                         # Cancel a stale timer only with contactor confirmed OFF.
                         cut()
                         fuel(50)
-                        def fresh_zero():
-                            try:
-                                for e in (SW, "sensor.chauffe_eau_puissance"):
-                                    r = rec[e]
-                                    stamp = datetime.fromisoformat(r.get("last_reported") or r["last_updated"]).timestamp()
-                                    if not 0 <= now-stamp <= 180:
-                                        return False
-                                return float(val("sensor.chauffe_eau_puissance")) == 0
-                            except (ValueError, KeyError, TypeError):
-                                return False
-                        if (now >= next_start and fresh_zero()
-                                and val(CUT_PAUSE) == "idle" and val(CUT_SCRIPT) == "off"
-                                and float(get(DAY)) == float(get(NIGHT)) == 50 and get(PUMP) == "off"
-                                and get(ENABLE) == get(GUARD) == "on" and get(SW) == "off"
-                                and get(TIMER) == "idle" and get(CUT_PAUSE) == "idle"
-                                and get(CUT_SCRIPT) == "off" and get(FAULT) == "off"
-                                and get(BOOST) == "off" and get(AUTO) == "on"
-                                and get(SEASON) == "Hiver - Mixte"
-                                and 50 <= float(get(TEMP)) < 55
-                                and get(COLOR) in ("bleu","blanc","rouge") and get(PERIOD) in ("hp","hc")
-                                and not (get(COLOR) == "rouge" and get(PERIOD) == "hp")):
+                        if not time.time() >= next_start:
+                            blocker = "pause_redémarrage"
+                        elif val(CUT_PAUSE) != "idle" or val(CUT_SCRIPT) != "off":
+                            blocker = "pause_coupure"
+                        else:
+                            blocker, proof = read_start_check("idle")
+                        if blocker is None and not STOP:
                             if b.deadline is None:
                                 b.started = time.time()
                                 b.deadline = b.started + settings.electric_max_minutes * 60
                                 slot = offpeak_window(b.started)
                                 b.slot = slot.date().isoformat() if slot else b.slot
                                 save_budget(b)
-                            seconds = min(7140, int(min(b.deadline, b.started + settings.electric_max_minutes*60)-time.time())-60)
-                            if seconds > 0:
-                                call("timer/start", TIMER, duration=seconds)
-                                if get(TIMER) != "active" or get(ENABLE) != "on" or get(GUARD) != "on":
-                                    raise RuntimeError("parachute non confirmé")
+                            seconds = timer_duration(b, settings, time.time())
+                            if seconds <= 0:
+                                blocker = "budget_insuffisant"
+                            else:
+                                # An ambiguous timer or ON request must not be retried each poll.
                                 next_start = time.time() + START_PAUSE
                                 set_start_pause(next_start)
-                                call("switch/turn_on", SW)
-                                if not confirm_start():
-                                    raise RuntimeError("contacteur non confirmé")
-                                # Minimum 2 min between successful ON commands; 60 min on ambiguity.
-                                next_start = time.time() + 120
-                                set_start_pause(next_start)
-                                LOG.info("Complément électrique autorisé, limite restante %s secondes", seconds)
+                                call("timer/start", TIMER, duration=seconds)
+                                blocker, proof = read_start_check("active")
+                                if blocker is None and timer_duration(b, settings, time.time()) <= 0:
+                                    blocker = "budget_insuffisant"
+                                if blocker is not None or STOP:
+                                    # No ON attempt was sent. Leave the parachute armed if OFF is uncertain.
+                                    if get(SW) == "off" and get(TIMER) == "active":
+                                        call("timer/cancel", TIMER)
+                                else:
+                                    call("switch/turn_on", SW)
+                                    if not confirm_start():
+                                        raise RuntimeError("contacteur non confirmé")
+                                    next_start = time.time() + START_RETRY_DELAY
+                                    set_start_pause(next_start)
+                                    LOG.info("Complément électrique autorisé, limite restante %s secondes", seconds)
+                now = time.time()
                 event = {"phase": proposal.phase, "reason": proposal.reason, "active": valid,
                          "temp": temp, "color": val(COLOR), "period": val(PERIOD), "pump": val(PUMP),
                          "resistance": val(SW), "day": val(DAY), "night": val(NIGHT),
-                         "power": val("sensor.chauffe_eau_puissance"),
+                         "power": val(POWER), "electric_start_blocker": blocker, "electric_proof": proof,
                          "remaining": max(0,int(b.deadline-now)) if b.deadline else 0,
                          "netatmo_pause_seconds": max(0,int(next_start-now))}
-                key = (event["phase"],event["reason"],event["active"],event["day"],event["resistance"])
+                key = (proposal.phase, proposal.reason, valid, val(DAY), val(SW), blocker,
+                       proof["source"] if proof else None)
                 if key != last or now-last_log >= 300:
                     LOG.info("%s", json.dumps(event, ensure_ascii=False))
                     last,last_log = key,now
