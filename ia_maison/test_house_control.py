@@ -607,6 +607,52 @@ class RESTCycleTest(unittest.TestCase):
         self.assertEqual(self.fast_reads,2)
         self.assertEqual(self.actions,[22.,21.5])
 
+    def finish_fast_fuel_trial(self):
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"active")
+        initial_fuel=self.controller.trial.fuel
+        self.rows[self.eid]=self.pending
+        for elapsed in range(120,1200,60):
+            put(self.rows,h.FUEL_TOTAL,100+(elapsed-60)*.0001,T+elapsed)
+            self.assertEqual(self.tick(elapsed)["phase"],"active")
+        put(self.rows,h.FUEL_TOTAL,100.114,T+1200)
+        done=self.tick(1200)
+        self.assertEqual(done["reason"],"retour_confirme_dans_ha")
+        self.assertEqual(done["phase"],"idle")
+        self.assertEqual(self.fast_reads,2)
+        self.assertEqual(self.actions,[22.,21.5])
+        evaluation=done["last_evaluation"]["fuel_delta_l"]
+        record=done["learning"][h.trial_key(self.eid,22.)]["fuel_delta_l"]
+        self.assertEqual(evaluation,record)
+        return initial_fuel,evaluation
+
+    def test_fast_confirmation_preserves_fuel_delta_in_evaluation_and_learning(self):
+        put(self.rows,h.FUEL_TOTAL,100,T)
+        self.fast_read=self.acknowledged_snapshot
+        initial_fuel,delta=self.finish_fast_fuel_trial()
+        self.assertEqual(initial_fuel,100)
+        self.assertAlmostEqual(delta,.114)
+
+    def test_missing_fuel_reference_is_not_inferred_from_later_reads(self):
+        self.fast_read=self.acknowledged_snapshot
+        self.assertEqual(self.finish_fast_fuel_trial(),(None,None))
+
+    def test_stale_fuel_reference_is_not_inferred_from_later_reads(self):
+        put(self.rows,h.FUEL_TOTAL,100,T)
+
+        def stale_fuel():
+            rows=self.acknowledged_snapshot()
+            rows[h.FUEL_TOTAL].update(last_reported=iso(T-601),last_updated=iso(T-601))
+            return rows
+
+        self.fast_read=stale_fuel
+        self.assertEqual(self.finish_fast_fuel_trial(),(None,None))
+
+    def test_invalid_fuel_reference_is_not_inferred_from_later_reads(self):
+        put(self.rows,h.FUEL_TOTAL,"nan",T)
+        self.fast_read=self.acknowledged_snapshot
+        self.assertEqual(self.finish_fast_fuel_trial(),(None,None))
+
     def test_context_already_replaced_is_never_claimed_from_matching_target(self):
         def context_changed():
             rows=self.acknowledged_snapshot()

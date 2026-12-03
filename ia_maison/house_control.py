@@ -35,6 +35,7 @@ PROOF = "sensor.diematic_read_confirmation"
 DEPART = "sensor.zone_c_departure_temp"
 FLOW = "sensor.wilo_circuit_c_debit_estime"
 WILO = "sensor.wilo_circuit_c_"
+FUEL_TOTAL = "sensor.fioul_suivi_fin_total"
 ROOT = "http://supervisor/core/api"
 KEYS = frozenset((*DANFOSS, LEAD, DAY))
 BOOST_MINUTES, COOLDOWN_MINUTES = 20, 45
@@ -414,7 +415,7 @@ class Backend:
             return {}
         if not isinstance(entries,list):
             return {}
-        wanted=(eid,DANFOSS[eid],HOUSE_MODE,HOUSE_STATE)
+        wanted=(eid,DANFOSS[eid],HOUSE_MODE,HOUSE_STATE,FUEL_TOTAL)
         return {row["entity_id"]:row for row in entries
                 if isinstance(row,dict) and row.get("entity_id") in wanted}
 
@@ -841,7 +842,7 @@ def sunlight(weather):
 
 
 def fuel_state(rows, now):
-    value=n(fresh(rows,"sensor.fioul_suivi_fin_total",now,600).get("state"))
+    value=n(fresh(rows,FUEL_TOTAL,now,600).get("state"))
     return value if value is not None and 0<=value<=1e9 else None
 
 class Coordinator:
