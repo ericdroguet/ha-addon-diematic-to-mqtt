@@ -332,9 +332,17 @@ class Backend:
             raw=resp.read(256*1024+1)
         if len(raw)>256*1024:raise ValueError("retour_trop_long")
         entries=json.loads(raw)
-        matches=[row for row in entries if isinstance(row,dict) and row.get("entity_id") in ids
-                 and setpoint(row,row["entity_id"])==target and ctx(row)] if isinstance(entries,list) else []
-        return {r["entity_id"]:ctx(r) for r in matches} if len(matches)==len(ids) and {r["entity_id"] for r in matches}==set(ids) else None
+        if not isinstance(entries,list):
+            return None
+        # Core returns ordered state-change events in the service call's
+        # context. Only the final event for each requested entity qualifies.
+        final={}
+        for row in entries:
+            if isinstance(row,dict) and row.get("entity_id") in ids:
+                final[row["entity_id"]]=row
+        if set(final)!=set(ids) or any(setpoint(row,e)!=target or not ctx(row) for e,row in final.items()):
+            return None
+        return {e:ctx(row) for e,row in final.items()}
 
 def refs_for(eid):
     return {LEAD,FOLLOWER} if eid==LEAD else {eid}
@@ -346,6 +354,19 @@ def ownership(rows,p,which,target):
         r=rows.get(e,{})
         if r.get("state") in (None,"unknown","unavailable") or not ident or ctx(r)!=ident or setpoint(r,e)!=target:return False
     return True
+
+
+def attributed_readback(rows, order, receipt, target, sent_at, now):
+    if not ownership(rows,{**order,"received":receipt},"received",target):
+        return False
+    # In a StateChanged result, the setpoint write changes the state or its
+    # attributes. A newer last_reported without last_updated is not that change.
+    for eid in receipt:
+        updated=stamp(rows[eid].get("last_updated"))
+        if updated is None or not sent_at<=updated<=now+5:
+            return False
+    return True
+
 
 def same_policy(rows,p,now):
     if home_blocker(rows):return False
@@ -483,7 +504,9 @@ class Coordinator:
         self.decision=Decision(poll_seconds);self.last={};self.error=None;self.proof=None;self.resumed=False
         self.clock=clock
         self.return_lead=max(60,poll_seconds)
+        self.confirm_timeout=max(130,poll_seconds+30)
         self.trial=None
+        self.live_dispatch=None
         self.wilo_life=None
         self.wilo_advanced_at=None
         try:
@@ -541,6 +564,17 @@ class Coordinator:
     def plan(self,rows,clean,now,*,record=True):
         return self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),record=record)
 
+    def dispatch(self, order, phase, now, prior, *, trial_outcome=None):
+        target=order["want"] if phase=="pending" else order["before"]
+        reason="intention_commande" if phase=="pending" else "intention_retour"
+        self.mark(now,reason,phase=phase,order=order,sent_at=now,receipt=None,trial_outcome=trial_outcome)
+        self.live_dispatch=now
+        receipt=self.backend.write(order["eid"],target,order["before"])
+        if receipt and all(receipt[e]!=prior[e] for e in receipt):
+            self.store(receipt=receipt)
+        else:
+            self.blocked("service_ha_sans_contexte_attribuable")
+
     def blocked(self,reason):
         self.last["dispatch_blocker"]=reason
 
@@ -571,14 +605,18 @@ class Coordinator:
         if phase in ("pending","returning"):
             wanted=p["want"] if phase=="pending" else p["before"]
             rece=self.data.get("receipt")
-            if rece and ownership(rows,{**p,"received":rece},"received",wanted):
+            sent_at=self.data["sent_at"]
+            if rece and attributed_readback(rows,p,rece,wanted,sent_at,now):
                 if phase=="pending":
                     self.mark(now,"commande_confirmee_dans_ha",phase="active",owned=rece)
-                    if self.last.get("circuit") and p.get("baseline"):
+                    if (self.live_dispatch==sent_at and now-sent_at<=self.confirm_timeout
+                        and self.last.get("circuit") and p.get("baseline")):
                         self.trial=Trial(p,self.last,rows,now)
                 else:self.complete(p,now,"retour_confirme_dans_ha",rows)
-            elif now-self.data["sent_at"]>130:
+            elif now-sent_at>self.confirm_timeout:
                 self.mark(now,"commande_ou_retour_non_attribuable_verifier_manuellement",phase="attention")
+            else:
+                self.blocked("confirmation_ha_en_attente" if rece else "service_ha_sans_contexte_attribuable")
             return
         if phase=="active":
             present=[setpoint(rows.get(e,{}),e) for e in refs_for(p["eid"])]
@@ -621,9 +659,7 @@ class Coordinator:
                 if not proof or proof.get("hot_water_pump")!="off":
                     self.blocked("retour_attend_fin_ecs_et_lecture_diematic")
                     return
-            self.mark(now,"intention_retour",phase="returning",sent_at=now,receipt=None,trial_outcome=outcome)
-            receipt=self.backend.write(eid,p["before"],p["before"])
-            if receipt:self.store(receipt=receipt)
+            self.dispatch(p,"returning",now,self.data["owned"],trial_outcome=outcome)
             return
         p=self.last.get("order")
         if not p:
@@ -656,10 +692,7 @@ class Coordinator:
             {e:z for e,z in zones.items() if z["gap"]>=.45} if p["eid"]==DAY else {p["zone"]:zones[p["zone"]]})
         baseline={e:{"temperature": z["t"], "goal":z["target"], "trend":z["slope_30m"]}
                   for e,z in watched.items()}
-        self.mark(now,"intention_commande",phase="pending",order={**new,"baseline":baseline},
-                  sent_at=now,receipt=None,trial_outcome=None)
-        receipt=self.backend.write(new["eid"],new["want"],new["before"])
-        if receipt:self.store(receipt=receipt)
+        self.dispatch({**new,"baseline":baseline},"pending",now,new["refs"])
 
 def legacy_journals_clear(base):
     for name in ("active_control.json","supervised_pilot.json"):

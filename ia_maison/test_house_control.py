@@ -51,6 +51,7 @@ class Fake:
         eid,target,_=self.actions[-1]
         for key in h.refs_for(eid):
             row=rows[key];row["context"]={"id":f"write-{len(self.actions)}-{key}"}
+            row["last_updated"]=iso(now)
             if eid==h.DAY:row["state"]=str(target)
             else:row["attributes"]["temperature"]=target
         if eid==h.LEAD:rows[h.EVE]["attributes"]["temperature"]=target
@@ -310,11 +311,134 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(set(receipt),{h.LEAD,h.FOLLOWER})
         self.assertEqual(calls,[(h.ROOT+"/services/climate/set_temperature",{"entity_id":[h.LEAD,h.FOLLOWER],"temperature":22.},"POST")])
         self.assertIsNone(self.write(h.LEAD,22.,21.5,[r[h.LEAD]])[0])
+    def test_service_response_uses_the_final_change_for_each_entity(self):
+        r=snapshot()
+        eid="climate.salon_tv"
+        final=r[eid]
+        intermediate=copy.deepcopy(final)
+        intermediate["attributes"]["temperature"]=22.
+        self.assertIsNone(self.write(eid,22.,21.5,[intermediate,final])[0])
+        self.assertEqual(self.write(eid,22.,21.5,[final,intermediate])[0],{eid:h.ctx(intermediate)})
+
     def test_diematic_sends_virtual_day_only(self):
         r=snapshot();r[h.DAY]["state"]="23.5"
         receipt,calls=self.write(h.DAY,23.5,23.,[r[h.DAY]])
         self.assertEqual(set(receipt),{h.DAY})
         self.assertEqual(calls,[(h.ROOT+"/services/number/set_value",{"entity_id":h.DAY,"value":23.5},"POST")])
+
+
+class RESTCycleTest(unittest.TestCase):
+    """Minimal stock Core REST payloads, with independent service and GET views."""
+
+    def setUp(self):
+        import app
+
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path=Path(tmp.name)/"journal.json"
+        self.rows=snapshot()
+        self.eid="climate.salon_tv"
+        self.now=T
+        self.actions=[]
+        self.receipt_empty=False
+        cold(self.rows,self.eid,20.4)
+        self.pending=None
+        self.backend=h.Backend("synthetic-rest-token",self.open)
+        self.backend.guard.old_regulator_stopped=lambda:True
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.app=app
+        env=patch.dict("os.environ",{"SUPERVISOR_TOKEN":"synthetic-rest-token"})
+        env.start()
+        self.addCleanup(env.stop)
+        opener=patch.object(app.urllib.request,"urlopen",self.open)
+        opener.start()
+        self.addCleanup(opener.stop)
+
+    def open(self, request, timeout):
+        path=request.full_url
+        if request.get_method()=="GET":
+            self.assertEqual(path,h.ROOT+"/states")
+            data=list(self.rows.values())
+        else:
+            self.assertEqual(path,h.ROOT+"/services/climate/set_temperature")
+            # Disk state exists before any service call, including after a restart.
+            journal=json.loads(self.path.read_text())
+            self.assertIn(journal["phase"],("pending","returning"))
+            command=json.loads(request.data)
+            self.assertEqual(command["entity_id"],self.eid)
+            self.actions.append(command["temperature"])
+            state=copy.deepcopy(self.rows[self.eid])
+            state["attributes"]["temperature"]=command["temperature"]
+            state["context"]={"id":f"synthetic-ha-{len(self.actions)}","parent_id":None,"user_id":None}
+            state["last_updated"]=iso(self.now)
+            state["last_reported"]=iso(self.now)
+            self.pending=state
+            data=[] if self.receipt_empty else [state]
+
+        class Response:
+            def __enter__(self):return self
+            def __exit__(self,*args):return None
+            def geturl(self):return path
+            def getcode(self):return 200
+            def read(self,*args):return json.dumps(data).encode()
+
+        return Response()
+
+    def tick(self,elapsed):
+        self.now=T+elapsed
+        advance(self.rows,self.now)
+        # Core can serve the same cached JSON even though these policy states are valid.
+        for eid in (h.HOUSE_MODE,h.HOUSE_STATE,h.DANFOSS[self.eid]):
+            for key in ("last_reported","last_updated","last_changed"):
+                self.rows[eid][key]=iso(T-86400)
+        raw=self.app.read_states()
+        def reread():
+            return {r["entity_id"]:r for r in self.app.read_states()}
+        return self.controller.step({r["entity_id"]:r for r in raw},self.app.clean(raw,self.now),
+                                    self.now,reread)["session"]
+
+    def test_command_confirmation_response_and_return_using_stock_rest_shapes(self):
+        self.assertEqual(self.tick(0)["phase"],"idle")
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.tick(120)["phase"],"pending")
+        # A report with the right context and temperature still needs an
+        # attribute update dated after dispatch.
+        self.rows[self.eid]={**self.pending,"last_updated":iso(T-60)}
+        self.assertEqual(self.tick(140)["phase"],"pending")
+        self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(180)["phase"],"active")
+        for elapsed in range(240,481,60):
+            self.rows[self.eid]["attributes"]["current_temperature"]+=.15
+            self.assertEqual(self.tick(elapsed)["phase"],"active")
+        self.rows[self.eid]["attributes"]["current_temperature"]=21.5
+        self.assertEqual(self.tick(600)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        done=self.tick(660)
+        self.assertEqual(done["phase"],"idle")
+        self.assertEqual(done["last_evaluation"]["result"],"amelioration_observee")
+        self.assertEqual(self.actions,[22.,21.5])
+
+    def test_power_loss_after_service_returns_only_owned_target_without_learning(self):
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.rows[self.eid]=self.pending
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.assertEqual(self.tick(1200)["phase"],"active")
+        self.assertIsNone(self.controller.trial)
+        self.assertEqual(self.tick(1260)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(1320)["phase"],"idle")
+        self.assertEqual(self.actions,[22.,21.5])
+        self.assertFalse(self.controller.data["learning"])
+
+    def test_http_success_without_context_is_not_replayed_or_claimed(self):
+        self.receipt_empty=True
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.rows[self.eid]=self.pending
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.assertEqual(self.tick(240)["phase"],"attention")
+        self.assertEqual(self.actions,[22.])
 
 class DashboardTest(unittest.TestCase):
     def test_decision_served_from_normal_ingress_routes(self):
