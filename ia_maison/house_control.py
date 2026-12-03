@@ -45,6 +45,8 @@ DANFOSS_HISTORY_LIMIT = 24 * 3600
 DANFOSS_TELEMETRY = {"current_temperature", "hvac_action"}
 DANFOSS_EXTERNAL = "intervention_danfoss_ou_attribution_invalide_aucun_ecrasement"
 RECORDER_EXCLUDED_ATTRS = {"attribution", "restored", "supported_features"}
+DANFOSS_CAPABILITY_ATTRS = {"hvac_modes", "min_temp", "max_temp", "target_temp_step"}
+LOCAL_SEPARATION_SECONDS = 300
 
 def n(v):
     try:
@@ -289,7 +291,7 @@ class Decision:
             then = stamp
         return None
 
-    def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True):
+    def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True, quarantined=()):
         zones, skipped = zone_data(rows, now)
         hyd, wx = wilo_data(rows, now), environment(clean, now)
         p, reason = plumbing(rows, now)
@@ -316,6 +318,9 @@ class Decision:
         deferred = {}
 
         def available(zone, target, goal):
+            if quarantined and (zone in quarantined or zone not in DANFOSS):
+                deferred[zone] = "actionneur_en_quarantaine" if zone in quarantined else "interaction_avec_incident_danfoss"
+                return False
             if now - float((cooldown or {}).get(zone, float("-inf"))) < COOLDOWN_MINUTES * 60:
                 deferred[zone] = "delai_entre_commandes"
                 return False
@@ -483,9 +488,12 @@ def state_version(row):
     return (row.get("state"), a(row), stamp(row.get("last_updated") or row.get("last_changed")))
 
 
-def recorder_version(row):
-    state, attrs, updated = state_version(row)
-    return state, {key:value for key,value in attrs.items() if key not in RECORDER_EXCLUDED_ATTRS}, updated
+def recorder_attributes_match(recorded, live, capabilities):
+    recorded_attrs = a(recorded)
+    live_attrs = a(live)
+    omitted = RECORDER_EXCLUDED_ATTRS | (capabilities - recorded_attrs.keys())
+    return ({key:value for key,value in recorded_attrs.items() if key not in omitted}
+            == {key:value for key,value in live_attrs.items() if key not in omitted})
 
 
 def telemetry_only(previous, current):
@@ -496,21 +504,29 @@ def telemetry_only(previous, current):
             and bool(changed) and changed <= DANFOSS_TELEMETRY)
 
 
-def danfoss_history_matches(history, rows, order, sent_at, confirmed_at, confirmed_update, now):
+def danfoss_history_blocker(history, rows, order, sent_at, confirmed_at, confirmed_update, now):
+    if not history:
+        return "recorder_reponse_absente_ou_invalide"
     eid = order["eid"]
     live = rows[eid]
     past = history.get(eid, [])
     for selector in (DANFOSS[eid], HOUSE_MODE, HOUSE_STATE):
         entries = history.get(selector, [])
-        current = recorder_version(rows[selector])
-        if (len(entries)!=1 or recorder_version(entries[0])[:2]!=current[:2]
-            or current[2] is None or current[2]>sent_at):
-            return False
+        current = rows[selector]
+        if not entries:
+            return "selecteur_absent_du_recorder"
+        if len(entries)!=1 or state_version(current)[2] is None or state_version(current)[2]>sent_at:
+            return "continuite_selecteur_non_prouvee"
+        if entries[0].get("state")!=current.get("state"):
+            return "etat_selecteur_non_concordant"
+        if not recorder_attributes_match(entries[0],current,{"options"}):
+            return "attributs_selecteur_non_concordants"
     versions = [state_version(row)[2] for row in past]
-    if not versions or any(t is None or t > now for t in versions):
-        return False
-    if any(first >= second for first, second in zip(versions, versions[1:])):
-        return False
+    if not versions:
+        return "thermostat_absent_du_recorder"
+    if (any(t is None or t > now for t in versions)
+        or any(first >= second for first, second in zip(versions, versions[1:]))):
+        return "chronologie_recorder_invalide"
     # Legacy journals have the confirmed write context and confirmation time but
     # lack the update timestamp. Require a recorded baseline -> boost transition
     # between dispatch and confirmation, with the same mode and program.
@@ -521,17 +537,22 @@ def danfoss_history_matches(history, rows, order, sent_at, confirmed_at, confirm
             continue
         if confirmed_update is None:
             if i == 0 or setpoint(past[i-1], eid) != order["before"]:
-                return False
+                return "consigne_initiale_absente_du_recorder"
             before = past[i-1]
             if before.get("state") != past[i].get("state") or any(
                 a(before).get(key) != a(past[i]).get(key)
                 for key in ("room_state", "schedule", "at_home_setpoint", "away_setpoint")
             ):
-                return False
-        return (i < len(past)-1 and recorder_version(past[-1]) == recorder_version(live)
-                and all(telemetry_only(prev, cur) and ("context" not in cur or unlinked_report(cur))
-                        for prev, cur in zip(past[i:], past[i+1:])))
-    return False
+                return "programme_modifie_a_la_commande"
+        if i==len(past)-1 or versions[-1]!=state_version(live)[2] or past[-1].get("state")!=live.get("state"):
+            return "dernier_etat_recorder_non_concordant"
+        if not recorder_attributes_match(past[-1],live,DANFOSS_CAPABILITY_ATTRS):
+            return "attributs_thermostat_non_concordants"
+        if not all(telemetry_only(prev, cur) and ("context" not in cur or unlinked_report(cur))
+                   for prev, cur in zip(past[i:], past[i+1:])):
+            return "changement_thermostat_non_thermique"
+        return None
+    return "commande_confirmee_absente_du_recorder"
 
 
 def confirmed_danfoss_session(data, now):
@@ -563,6 +584,56 @@ def confirmed_danfoss_session(data, now):
     return None
 
 
+def danfoss_schedule(rows, eid, now):
+    row = rows.get(eid,{})
+    attrs = a(row)
+    if (home_blocker(rows) or state(rows,DANFOSS[eid])!="schedule" or row.get("state")!="auto"
+        or attrs.get("room_state")!="Normal" or attrs.get("restored")):
+        return None
+    schedule = attrs.get("schedule")
+    day = DAYS[dt.datetime.fromtimestamp(now,PARIS).weekday()]
+    if periods_for(schedule,day) is None:
+        return None
+    slot = window(schedule,now)
+    return slot, n(attrs.get("at_home_setpoint" if slot is not None else "away_setpoint"))
+
+
+def scheduled_danfoss_return(rows, order, sent_at, now):
+    eid = order["eid"]
+    plan = danfoss_schedule(rows,eid,now)
+    row = fresh(rows,eid,now,ROOM_REPORT_AGE)
+    if plan is None or not row:
+        return None
+    slot, target = plan
+    if target is None or target!=setpoint(row,eid):
+        return None
+    origin = order.get("slot_end") or window(a(row).get("schedule"),sent_at)
+    if origin is None:
+        return None
+    if now<origin and slot==origin and target==order["before"]:
+        return "consigne_initiale_deja_retablie"
+    updated = state_version(row)[2]
+    if now>=origin and updated is not None and origin<=updated<=now:
+        return "consigne_nouveau_creneau_confirmee"
+    return None
+
+
+def isolated_manual_report(rows, eid, before, sent_at, now):
+    row = fresh(rows,eid,now,MAX_REPORT)
+    attrs = a(row)
+    target = setpoint(row,eid)
+    if (row.get("state")!="heat" or state(rows,DANFOSS[eid])!="manual" or attrs.get("restored")
+        or attrs.get("room_state")!="Normal"
+        or target is None or not 16<=target<=before or attrs.get("hvac_action")!="idle"):
+        return None
+    mode = rows[DANFOSS[eid]]
+    mode_at = state_version(mode)[2]
+    reported = stamp(row.get("last_reported") or row.get("last_updated"))
+    if mode_at is None or reported is None or not sent_at<=mode_at<=reported<=now:
+        return None
+    return (mode_at,target),reported
+
+
 def same_policy(rows,p,now):
     if home_blocker(rows):return False
     e=p["eid"]
@@ -590,6 +661,21 @@ def validated_record(s):
     if any(not isinstance(result,dict) or n(result.get("at")) is None
            for result in s.get("learning",{}).values()):
         return False
+    incidents=s.get("danfoss_incidents",{})
+    if not isinstance(incidents,dict):
+        return False
+    for eid,incident in incidents.items():
+        if (eid not in DANFOSS or not isinstance(incident,dict)
+            or not isinstance(incident.get("reason"),str)
+            or n(incident.get("opened_at")) is None
+            or not isinstance(incident.get("command"),dict)):
+            return False
+        command=incident["command"]
+        order=command.get("order")
+        if not valid_danfoss_incident_command(command) or order["eid"]!=eid:
+            return False
+        if incident.get("resolved_at") is not None and n(incident["resolved_at"]) is None:
+            return False
     if s["phase"] in {"idle","attention"}:return True
     p=s.get("order")
     if not isinstance(p,dict) or p.get("eid") not in KEYS:return False
@@ -603,6 +689,19 @@ def validated_record(s):
         if refs is not None and (not isinstance(refs,dict) or set(refs)!=keys or not all(isinstance(v,str) and v for v in refs.values())):
             return False
     return s["phase"]!="active" or s.get("owned") is not None
+
+
+def valid_danfoss_incident_command(command):
+    order=command.get("order")
+    if not isinstance(order,dict) or order.get("eid") not in DANFOSS or order.get("zone")!=order["eid"]:
+        return False
+    before,want,end,sent=(order.get("before"),order.get("want"),order.get("end"),command.get("sent_at"))
+    if any(type(value) not in (int,float) or not math.isfinite(value) for value in (before,want,end,sent)):
+        return False
+    slot=order.get("slot_end")
+    return (16<=before<=23 and before<want<=min(24,before+1.5) and order.get("goal")==before
+            and end-BOOST_MINUTES*60<=sent<=end+86400
+            and (slot is None or type(slot) in (int,float) and end<slot<=end+86400))
 
 
 def trial_key(zone, target):
@@ -714,6 +813,7 @@ class Coordinator:
         self.live_dispatch=None
         self.wilo_life=None
         self.wilo_advanced_at=None
+        self.isolation_reports={}
         try:
             self.data=json.loads(self.path.read_text())
             if not validated_record(self.data):raise ValueError()
@@ -742,9 +842,15 @@ class Coordinator:
             event["evaluation"]=vals["last_evaluation"]["result"]
         events.append(event)
         self.store(reason=reason,events=events,**vals)
+    def unresolved_incidents(self):
+        return {eid:incident for eid,incident in self.data.get("danfoss_incidents",{}).items()
+                if incident.get("resolved_at") is None}
     def reply(self):
         # No HA command context IDs are exposed on the dashboard.
-        status={k:v for k,v in self.data.items() if k not in {"receipt","owned","order","cooldown"}}
+        status={k:v for k,v in self.data.items()
+                if k not in {"receipt","owned","order","cooldown","danfoss_incidents"}}
+        status["danfoss_incidents"]={eid:{k:v for k,v in incident.items() if k!="command"}
+                                     for eid,incident in self.data.get("danfoss_incidents",{}).items()}
         order=self.data.get("order")
         if order:status["order"]={k:v for k,v in order.items() if k!="refs"}
         public={k:v for k,v in self.last.items() if k not in {"zones","order"}}
@@ -755,26 +861,42 @@ class Coordinator:
                                 "Wilo":"mesure_et_orientation_pas_de_service_volatil","ECS":"lecture"}}
     def complete(self,p,now,reason,rows):
         cooldown=dict(self.data.get("cooldown",{}));cooldown[p["zone"]]=now
-        learning=dict(self.data.get("learning",{}))
-        outcome=self.data.get("trial_outcome") if reason=="retour_confirme_dans_ha" else None
-        if p["eid"] in DANFOSS and outcome is None:
-            outcome={"result":"effet_non_mesurable","at":now}
-            if reason=="retour_confirme_dans_ha" and self.trial is not None:
-                # The restoration acknowledgement itself is not a thermal report.
-                self.trial.last_room_report=max(self.trial.last_room_report,now)
-                self.post_return_trial=(self.trial,now+10*60)
-        if outcome:
-            if outcome["result"]!="effet_non_mesurable":
-                key=trial_key(p["zone"],p["want"])
-                learning[key]={**outcome,"zone":p["zone"],"setting":p["want"]}
-                learning=dict(sorted(learning.items(),key=lambda item:n(item[1]["at"]))[-64:])
-        self.trial=None
+        outcome=self.finish_evaluation(p,now,confirmed=reason=="retour_confirme_dans_ha")
+        learning=self.learn(p,outcome)
         self.mark(now,reason,phase="idle",order=None,owned=None,receipt=None,cooldown=cooldown,
                   last_completed=now,end_temp=n(a(rows.get(p["zone"],{})).get("current_temperature")),
                   trial_outcome=None,learning=learning,last_evaluation=outcome)
 
+    def finish_evaluation(self, order, now, *, confirmed):
+        outcome=self.data.get("trial_outcome") if confirmed else None
+        if order["eid"] in DANFOSS and outcome is None:
+            outcome={"result":"effet_non_mesurable","at":now}
+            if confirmed and self.trial is not None:
+                # The restoration acknowledgement itself is not a thermal report.
+                self.trial.last_room_report=max(self.trial.last_room_report,now)
+                self.post_return_trial=(self.trial,now+10*60)
+        self.trial=None
+        return outcome
+
+    def evaluate_trial(self, rows, now):
+        if self.trial is None:
+            return None
+        outcome, continuous=self.trial.evaluate(rows,self.last,now,self.decision.max_gap)
+        if not continuous:
+            self.trial=None
+        return outcome
+
+    def learn(self, p, outcome):
+        learning=dict(self.data.get("learning",{}))
+        if outcome and outcome["result"]!="effet_non_mesurable":
+            key=trial_key(p["zone"],p["want"])
+            learning[key]={**outcome,"zone":p["zone"],"setting":p["want"]}
+            learning=dict(sorted(learning.items(),key=lambda item:n(item[1]["at"]))[-64:])
+        return learning
+
     def plan(self,rows,clean,now,*,record=True):
-        return self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),record=record)
+        return self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),
+                                 record=record,quarantined=self.unresolved_incidents())
 
     def dispatch(self, order, phase, now, prior, *, trial_outcome=None):
         target=order["want"] if phase=="pending" else order["before"]
@@ -792,6 +914,84 @@ class Coordinator:
     def blocked(self,reason):
         self.last["dispatch_blocker"]=reason
 
+    def quarantine_danfoss(self, now, reason):
+        command = {key:self.data.get(key) for key in ("order","owned","receipt","sent_at","confirmed_update")}
+        if not valid_danfoss_incident_command(command):
+            return
+        eid = command["order"]["eid"]
+        command["confirmed_at"] = confirmed_danfoss_session(self.data,now)
+        incidents = dict(self.data.get("danfoss_incidents",{}))
+        incidents[eid]={"reason":reason,"opened_at":now,"command":command}
+        if self.last.get("danfoss_history_blocker"):
+            incidents[eid]["recorder_reason"]=self.last["danfoss_history_blocker"]
+        self.trial = None
+        self.post_return_trial = None
+        self.isolation_reports.pop(eid,None)
+        self.mark(now,"quarantaine_danfoss",danfoss_incidents=incidents,phase="idle",
+                  order=None,owned=None,receipt=None,confirmed_update=None,trial_outcome=None,
+                  last_evaluation={"result":"effet_non_mesurable","at":now})
+
+    def observe_incidents(self, rows, now, reread):
+        unresolved = self.unresolved_incidents()
+        if not unresolved:
+            return
+        incidents = dict(self.data["danfoss_incidents"])
+        cooldown = dict(self.data.get("cooldown",{}))
+        events = list(self.data.get("events",[]))
+        latest = None
+        for eid, incident in unresolved.items():
+            command = incident["command"]
+            order = command["order"]
+            sent_at = command["sent_at"]
+            reason = scheduled_danfoss_return(rows,order,sent_at,now)
+            updated = state_version(rows.get(eid,{}))[2]
+            # A pre-command snapshot cannot close a write that timed out.
+            if (reason and updated is not None and sent_at<=updated<=now
+                and (command.get("confirmed_at") is not None or now>=order["end"])):
+                if latest is None:
+                    latest = reread()
+                read_at = self.clock() if self.clock else now
+                if (self.danfoss_snapshot_matches(rows,latest,eid)
+                    and scheduled_danfoss_return(latest,order,sent_at,read_at)==reason):
+                    incidents[eid]={**incident,"resolved_at":read_at,"resolution":reason}
+                    cooldown[eid]=read_at
+                    events.append({"at":read_at,"event":reason,"zone":eid})
+                    self.isolation_reports.pop(eid,None)
+                    continue
+            report = isolated_manual_report(rows,eid,order["before"],sent_at,now)
+            if report is None:
+                self.isolation_reports.pop(eid,None)
+                continue
+            signature, reported = report
+            previous, first, last = self.isolation_reports.get(eid,(signature,reported,reported))
+            if previous!=signature or not 0<=reported-last<=MAX_REPORT:
+                first=reported
+            self.isolation_reports[eid]=(signature,first,reported)
+        if incidents!=self.data["danfoss_incidents"]:
+            self.store(danfoss_incidents=incidents,cooldown=cooldown,events=events[-40:])
+
+    def independent_local_allowed(self, rows, eid, now, required=()):
+        incidents = self.unresolved_incidents()
+        if any(affected not in incidents for affected in required):
+            return False
+        if not incidents:
+            return True
+        if eid not in DANFOSS or eid in incidents:
+            return False
+        hydraulic = wilo_data(rows,now)
+        circuit, _ = plumbing(rows,now)
+        if (not circuit or not hydraulic["valid"] or hydraulic["flow"]<=.15
+            or self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240):
+            return False
+        for affected,incident in incidents.items():
+            command = incident["command"]
+            report = isolated_manual_report(rows,affected,command["order"]["before"],command["sent_at"],now)
+            evidence = self.isolation_reports.get(affected)
+            if (report is None or evidence is None or report[0]!=evidence[0]
+                or not 0<=report[1]-evidence[2]<=MAX_REPORT or evidence[2]-evidence[1]<LOCAL_SEPARATION_SECONDS):
+                return False
+        return True
+
     def danfoss_return(self, rows, now, reread, recovering=False, allow_write=True):
         data = self.data
         order = data["order"]
@@ -804,30 +1004,24 @@ class Coordinator:
         if allow_write and (state(rows,DANFOSS[eid])=="manual" or row.get("state")=="heat"):
             self.mark(now,DANFOSS_EXTERNAL,phase="attention")
             return
-        if (home_blocker(rows) or state(rows,DANFOSS[eid])!="schedule" or row.get("state")!="auto"
-            or a(row).get("room_state")!="Normal" or a(row).get("restored")):
-            self.blocked("programme_danfoss_non_confirme")
-            return
         schedule = a(row).get("schedule")
-        day = DAYS[dt.datetime.fromtimestamp(now,PARIS).weekday()]
-        if periods_for(schedule,day) is None:
+        plan = danfoss_schedule(rows,eid,now)
+        if plan is None:
             self.blocked("programme_danfoss_non_confirme")
             return
-        slot = window(schedule,now)
+        slot, _ = plan
         original_slot = order.get("slot_end") or window(schedule,data["sent_at"])
         if original_slot is None:
             self.blocked("creneau_danfoss_initial_non_confirme")
             return
         same_slot = now < original_slot and slot == original_slot and n(a(row).get("at_home_setpoint")) == order["before"]
-        target = n(a(row).get("at_home_setpoint" if slot is not None else "away_setpoint"))
-        version = state_version(row)
-        if target is not None and fresh(rows,eid,now,ROOM_REPORT_AGE) and setpoint(row,eid)==target and (
-            same_slot or (now>=original_slot and version[2] is not None and version[2]>=original_slot)
-        ):
+        reason = scheduled_danfoss_return(rows,order,data["sent_at"],now)
+        if reason:
             latest = reread()
-            if self.danfoss_snapshot_matches(rows,latest,eid):
-                reason = "consigne_initiale_deja_retablie" if same_slot else "consigne_nouveau_creneau_confirmee"
-                self.complete(order,now,reason,latest)
+            read_at = self.clock() if self.clock else now
+            if (self.danfoss_snapshot_matches(rows,latest,eid)
+                and scheduled_danfoss_return(latest,order,data["sent_at"],read_at)==reason):
+                self.complete(order,read_at,reason,latest)
             else:
                 self.blocked("programme_ou_propriete_modifie_aucun_ecrasement")
             return
@@ -850,14 +1044,13 @@ class Coordinator:
         report = fresh(rows,eid,now,ROOM_REPORT_AGE)
         reported = stamp(report.get("last_reported") or report.get("last_updated"))
         temp = n(a(report).get("current_temperature"))
-        due = (now+self.return_lead>=order["end"] or not self.last.get("circuit")
+        independent = self.independent_local_allowed(rows,eid,now,order.get("isolated_from",()))
+        due = (now+self.return_lead>=order["end"] or not self.last.get("circuit") or not independent
                or (reported is not None and reported>confirmed_at and temp is not None
                    and 10<=temp<=31 and temp>=order["goal"]-.05))
-        outcome = None
-        if self.trial is not None:
-            outcome, continuous = self.trial.evaluate(rows,self.last,now,self.decision.max_gap)
-            if not continuous:
-                self.trial = None
+        if not independent:
+            self.trial = None
+        outcome = self.evaluate_trial(rows,now)
         if not due:
             return
         if not self.legacy_clear() or not self.backend.clear():
@@ -865,7 +1058,10 @@ class Coordinator:
             return
         if not owned:
             history = self.backend.danfoss_history(eid,data["sent_at"]-1,now)
-            if not danfoss_history_matches(history,rows,order,data["sent_at"],confirmed_at,data.get("confirmed_update"),now):
+            blocker = danfoss_history_blocker(
+                history,rows,order,data["sent_at"],confirmed_at,data.get("confirmed_update"),now)
+            if blocker:
+                self.last["danfoss_history_blocker"] = blocker
                 self.blocked("historique_danfoss_non_probant")
                 if not recovering:
                     self.trial = None
@@ -886,6 +1082,9 @@ class Coordinator:
             or not self.danfoss_snapshot_matches(rows,latest,eid)):
             self.blocked("programme_ou_propriete_modifie_aucun_ecrasement")
             return
+        if not self.independent_local_allowed(latest,eid,now,order.get("isolated_from",())):
+            self.trial = None
+            outcome = None
         if recovering:
             self.mark(now,"reprise_restitution_danfoss_verifiee")
         self.dispatch(order,"returning",now,{eid:ctx(latest[eid])},trial_outcome=outcome)
@@ -903,7 +1102,8 @@ class Coordinator:
         order = trial.order
         row = rows.get(order["eid"],{})
         if (now>until or setpoint(row,order["eid"])!=order["before"]
-            or (order.get("slot_end") is not None and now>=order["slot_end"])):
+            or (order.get("slot_end") is not None and now>=order["slot_end"])
+            or not self.independent_local_allowed(rows,order["eid"],now,order.get("isolated_from",()))):
             self.post_return_trial = None
             return
         outcome, continuous = trial.evaluate(rows,self.last,now,self.decision.max_gap)
@@ -935,6 +1135,7 @@ class Coordinator:
         return self.reply()
 
     def _step(self,rows,clean,now,reread):
+        self.observe_incidents(rows,now,reread)
         phase=self.data["phase"];p=self.data.get("order")
         if phase=="attention":
             reason = self.data.get("reason")
@@ -948,6 +1149,8 @@ class Coordinator:
             } and confirmed_danfoss_session(self.data,now) is not None:
                 self.danfoss_return(rows,now,reread,recovering=True,
                                     allow_write=reason!=DANFOSS_EXTERNAL)
+            if self.data["phase"]=="attention" and valid_danfoss_incident_command(self.data):
+                self.quarantine_danfoss(now,self.last.get("dispatch_blocker") or self.data["reason"])
             return
         if phase in ("pending","returning"):
             wanted=p["want"] if phase=="pending" else p["before"]
@@ -969,6 +1172,8 @@ class Coordinator:
         if phase=="active":
             if p["eid"] in DANFOSS:
                 self.danfoss_return(rows,now,reread)
+                if self.data["phase"]=="active" and now>=p["end"] and self.last.get("dispatch_blocker"):
+                    self.quarantine_danfoss(now,self.last["dispatch_blocker"])
                 return
             present=[setpoint(rows.get(e,{}),e) for e in refs_for(p["eid"])]
             if all(v==p["before"] for v in present):
@@ -980,11 +1185,7 @@ class Coordinator:
                 self.mark(now,"changement_externe_ou_observation_invalide_aucun_ecrasement",phase="attention");return
             zone=p["zone"];eid=p["eid"]
             temp=n(a(fresh(rows,zone,now,ROOM_REPORT_AGE)).get("current_temperature"))
-            outcome=None
-            if self.trial is not None:
-                outcome, continuous=self.trial.evaluate(rows,self.last,now,self.decision.max_gap)
-                if not continuous:
-                    self.trial=None
+            outcome=self.evaluate_trial(rows,now)
             due=(now+self.return_lead>=p["end"] or not self.last.get("circuit")
                  or (p["goal"] is not None and temp is not None and temp>=p["goal"]-.05))
             if eid==DAY:
@@ -1016,6 +1217,9 @@ class Coordinator:
         p=self.last.get("order")
         if not p:
             return
+        if not self.independent_local_allowed(rows,p["eid"],now):
+            self.blocked("independance_essai_local_non_confirmee")
+            return
         if not self.resumed:
             self.blocked("attente_nouvelle_lecture_diematic")
             return
@@ -1030,6 +1234,9 @@ class Coordinator:
             return
         fresh_rows=reread()
         now=self.clock() if self.clock else now
+        if not self.independent_local_allowed(fresh_rows,p["eid"],now):
+            self.blocked("independance_essai_local_non_confirmee")
+            return
         latest=self.plan(fresh_rows,clean,now,record=False)
         new=latest["order"]
         if (new is None or (new["zone"],new["before"],new["want"],new["refs"])
@@ -1047,6 +1254,8 @@ class Coordinator:
         order={**new,"baseline":baseline}
         if new["eid"] in DANFOSS:
             order["slot_end"]=zones[new["zone"]]["end"]
+            if self.unresolved_incidents():
+                order["isolated_from"]=sorted(self.unresolved_incidents())
         self.dispatch(order,"pending",now,new["refs"])
 
 def legacy_journals_clear(base):

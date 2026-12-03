@@ -295,3 +295,47 @@ observation en mémoire peut continuer jusqu'à dix minutes si les
 conditions restent comparables. Ce suivi en lecture seule n'alimente
 pas l'apprentissage. Un redémarrage abandonne cette évaluation
 en mémoire et conserve le journal.
+
+## 0.2.4.2 — reprise Danfoss et quarantaine locale
+
+Recorder peut omettre `options` sur les sélecteurs et les capacités
+`hvac_modes`, `min_temp`, `max_temp` et `target_temp_step` sur Danfoss.
+Le rapprochement tolère ces absences précises. Une valeur enregistrée
+doit concorder avec la relecture. Les valeurs de consigne et de mode,
+la continuité des sélecteurs et les horodatages restent vérifiés.
+
+Le champ `decision.danfoss_history_blocker` dans
+`/api/status/house_control` détaille le prédicat qui a bloqué la reprise
+sans exposer de valeurs issues du journal ou de Recorder. Si le propriétaire
+a lui-même rétabli la consigne attendue, l'add-on peut clôturer la session
+après relecture, sans appel au service de chauffage ni effacement du journal.
+
+Une restitution dont l'attribution n'est pas établie est journalisée
+pour le thermostat concerné dans `session.danfoss_incidents`. Le pilote
+garde les données de l'intention et de son éventuel accusé. Une session
+0.2.4 ou 0.2.4.1 confirmée peut encore être restituée avec les preuves
+requises. Si elle passe en quarantaine, le pilote attend une consigne de
+planning vérifiée par relecture pour clôturer l'incident. Une commande
+incertaine n'est pas renvoyée et sa clôture attend aussi l'échéance.
+L'ouverture et la clôture figurent dans le journal courant. Le retour
+associé à un incident n'alimente pas l'apprentissage.
+
+Une quarantaine maintient l'exclusivité du pilote et bloque les nouvelles
+actions sur le circuit C et Ève. L'observation continue. Un seul autre
+essai Danfoss peut démarrer lorsque les lectures Diematic et Wilo sont
+exploitables et que chaque thermostat en quarantaine est en mode manuel,
+inactif du point de vue de la demande HA et réglé au plus à sa consigne
+initiale. Deux rapports frais distincts, espacés d'au moins cinq minutes,
+doivent confirmer cette situation. La preuve se reconstitue après chaque
+redémarrage et est vérifiée avant l'ordre. Si elle disparaît pendant
+l'essai, le pilote tente le retour de la dérogation qu'il peut encore
+attribuer et abandonne son évaluation. L'état de demande HA ne mesure
+pas une position de vanne ni un débit au radiateur.
+
+Pour la validation à Meylan après autorisation, installer avec le
+pilotage désarmé et vérifier le journal conservé. Lors du premier
+réarmement surveillé, suivre la relecture du retour ou le motif de
+quarantaine avant d'évaluer un autre essai. Si la preuve de restitution
+manque, conserver le journal et vérifier la cible dans Danfoss. Avant
+un retour à une version antérieure, désarmer tous les pilotes pour
+conserver l'exclusivité lorsque le journal contient un incident.
