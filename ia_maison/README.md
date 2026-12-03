@@ -339,3 +339,10 @@ quarantaine avant d'évaluer un autre essai. Si la preuve de restitution
 manque, conserver le journal et vérifier la cible dans Danfoss. Avant
 un retour à une version antérieure, désarmer tous les pilotes pour
 conserver l'exclusivité lorsque le journal contient un incident.
+
+## 0.2.4.3 — fraîcheur pendant la quarantaine
+
+Pour les thermostats en quarantaine, la vérification groupée du cache de
+Home Assistant utilise le seuil de 420 s exigé par la preuve d'isolement.
+Un rapport réellement plus ancien reste insuffisant. Les autres pièces
+conservent le seuil de 1 200 s et la vérification ne sollicite pas Danfoss.

@@ -79,13 +79,14 @@ def fresh(rows,eid,now,age=MAX_REPORT):
     return row if t is not None and -5 <= now-t <= age and row.get("state") not in (None,"unknown","unavailable") else {}
 
 
-def refresh_room_reports(raw, now, token, opener):
+def refresh_room_reports(raw, now, token, opener, *, quarantined=()):
     """Recover live HA State report times with one bounded, read-only render."""
     candidates={}
     for row in raw:
         eid=row.get("entity_id")
         if (eid in DANFOSS or eid in (EVE,LEAD,FOLLOWER)) and row.get("state") in ("auto","heat"):
-            if ctx(row) and stamp(row.get("last_updated")) is not None and not fresh({eid:row},eid,now,ROOM_REPORT_AGE):
+            age=MAX_REPORT if eid in quarantined else ROOM_REPORT_AGE
+            if ctx(row) and stamp(row.get("last_updated")) is not None and not fresh({eid:row},eid,now,age):
                 candidates[eid]=row
     if not candidates:
         return

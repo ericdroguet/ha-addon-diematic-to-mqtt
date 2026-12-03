@@ -202,6 +202,28 @@ class ReportFreshnessTest(unittest.TestCase):
         self.assertEqual(self.row["last_reported"],self.old)
         self.assertIn("climate.salon_tv",h.zone_data(self.rows,T)[0])
 
+    def test_quarantine_uses_live_report_at_stricter_age_only_for_affected_room(self):
+        self.old=iso(T-600)
+        self.row.update(state="heat",last_updated=self.old,last_reported=self.old)
+        self.row["attributes"]["hvac_action"]="idle"
+        self.report.update(state="heat",updated=self.old)
+        put(self.rows,h.DANFOSS[self.eid],"manual",T-1000)
+        self.rows["climate.salon_tv"].update(last_reported=self.old,last_updated=self.old)
+        self.refresh()
+        self.assertEqual(self.calls,[])
+        h.refresh_room_reports(list(self.rows.values()),T,"synthetic-token",self.opener,quarantined={self.eid})
+        self.assertEqual(len(self.calls),1)
+        self.assertNotIn("climate.salon_tv",json.loads(self.calls[0][0].data)["template"])
+        self.assertIsNotNone(h.isolated_manual_report(self.rows,self.eid,21.5,T-1200,T))
+
+    def test_core_report_older_than_quarantine_limit_cannot_confirm_isolation(self):
+        self.row.update(state="heat",last_updated=iso(T-1000),last_reported=iso(T-1000))
+        self.row["attributes"]["hvac_action"]="idle"
+        self.report.update(state="heat",updated=iso(T-1000),reported=iso(T-421))
+        put(self.rows,h.DANFOSS[self.eid],"manual",T-1000)
+        h.refresh_room_reports(list(self.rows.values()),T,"synthetic-token",self.opener,quarantined={self.eid})
+        self.assertEqual(len(self.calls),1)
+        self.assertIsNone(h.isolated_manual_report(self.rows,self.eid,21.5,T-1200,T))
 
 class CoordinatorTest(unittest.TestCase):
     def setUp(self):
@@ -787,7 +809,7 @@ class DashboardTest(unittest.TestCase):
             self.assertFalse(live["enabled"])
             with urlopen(root+"/",timeout=3) as res:body=res.read().decode()
             self.assertIn("Pilotage maison",body)
-            self.assertIn("0.2.4.2",body)
+            self.assertIn("0.2.4.3",body)
         finally:
             server.shutdown();server.server_close();t.join(3)
             with app.LOCK:app.STATUS.clear();app.STATUS.update(old)
