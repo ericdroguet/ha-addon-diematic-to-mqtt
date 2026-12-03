@@ -52,7 +52,7 @@ function render(s){
  put("houseState",hc.enabled?"Activé · "+(stage[hs.phase]||"initialisation"):"Non activé · aucune commande du pilote maison");
  const proposed=hd.proposed||hs.order;put("houseDecision",(houseLabels[hd.duty]||"")+(hd.reason?" : "+(why[hd.reason]||hd.reason):"")+(hd.dispatch_blocker?" · "+(why[hd.dispatch_blocker]||hd.dispatch_blocker.replaceAll("_"," ")):"")+(proposed?" · "+named(proposed.zone)+" "+temp(proposed.before)+" → "+temp(proposed.want):""));
  const incidents=Object.entries(hs.danfoss_incidents||{}).filter(([,incident])=>incident.resolved_at==null);
- const incidentText=incidents.map(([id,incident])=>named(id)+" · "+(incident.recorder_reason||incident.reason).replaceAll("_"," ")).join(" / ");
+ const incidentText=incidents.map(([id,incident])=>named(id)+" · "+(incident.recorder_reason||incident.confirmation_blocker||incident.reason).replaceAll("_"," ")).join(" / ");
  const houseLimits=[];
  if(hs.phase==="attention")houseLimits.push("Vérifier la consigne sur l’équipement · "+(hs.reason||"retour non confirmé"));
  if(incidentText)houseLimits.push("Danfoss en quarantaine · "+incidentText);
