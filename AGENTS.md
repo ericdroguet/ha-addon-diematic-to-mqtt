@@ -105,3 +105,7 @@ Critères de réception fonctionnelle : déficit de confort (degrés-heures, par
 **Une version ne réussit pas parce qu'elle passe davantage de tests ou enregistre davantage de données. Elle réussit lorsqu'elle prend une décision pertinente, sait l'appliquer et en vérifier les conséquences sans compromettre la sécurité ni le confort.** Ne pas forcer une commande inutile pour satisfaire un indicateur. Si une action justifiée est impossible, exposer la cause exacte et la correction nécessaire.
 
 Priorité immédiate pour la 2.3 : supprimer les blocages injustifiés, exploiter les travaux existants et rendre le moteur réellement décisionnel pour toute la maison. Aucun nouveau tableau de bord ou pilote exclusivement manuel comme substitut à cette mission.
+
+## 9. Coordination opérationnelle — 3 décembre 2026
+
+Lire [COORDINATION.md](COORDINATION.md) au début de chaque mission IA Maison. Organisation approuvée par le propriétaire : Codex est responsable unique de l'intégration du code de production ; Dot assure la R&D thermique et hydraulique sur branche indépendante ; ChatGPT assure coordination, diagnostic terrain et revue indépendante. Le propriétaire autorise toute mise en production. Codex poursuit la 0.2.4 sans version concurrente. Les Issues étant désactivées, utiliser le registre COORDINATION.md et les PR pour les missions et confirmations. Chaque agent doit confirmer personnellement son rôle et signaler ses blocages.
