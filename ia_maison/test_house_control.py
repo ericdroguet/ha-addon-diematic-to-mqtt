@@ -111,6 +111,20 @@ class DecisionTest(unittest.TestCase):
         with patch.object(h,"environment",return_value={"outside_30m":5,"ghi":30,"sun":15,"cloud":60}):
             p=d.run(r,{},T)["order"]
         self.assertEqual((p["eid"],p["want"]),(h.DAY,22.5))
+    def test_near_zero_flow_blocks_boost_in_a_cold_room(self):
+        r=snapshot()
+        cold(r,"climate.salon_tv")
+        r[h.FLOW]["state"]="0.08"
+        self.assertEqual(self.pick(r)["reason"],"circulation_hydraulique_quasi_nulle")
+        self.assertIsNone(self.pick(r)["order"])
+
+    def test_stale_room_measurement_still_blocks_action(self):
+        r=snapshot()
+        eid="climate.salon_tv"
+        cold(r,eid)
+        r[eid]["last_reported"]=iso(T-h.ROOM_REPORT_AGE-60)
+        self.assertIsNone(self.pick(r)["order"])
+
     def test_keeps_signed_delta(self):
         r=snapshot();r["sensor.shellyplusuni_c88a7beb1558_temperature"]["state"]="55"
         d=self.pick(r);self.assertEqual(d["hydraulic"]["delta"],-3.);self.assertLess(d["hydraulic"]["kw"],0.)
@@ -148,17 +162,53 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(self.c.reply()["session"]["events"][-1]["end_temp"],21.5)
         cold(self.r,"climate.salon_tv")
         self.assertEqual(self.tick(T+300),"idle");self.assertEqual(len(self.f.actions),2)
-    def test_escalates_once_when_local_response_is_insufficient(self):
+    def test_poor_response_changes_next_decision_and_survives_restart(self):
+        eid="climate.cuisine_2"
+        self.c.decision.history.extend(
+            (T-offset,{eid:(20.3,21.5)}) for offset in (480,360,240,120))
         self.start()
-        self.assertEqual(self.tick(T+540),"pending")
-        self.assertEqual(self.f.actions[-1],("climate.cuisine_2",23.,21.5))
-        self.f.apply(self.r,T+540)
-        self.assertEqual(self.tick(T+600),"active")
-        self.assertEqual(self.tick(T+660),"active")
-        self.assertEqual(len(self.f.actions),2)
-        self.r["climate.cuisine_2"]["attributes"]["current_temperature"]=21.5
-        self.assertEqual(self.tick(T+720),"returning")
-        self.assertEqual(self.f.actions[-1],("climate.cuisine_2",21.5,21.5))
+        for minute in range(3,20):
+            self.assertEqual(self.tick(T+minute*60),"active")
+        self.assertEqual(self.tick(T+20*60),"returning")
+        self.f.apply(self.r,T+20*60)
+        self.assertEqual(self.tick(T+21*60),"idle")
+        key=h.trial_key(eid,22.)
+        self.assertEqual(self.c.data["learning"][key]["result"],"defavorable")
+
+        self.c=h.Coordinator(self.path,self.f,True)
+        cold(self.r,"climate.salon_tv",20.4)
+        self.tick(T+70*60)
+        self.assertEqual(self.tick(T+71*60),"pending")
+        self.assertEqual(self.f.actions,[(eid,22.,21.5),(eid,21.5,21.5),
+                                         ("climate.salon_tv",22.,21.5)])
+
+    def test_interrupted_trial_does_not_teach_a_bad_response(self):
+        self.start()
+        self.c=h.Coordinator(self.path,self.f,True)
+        self.tick(T+20*60)
+        self.f.apply(self.r,T+20*60)
+        self.tick(T+21*60)
+        self.assertEqual(self.c.data.get("learning"),{})
+
+    def test_stable_policy_values_overcome_false_block_on_salon_tv(self):
+        self.r=snapshot()
+        eid="climate.salon_tv"
+        cold(self.r,eid,20.6)
+        for t in (T,T+60):
+            advance(self.r,t)
+            for e in (h.HOUSE_MODE,h.HOUSE_STATE,h.DANFOSS[eid]):
+                self.r[e].pop("last_reported",None)
+                self.r[e]["last_updated"]=iso(t-86400)
+            self.c.step(self.r,{},t)
+        self.assertEqual(self.f.actions,[(eid,22.,21.5)])
+
+    def test_failed_local_trial_can_be_reconsidered_after_weather_changes(self):
+        eid="climate.cuisine_2"
+        self.c.data["learning"]={h.trial_key(eid,22.):{
+            "result":"defavorable","at":T-3600,"outside":10.,"supply":52.,"goal":21.5}}
+        self.start()
+        self.assertEqual(self.f.actions,[(eid,22.,21.5)])
+
     def test_disablement_is_readonly(self):
         self.c.enabled=False;self.tick(T);self.tick(T+60);self.assertEqual(self.f.actions,[])
     def test_protects_manual_even_when_same_numeric_setting(self):
@@ -190,6 +240,48 @@ class CoordinatorTest(unittest.TestCase):
         self.assertTrue(h.legacy_journals_clear(base))
         p.write_text('{"schema":1,"current":{"phase":"manual_attention"},"history":[]}')
         self.assertFalse(h.legacy_journals_clear(base))
+    def begin_reduction(self):
+        self.r=snapshot()
+        self.c.decision.history.extend(
+            (T-offset,{e:(21.8,21.5) for e in h.DANFOSS}) for offset in (480,360,240,120))
+        weather=patch.object(h,"environment",return_value={
+            "outside_30m":5., "ghi":300., "sun":25., "cloud":20.})
+        weather.start()
+        self.addCleanup(weather.stop)
+        self.assertEqual(self.tick(T),"idle")
+        self.assertEqual(self.tick(T+60),"idle")
+        self.assertEqual(self.c.last["dispatch_blocker"],"attente_compteur_vie_wilo")
+        self.r[h.WILO+"compteur_vie_module"]["state"]="22001"
+        self.assertEqual(self.tick(T+120),"pending")
+        self.assertEqual(self.f.actions,[(h.DAY,22.5,23.)])
+        self.f.apply(self.r,T+120)
+        self.assertEqual(self.tick(T+180),"active")
+
+    def test_solar_reduction_delivers_cooler_water_and_preserves_comfort(self):
+        self.begin_reduction()
+        for minute in range(4,21):
+            self.r[h.PROOF]["attributes"]["zone_c_departure_temp"]-=.12
+            for eid in h.DANFOSS:
+                self.r[eid]["attributes"]["current_temperature"]-=.012
+            self.assertEqual(self.tick(T+minute*60),"active")
+        self.assertEqual(self.tick(T+21*60),"returning")
+        self.f.apply(self.r,T+21*60)
+        self.assertEqual(self.tick(T+22*60),"idle")
+        result=self.c.data["learning"][h.trial_key(h.DAY,22.5)]
+        self.assertEqual(result["result"],"marge_preservee")
+        self.assertLess(result["supply_change_c"],-1)
+        self.assertLessEqual(result["worst_gap_c"],0)
+
+    def test_reduction_restores_when_a_room_cools_but_waits_for_ecs(self):
+        self.begin_reduction()
+        cold(self.r,"climate.salon_tv",21.1)
+        self.r[h.PROOF]["attributes"]["hot_water_pump"]="on"
+        self.assertEqual(self.tick(T+240),"active")
+        self.assertEqual(self.f.actions,[(h.DAY,22.5,23.)])
+        self.r[h.PROOF]["attributes"]["hot_water_pump"]="off"
+        self.assertEqual(self.tick(T+300),"returning")
+        self.assertEqual(self.f.actions[-1],(h.DAY,23.,23.))
+
     def test_allowlist_rejects_wilo_ecs_and_arbitrary_ac(self):
         b=h.Backend("",opener=lambda *args: self.fail("unexpected I/O"))
         for e in ("climate.cuisine",h.FLOW,"climate.hot_water_climate"):
@@ -245,7 +337,7 @@ class DashboardTest(unittest.TestCase):
             self.assertFalse(live["enabled"])
             with urlopen(root+"/",timeout=3) as res:body=res.read().decode()
             self.assertIn("Pilotage maison",body)
-            self.assertIn("0.2.3",body)
+            self.assertIn("0.2.4",body)
         finally:
             server.shutdown();server.server_close();t.join(3)
             with app.LOCK:app.STATUS.clear();app.STATUS.update(old)

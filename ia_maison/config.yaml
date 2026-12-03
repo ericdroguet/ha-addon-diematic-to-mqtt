@@ -1,7 +1,7 @@
 name: "IA Maison - Meylan"
-version: "0.2.3"
+version: "0.2.4"
 slug: ia_maison
-description: "Arbitrage et commandes locales Danfoss, Ève et circuit C, sur activation"
+description: "Régulation de la maison avec apprentissage après commande"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
 arch:
   - aarch64

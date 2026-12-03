@@ -134,3 +134,58 @@ cycles courts. Jauge et stock estimé distingués, aucun recalage automatique.
 
 ## 0.2.0 Preview — consultation seule
 Journal accessible depuis le tableau de bord historique (lien en bas). Lecture du cache existant, profils et annotations déjà chargés, navigation dans les archives fermées. Pas de migration ni de commande. Le moteur de décision et le cockpit de recherche G restent hors production. Aucune économie attribuée. Même slug, mêmes options et rétention. Retour possible par restauration de la sauvegarde ciblée de l'application.
+
+## 0.2.4 — régulation et apprentissage après commande
+
+Base `b4aca6c` (0.2.3 de Dot). L'option existante `house_control_enabled`
+active la même boucle locale. Le journal de la 0.2.3 et les profils sous
+`/data/observation` restent compatibles.
+
+- **Disponibilité.** Le mode maison, la présence et les sélecteurs Danfoss
+  sont des états de politique relus dans le cache Home Assistant, qui
+  peuvent rester stables plusieurs jours. Une valeur indisponible ou un
+  programme incompatible produit un motif précis. Les mesures de
+  température des thermostats restent bornées à 20 minutes. Diematic
+  conserve son horodatage de lecture physique et ses garde-fous ECS,
+  circulation et température. Une commande centrale exige aussi que le
+  compteur de vie Wilo ait progressé récemment.
+- **Confort.** Pour une pièce en demande, la trajectoire observée à
+  objectif constant sert à estimer le déficit restant à 30 minutes. Une
+  pièce seule en déficit avec de l'eau chaude entraîne un essai local
+  borné à +0,5 °C sur sa consigne, sans hausse centrale. En cas de déficit
+  partagé avec un départ bas, les règles centrales de la 0.2.3 restent
+  applicables. Chaque ouverture d'essai est recalculée sur une nouvelle
+  lecture avant l'envoi.
+- **Réponse et apprentissage.** Sur un essai continu et une commande
+  attribuée dans HA, le coordinateur rapproche l'écart de confort, la
+  trajectoire antérieure, le départ et le fioul estimé. Il conserve le
+  résultat après confirmation du retour. Une réponse défavorable reporte
+  le même essai jusqu'à trois heures sous conditions comparables de
+  température extérieure, départ, soleil et consigne. Une autre pièce
+  éligible peut être traitée pendant ce délai. Un trou, un redémarrage
+  pendant l'essai ou un changement de contexte rend la mesure non
+  concluante. Aucun palier supplémentaire après huit minutes. La
+  comparaison de trajectoires reste indicative.
+- **Optimisation.** Quand l'ensemble des pièces surveillées présente
+  une marge et que la météo est favorable, l'essai à 22,5 °C sur la
+  consigne virtuelle de jour est conservé. Une perte de confort ou
+  de visibilité sur une pièce surveillée déclenche le retour, qui attend
+  une preuve Diematic de fin d'ECS. L'écart de départ et le fioul
+  estimé sont enregistrés pour l'évaluation, sans attribution causale
+  d'une économie.
+- **Conservation.** Le programme cesse d'ajouter aux archives si l'espace
+  réservé ou le quota est atteint. Les archives présentes sont conservées.
+  `retention_days` reste accepté dans les options historiques.
+
+**Vérification terrain.** Dans l'interface existante, contrôler successivement
+la décision, la confirmation HA, le retour de consigne et la réponse thermique
+mesurée. Le rejeu partiel en lecture seule du Salon TV à 20,7 °C pour 21,5 °C,
+départ à 60,1 °C et température ambiante stagnante, propose une correction
+locale à 22 °C. Cet épisode rejoué n'envoie aucune commande. La preuve
+d'attribution Home Assistant et l'efficacité thermique restent à vérifier
+sur des essais réels. Le Wilo reste en lecture seule et les sécurités du
+brûleur restent sous la responsabilité de la régulation native.
+
+Si le pilote est arrêté pendant une dérogation active, la restauration
+automatique ne peut pas se faire pendant l'arrêt. Vérifier la consigne sur
+l'équipement et le journal avant de remettre un autre régulateur en service.

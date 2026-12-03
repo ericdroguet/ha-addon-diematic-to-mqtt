@@ -207,17 +207,7 @@ def atomic_json(path, data):
     finally:
         os.close(fd)
 
-def prune(root, days, max_bytes, now):
-    files = sorted(root.glob("obs-*.jsonl.gz"), key=lambda p: p.stat().st_mtime)
-    total = sum(p.stat().st_size for p in files)
-    for p in files:
-        st = p.stat()
-        if st.st_mtime < now - days * 86400 or total > max_bytes:
-            total -= st.st_size
-            p.unlink()
-    return total
-
-def archive(root, row, now):
+def archive(root, row, now, remaining_bytes=None):
     if shutil.disk_usage(root).free < 5 * 1024**3:
         raise OSError("reserve disque de 5 Gio atteinte")
     hour = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y%m%d-%H")
@@ -225,6 +215,8 @@ def archive(root, row, now):
     # Each sample is a standalone gzip member with CRC; never append to a prior boot.
     payload = json.dumps(row, allow_nan=False, separators=(",", ":")).encode() + b"\n"
     blob = gzip.compress(payload, compresslevel=3)
+    if remaining_bytes is not None and len(blob)>remaining_bytes:
+        return 0
     with path.open("ab") as f:
         f.write(blob)
         f.flush()
@@ -1936,7 +1928,8 @@ def main():
     DATA.mkdir(parents=True, exist_ok=True)
     house_enabled=options.get("house_control_enabled") is True
     house=Coordinator(DATA/"house_control.json",HouseBackend(os.environ.get("SUPERVISOR_TOKEN","")),
-                       enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA))
+                       enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA),
+                       poll_seconds=interval,clock=time.time)
     house.seed(DATA,time.time())
     house_exclusive=house_enabled or house.data["phase"]!="idle"
     if options.get("supervised_pilot_enabled") is True and not house_exclusive:
@@ -2027,7 +2020,6 @@ def main():
         if saved.get("schema")==1:inertia_live=inertia.Inertia(saved.get("rooms",{}))
     except (OSError,ValueError,TypeError):pass
     last_long_save=0
-    last_prune = 0
     last_save = 0
     last_shadow_save = 0
     last_solar_save = 0
@@ -2040,6 +2032,7 @@ def main():
         try:
             raw = read_states()
             if stopping.is_set():break
+            now = time.time()
             rows = clean(raw,now)
             if not rows:
                 raise ValueError("no usable entity records")
@@ -2050,12 +2043,16 @@ def main():
                               control=house.enabled or active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
             except Exception as exc:
                 LOG.warning("Pilotage maison: %s",type(exc).__name__)
-            if now-last_prune >= 3600:
-                prune(DATA,days,max_bytes,now)
-                last_prune=now
             with KNOWLEDGE_LOCK:
                 CATALOG=make_catalog(rows)
-            size=archive(DATA,{"schema":1,"ts":now,"boot":BOOT,"entities":rows},now)
+            storage=sum(p.stat().st_size for p in DATA.glob("obs-*.jsonl.gz"))
+            size=0
+            if storage<max_bytes:
+                try:
+                    size=archive(DATA,{"schema":1,"ts":now,"boot":BOOT,"entities":rows},now,
+                                 remaining_bytes=max_bytes-storage)
+                except OSError as exc:
+                    LOG.warning("Archivage suspendu: %s",exc)
             try:
                 changed=journal.observe(now,rows)
                 if changed:
@@ -2236,7 +2233,7 @@ def main():
                           entities=len(rows), quality=q, room_predictions=preds, snapshot_bytes=size,
                           boot=BOOT, consecutive=consecutive, last_error=None,
                           session_samples=total_cycles, session_failures=failures,
-                          storage_bytes=sum(p.stat().st_size for p in DATA.glob("obs-*.jsonl.gz")),
+                          storage_bytes=storage+size,
                           storage_limit_bytes=max_bytes, retention_days=days, poll_seconds=interval,
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),

@@ -12,6 +12,7 @@ import tempfile
 import time
 from urllib import request
 from zoneinfo import ZoneInfo
+from hydraulic import fuel_delta
 from supervised_transport import SupervisedTransport, _safe_opener
 
 PARIS = ZoneInfo("Europe/Paris")
@@ -35,7 +36,10 @@ WILO = "sensor.wilo_circuit_c_"
 ROOT = "http://supervisor/core/api"
 KEYS = frozenset((*DANFOSS, LEAD, DAY))
 BOOST_MINUTES, COOLDOWN_MINUTES = 20, 45
+ROOM_REPORT_AGE = 20 * 60
 MAX_REPORT = 420
+MIN_TRIAL_S = 14 * 60
+RETRY_AFTER_POOR_S = 3 * 3600
 
 def n(v):
     try:
@@ -64,7 +68,7 @@ def ctx(row):
 
 def fresh(rows,eid,now,age=MAX_REPORT):
     row=rows.get(eid,{})
-    t=stamp(row.get("last_reported"))
+    t=stamp(row.get("last_reported") or row.get("last_updated"))
     return row if t is not None and -5 <= now-t <= age and row.get("state") not in (None,"unknown","unavailable") else {}
 
 def setpoint(row,eid):
@@ -92,15 +96,17 @@ def window(schedule,now):
 def zone_data(rows,now):
     result={}; rejected={"climate.chambre_valeric":"ancien_thermostat_remplace_par_eve_a_ne_pas_commander"}
     for eid,mode in DANFOSS.items():
-        r=fresh(rows,eid,now); attr=a(r)
+        r=fresh(rows,eid,now,ROOM_REPORT_AGE); attr=a(r)
         # Registry anchored to known radiators; detect replacement/missing mode, never treat a split as a radiator.
         expected=n(attr.get("at_home_setpoint")); current=n(attr.get("current_temperature"))
         end=window(attr.get("schedule"),now)
         if state(rows,mode)=="manual" or r.get("state")=="heat":
             rejected[eid]="manuel_preserve";continue
         if not (r.get("state")=="auto" and attr.get("room_state")=="Normal"
-                and fresh(rows,mode,now).get("state")=="schedule" and ctx(r)):
-            rejected[eid]="mode_ou_mesure_non_confirme";continue
+                and state(rows,mode)=="schedule" and ctx(r)):
+            rejected[eid]=("mode_programme_piece_non_confirme" if state(rows,mode)!="schedule"
+                           else "thermostat_auto_ou_mesure_non_confirme")
+            continue
         if end is None or expected is None or not 16<=expected<=23:
             rejected[eid]="hors_confort_programme";continue
         if setpoint(r,eid)!=expected:
@@ -109,7 +115,8 @@ def zone_data(rows,now):
             rejected[eid]="temperature_non_confirmee";continue
         result[eid]={"kind":"Danfoss","eid":eid,"t":current,"target":expected,"end":end,
                      "action":attr.get("hvac_action"),"refs":{eid:ctx(r)}}
-    group=fresh(rows,EVE,now);lead=fresh(rows,LEAD,now);follower=fresh(rows,FOLLOWER,now)
+    group=fresh(rows,EVE,now,ROOM_REPORT_AGE)
+    lead=fresh(rows,LEAD,now,ROOM_REPORT_AGE);follower=fresh(rows,FOLLOWER,now,ROOM_REPORT_AGE)
     transition=stamp(a(rows.get(EVE_PLAN,{})).get("next_event"))
     target=setpoint(group,EVE); temp=n(a(group).get("current_temperature"))
     if (group.get("state")==lead.get("state")==follower.get("state")=="heat"
@@ -144,7 +151,8 @@ def wilo_data(rows,now):
             "static_diagnostics":"derniers_etats_disponibles_avec_heartbeat" if valid else "non_confirmes"}
 
 def modbus_proof(rows,now):
-    r=fresh(rows,PROOF,now,180); p=a(r)
+    r=rows.get(PROOF,{}); p=a(r)
+    # The producer's read timestamp is the proof, independently of HA's serialization.
     ts=n(r.get("state"))
     if ts is None or ts!=n(p.get("read_at")) or not -5<=now-ts<=150:return None,None
     return ts,p
@@ -159,8 +167,14 @@ def plumbing(rows,now):
     if outside is None or outside<0:return None,"gel_ou_meteo_non_confirmee"
     return {"supply":supply,"outside":outside,"stamp":ts},"ok"
 
-def mode_is_home(rows,now):
-    return (fresh(rows,HOUSE_MODE,now).get("state"),fresh(rows,HOUSE_STATE,now).get("state"))==("schedule","at_home")
+def home_blocker(rows):
+    # These are policy selectors in the current HA snapshot. Their values can
+    # remain unchanged for days; telemetry uses separate deadlines.
+    if state(rows,HOUSE_MODE) != "schedule":
+        return "mode_maison_hors_programme" if state(rows,HOUSE_MODE) not in (None,"unknown","unavailable") else "mode_maison_indisponible"
+    if state(rows,HOUSE_STATE) != "at_home":
+        return "maison_hors_presence" if state(rows,HOUSE_STATE) not in (None,"unknown","unavailable") else "presence_maison_indisponible"
+    return None
 
 def environment(clean,now):
     import inertia,thermal
@@ -170,8 +184,9 @@ def environment(clean,now):
             "sun":s.get("elevation"),"cloud":s.get("cloud_coverage")}
 
 class Decision:
-    def __init__(self):
+    def __init__(self, poll_seconds=60):
         self.history=collections.deque(maxlen=150)
+        self.max_gap=max(180,poll_seconds+30)
     def seed(self,root,now):
         points={}
         for path in sorted(Path(root).glob("obs-*.jsonl.gz"))[-3:]:
@@ -183,44 +198,70 @@ class Decision:
                         values={}
                         for e in (*DANFOSS,EVE):
                             r=j.get("entities",{}).get(e,{})
-                            if r.get("q")!="ok" or n(r.get("age")) is None or not -5<=n(r["age"])<=MAX_REPORT:continue
+                            if r.get("q")!="ok" or n(r.get("age")) is None or not -5<=n(r["age"])<=ROOM_REPORT_AGE:continue
                             ar=r.get("a",{});temp=n(ar.get("current_temperature"));goal=n(ar.get("temperature"))
                             if None not in (temp,goal) and 10<=temp<=31 and 16<=goal<=23:values[e]=(temp,goal)
                         points[t]=values
             except (OSError,ValueError,KeyError,AttributeError,TypeError):continue
         self.history.extend(sorted(points.items())[-150:])
-    def recent(self,e,z,now):
-        points=[(t,x[e][0]) for t,x in self.history if t>=now-1500 and e in x and x[e][1]==z["target"]]
-        if not points or now-points[-1][0]>180:return None
-        tail=[points[-1]]
-        for x in reversed(points[:-1]):
-            if tail[-1][0]-x[0]>180:break
-            tail.append(x)
-        if len(tail)<3 or tail[0][0]-tail[-1][0]<240:return None
-        return (tail[0][1]-tail[-1][1])*min(3,1800/(tail[0][0]-tail[-1][0]))
-    def run(self,rows,clean,now):
-        zones,skipped=zone_data(rows,now);hyd=wilo_data(rows,now);wx=environment(clean,now)
-        p,reason=plumbing(rows,now)
-        report={"zones":zones,"excluded":skipped,"hydraulic":hyd,"weather":wx,"duty":"aucune",
-                "reason":reason,"order":None}
-        if not mode_is_home(rows,now):report["reason"]="mode_maison_non_confirme";return report
-        if p is None:return report
-        report["circuit"]=p
+    def recent(self, eid, zone, now):
+        then = now
+        for stamp, readings in reversed(self.history):
+            if not 0 <= then-stamp <= self.max_gap or now-stamp > 1500:
+                break
+            sample = readings.get(eid)
+            if sample is None or sample[1] != zone["target"]:
+                break
+            if now - stamp >= 360:
+                return (zone["t"] - sample[0]) * 1800 / (now - stamp)
+            then = stamp
+        return None
+
+    def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True):
+        zones, skipped = zone_data(rows, now)
+        hyd, wx = wilo_data(rows, now), environment(clean, now)
+        p, reason = plumbing(rows, now)
+        report = {"zones":zones,"excluded":skipped,"hydraulic":hyd,"weather":wx,
+                  "duty":"aucune","reason":reason,"order":None}
+        blocker = home_blocker(rows)
+        if blocker or p is None:
+            if blocker:
+                report["reason"] = blocker
+            if record:
+                self.history.clear()
+            return report
+        report["circuit"] = p
         for e,z in zones.items():
             z["gap"]=round(z["target"]-z["t"],2)
             v=self.recent(e,z,now)
             z["slope_30m"]=round(v,2) if v is not None else None
-        snapshot={e:(z["t"],z["target"]) for e,z in zones.items()}
-        if not self.history or now>self.history[-1][0]:self.history.append((now,snapshot))
+        if record and (not self.history or now>self.history[-1][0]):
+            self.history.append((now,{e:(z["t"],z["target"]) for e,z in zones.items()}))
         cold=[(e,z) for e,z in zones.items() if z["gap"]>=.45]
         deficit=[(e,z) for e,z in cold if z["action"]=="heating" and z["end"]>now+5*60
-                 and ((z["slope_30m"] is not None and z["slope_30m"]<.30) or z["gap"]>=.9)]
-        # Avoid starting against a demonstrably rising room; real deficit gets priority over sun forecasts.
-        deficit=[(e,z) for e,z in deficit if z["slope_30m"] is None or z["slope_30m"]<max(.35,z["gap"])]
+                 and (z["gap"]>=.9 if z["slope_30m"] is None
+                      else z["gap"]-max(0,z["slope_30m"])>=.35)]
+        deferred = {}
+
+        def available(zone, target, goal):
+            if now - float((cooldown or {}).get(zone, float("-inf"))) < COOLDOWN_MINUTES * 60:
+                deferred[zone] = "delai_entre_commandes"
+                return False
+            last = (learning or {}).get(trial_key(zone, target))
+            if comparable_failure(last, p, goal, wx, now):
+                deferred[zone] = "essai_precedent_defavorable"
+                return False
+            return True
+
         low_flow=hyd["valid"] and hyd["flow"]<1.3 and hyd["delta"]>=5
+        if cold and hyd["valid"] and hyd["flow"]<=.15:
+            report.update(duty="Wilo",reason="circulation_hydraulique_quasi_nulle")
+            return report
         local_trial=bool(deficit and p["supply"]>=43 and (len(cold)<=2 or not low_flow))
-        if local_trial:
-            e,z=max(deficit,key=lambda q:(q[1]["gap"],q[0]))
+        eligible = [(e,z) for e,z in deficit
+                    if available(e,min(24,round(z["target"]+.5,1)),z["target"])]
+        if local_trial and eligible:
+            e,z=max(eligible,key=lambda q:(q[1]["gap"],q[0]))
             target=min(24,round(z["target"]+.5,1))
             report.update(duty=z["kind"],reason="deficit_local_eau_disponible",
                           order={"zone":e,"eid":z["eid"],"before":z["target"],"want":target,
@@ -244,16 +285,29 @@ class Decision:
             if sum(z["slope_30m"] is not None and z["slope_30m"]<.1 for z in cold_present)>=3:
                 target_c=23.5
         # Watch unavailable and scheduled zones, not just the warm subset. Manual zones aren't overwritten.
-        coverage=not any(v=="mode_ou_mesure_non_confirme" for v in skipped.values())
-        if (c_mode and hyd["valid"] and hyd["flow"]>=1.3 and len(zones)>=5 and coverage and not cold
-            and all(z["gap"]<=-.2 and z["slope_30m"] is not None and z["gap"]-z["slope_30m"]<=0 for z in zones.values())
+        coverage=not any(v in {"mode_programme_piece_non_confirme", "thermostat_auto_ou_mesure_non_confirme"}
+                         for v in skipped.values())
+        manual_cold = False
+        for eid,reason in skipped.items():
+            if reason!="manuel_preserve":
+                continue
+            row=fresh(rows,eid,now,ROOM_REPORT_AGE)
+            target, temp = setpoint(row,eid), n(a(row).get("current_temperature"))
+            if None in (target,temp) or target-temp>.25:
+                manual_cold = True
+                break
+        if (c_mode and hyd["valid"] and hyd["flow"]>=1.3 and len(zones)>=5 and coverage and not cold and not manual_cold
+            and all(z["end"]>now+BOOST_MINUTES*60 and z["gap"]<=-.2 and z["slope_30m"] is not None and z["gap"]-z["slope_30m"]<=0 for z in zones.values())
             and outside_fc is not None and (outside_fc>=p["outside"]-.5 or sun_likely)):
             target_c=22.5
-        if target_c is not None:
+        if target_c is not None and available(DAY,target_c,None):
             report.update(duty="Circuit C",reason="besoin_commun_depart_bas" if target_c>23 else "marge_confort_et_meteo",
                       order={"zone":DAY,"eid":DAY,"before":23.,"want":target_c,"refs":{DAY:ctx(rows[DAY])},
                              "end":min(now+BOOST_MINUTES*60,dt.datetime.fromtimestamp(now,PARIS).replace(hour=20,minute=0,second=0,microsecond=0).timestamp()),"goal":None})
-        else:report["reason"]="pas_d_action_justifiee"
+        elif deferred:
+            report.update(reason="essai_differe", deferred=deferred)
+        else:
+            report["reason"]="pas_d_action_justifiee"
         return report
 
 class Backend:
@@ -285,30 +339,40 @@ class Backend:
 def refs_for(eid):
     return {LEAD,FOLLOWER} if eid==LEAD else {eid}
 
-def ownership(rows,p,now,which,target):
+def ownership(rows,p,which,target):
     refs=p.get(which)
     if not isinstance(refs,dict) or set(refs)!=refs_for(p["eid"]):return False
     for e,ident in refs.items():
-        r=rows.get(e,{}) if e==DAY else fresh(rows,e,now)
-        if not ident or ctx(r)!=ident or setpoint(r,e)!=target:return False
+        r=rows.get(e,{})
+        if r.get("state") in (None,"unknown","unavailable") or not ident or ctx(r)!=ident or setpoint(r,e)!=target:return False
     return True
 
 def same_policy(rows,p,now):
-    if not mode_is_home(rows,now):return False
+    if home_blocker(rows):return False
     e=p["eid"]
     if e==DAY:
-        return state(rows,"select.zone_c_mode")=="AUTO" and 8<=dt.datetime.fromtimestamp(now,PARIS).hour<20
+        # AUTO and exact ownership still permit restoring our own day setpoint
+        # after the daytime window closes. Decision.run limits new excursions.
+        return state(rows,"select.zone_c_mode")=="AUTO"
     if e==LEAD:
         return (state(rows,EVE_PLAN)=="off" and state(rows,EVE_AUTOMATION)=="on" and
                 state(rows,EVE_ABSENT)=="off" and n(state(rows,EVE_COMFORT))==p["before"] and
                 all(state(rows,id)=="heat" for id in (LEAD,FOLLOWER)))
-    r=fresh(rows,e,now); attr=a(r)
+    r=rows.get(e,{}); attr=a(r)
     return (r.get("state")=="auto" and attr.get("room_state")=="Normal" and
-            fresh(rows,DANFOSS[e],now).get("state")=="schedule" and
+            state(rows,DANFOSS[e])=="schedule" and
             n(attr.get("at_home_setpoint"))==p["before"] and window(attr.get("schedule"),now) is not None)
 
 def validated_record(s):
     if not isinstance(s,dict) or s.get("schema")!=1 or s.get("phase") not in {"idle","pending","active","returning","attention"}:
+        return False
+    for key in ("cooldown","learning"):
+        if key in s and not isinstance(s[key],dict):
+            return False
+    if any(n(t) is None for t in s.get("cooldown",{}).values()):
+        return False
+    if any(not isinstance(result,dict) or n(result.get("at")) is None
+           for result in s.get("learning",{}).values()):
         return False
     if s["phase"] in {"idle","attention"}:return True
     p=s.get("order")
@@ -324,12 +388,104 @@ def validated_record(s):
             return False
     return s["phase"]!="active" or s.get("owned") is not None
 
+
+def trial_key(zone, target):
+    return f"{zone}:{target:.1f}"
+
+
+def comparable_failure(result, circuit, goal, weather, now):
+    if not isinstance(result, dict) or result.get("result") != "defavorable":
+        return False
+    at, outside, supply = (n(result.get(key)) for key in ("at","outside","supply"))
+    return (None not in (at,outside,supply) and 0 <= now-at < RETRY_AFTER_POOR_S
+            and result.get("goal") == goal and result.get("sunlight","inconnu") == sunlight(weather)
+            and abs(circuit["outside"]-outside) <= 3 and abs(circuit["supply"]-supply) <= 5)
+
+
+class Trial:
+    """Compare a confirmed excursion with its pre-command room trajectories."""
+    def __init__(self, order, report, rows, now):
+        self.order = order
+        self.started = self.last = now
+        self.circuit = report["circuit"]
+        self.sunlight = sunlight(report["weather"])
+        self.fuel = fuel_state(rows,now)
+        self.baseline = order["baseline"]
+
+    def evaluate(self, rows, report, now, max_gap):
+        order = self.order
+        circuit = report.get("circuit")
+        if (circuit is None or not 0 < now-self.last <= max_gap
+            or abs(circuit["outside"]-self.circuit["outside"]) > 2
+            or sunlight(report["weather"]) != self.sunlight or not same_policy(rows,order,now)):
+            return None, False
+        elapsed = now-self.started
+        local = order["eid"] != DAY
+        reduction = not local and order["want"] < order["before"]
+        deficits, residuals = [], []
+        for eid, initial in self.baseline.items():
+            row = fresh(rows,eid,now,ROOM_REPORT_AGE)
+            r = a(row)
+            t = n(r.get("current_temperature"))
+            if t is None or not 10 <= t <= 31:
+                return None, False
+            if not local and report["zones"].get(eid,{}).get("target") != initial["goal"]:
+                return None, False
+            deficits.append(initial["goal"]-t)
+            trend = initial["trend"]
+            if trend is not None:
+                residuals.append(t-initial["temperature"]-max(-1,min(1,trend))*elapsed/1800)
+        self.last = now
+        worst = max(deficits)
+        response = sum(residuals)/len(residuals) if residuals else None
+        if reduction:
+            if worst > .30:
+                outcome = "defavorable"
+            elif elapsed >= MIN_TRIAL_S:
+                outcome = "marge_preservee"
+            else:
+                return None, True
+        elif elapsed >= MIN_TRIAL_S or (local and worst <= .05 and elapsed >= 300):
+            if worst <= .05 or response is not None and response >= .15:
+                outcome = "amelioration_observee"
+            elif elapsed >= MIN_TRIAL_S and worst > .35 and response is not None and response < .10:
+                outcome = "defavorable"
+            else:
+                outcome = "indetermine"
+        else:
+            return None, True
+        return {"result":outcome,"at":now,"goal":order["goal"],"outside":self.circuit["outside"],
+                "supply":self.circuit["supply"],"sunlight":self.sunlight,"seconds":elapsed,
+                "supply_change_c":round(circuit["supply"]-self.circuit["supply"],2),
+                "worst_gap_c":round(worst,2),
+                "difference_vs_trend_c":round(response,2) if response is not None else None,
+                "fuel_delta_l":fuel_delta(self.fuel,fuel_state(rows,now),elapsed)}, True
+
+
+def sunlight(weather):
+    elevation, ghi = n(weather.get("sun")), n(weather.get("ghi"))
+    if elevation is not None and elevation <= 0:
+        return "nuit"
+    if None in (elevation,ghi):
+        return "inconnu"
+    return "ensoleille" if ghi >= 180 else "faible"
+
+
+def fuel_state(rows, now):
+    value=n(fresh(rows,"sensor.fioul_suivi_fin_total",now,600).get("state"))
+    return value if value is not None and 0<=value<=1e9 else None
+
 class Coordinator:
     """Persist before I/O, never replay a pending write. Compare HA contexts, not just values."""
-    def __init__(self,path,backend,enabled=False,legacy_clear=None):
+    def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None):
         self.path=Path(path);self.backend=backend;self.enabled=enabled is True
         self.legacy_clear=legacy_clear or (lambda:True)
-        self.decision=Decision();self.last={};self.error=None;self.proof=None;self.resumed=False
+        self.decision=Decision(poll_seconds);self.last={};self.error=None;self.proof=None;self.resumed=False
+        self.clock=clock
+        self.return_lead=max(60,poll_seconds)
+        self.trial=None
+        self.wilo_life=None
+        self.wilo_advanced_at=None
         try:
             self.data=json.loads(self.path.read_text())
             if not validated_record(self.data):raise ValueError()
@@ -352,7 +508,11 @@ class Coordinator:
     def mark(self,now,reason,**vals):
         events=list(self.data.get("events",[]))[-39:]
         order=vals.get("order") or self.data.get("order") or {}
-        events.append({"at":now,"event":reason,"zone":order.get("zone"),"before":order.get("before"),"want":order.get("want"),"start_temp":order.get("start_temp"),"end_temp":vals.get("end_temp")})
+        event={"at":now,"event":reason,"zone":order.get("zone"),"before":order.get("before"),
+               "want":order.get("want"),"start_temp":order.get("start_temp"),"end_temp":vals.get("end_temp")}
+        if vals.get("last_evaluation"):
+            event["evaluation"]=vals["last_evaluation"]["result"]
+        events.append(event)
         self.store(reason=reason,events=events,**vals)
     def reply(self):
         # No HA command context IDs are exposed on the dashboard.
@@ -366,30 +526,56 @@ class Coordinator:
                 "capabilities":{"Danfoss":"commande","Ève":"commande_zone","Circuit C":"commande_jour",
                                 "Wilo":"mesure_et_orientation_pas_de_service_volatil","ECS":"lecture"}}
     def complete(self,p,now,reason,rows):
-        old=dict(self.data.get("cooldown",{}));old[p["zone"]]=now
-        self.mark(now,reason,phase="idle",order=None,owned=None,receipt=None,cooldown=old,last_completed=now,end_temp=n(a(rows.get(p["zone"],{})).get("current_temperature")))
+        cooldown=dict(self.data.get("cooldown",{}));cooldown[p["zone"]]=now
+        learning=dict(self.data.get("learning",{}))
+        outcome=self.data.get("trial_outcome") if reason=="retour_confirme_dans_ha" else None
+        if outcome:
+            key=trial_key(p["zone"],p["want"])
+            learning[key]={**outcome,"zone":p["zone"],"setting":p["want"]}
+            learning=dict(sorted(learning.items(),key=lambda item:n(item[1]["at"]))[-64:])
+        self.trial=None
+        self.mark(now,reason,phase="idle",order=None,owned=None,receipt=None,cooldown=cooldown,
+                  last_completed=now,end_temp=n(a(rows.get(p["zone"],{})).get("current_temperature")),
+                  trial_outcome=None,learning=learning,last_evaluation=outcome)
+
+    def plan(self,rows,clean,now,*,record=True):
+        return self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),record=record)
+
+    def blocked(self,reason):
+        self.last["dispatch_blocker"]=reason
+
     def step(self,rows,clean,now,reread=None):
-        self.last=self.decision.run(rows,clean,now)
+        self.last=self.plan(rows,clean,now)
         if not self.enabled:return self.reply()
         try:
+            self.error=None
             proof,_=modbus_proof(rows,now)
             if proof is None:self.proof=None;self.resumed=False
             elif self.proof is None:self.proof=proof
             elif proof>self.proof:self.resumed=True;self.proof=proof
             elif proof<self.proof:self.resumed=False;self.proof=proof
-            self._step(rows,now,reread or (lambda:rows))
+            life=self.last["hydraulic"]["life"]
+            if life is None or self.wilo_life is None or life < self.wilo_life:
+                self.wilo_advanced_at=None
+            elif life > self.wilo_life:
+                self.wilo_advanced_at=now
+            self.wilo_life=life
+            self._step(rows,clean,now,reread or (lambda:rows))
         except Exception as e:
             self.error=type(e).__name__
         return self.reply()
-    def _step(self,rows,now,reread):
+
+    def _step(self,rows,clean,now,reread):
         phase=self.data["phase"];p=self.data.get("order")
         if phase=="attention":return
         if phase in ("pending","returning"):
             wanted=p["want"] if phase=="pending" else p["before"]
             rece=self.data.get("receipt")
-            if rece and ownership(rows,{**p,"received":rece},now,"received",wanted):
+            if rece and ownership(rows,{**p,"received":rece},"received",wanted):
                 if phase=="pending":
                     self.mark(now,"commande_confirmee_dans_ha",phase="active",owned=rece)
+                    if self.last.get("circuit") and p.get("baseline"):
+                        self.trial=Trial(p,self.last,rows,now)
                 else:self.complete(p,now,"retour_confirme_dans_ha",rows)
             elif now-self.data["sent_at"]>130:
                 self.mark(now,"commande_ou_retour_non_attribuable_verifier_manuellement",phase="attention")
@@ -401,59 +587,78 @@ class Coordinator:
             if any(v is None for v in present):
                 if now>=p["end"]:self.mark(now,"retour_impossible_etat_indisponible",phase="attention")
                 return
-            if not ownership(rows,{**p,"owns":self.data["owned"]},now,"owns",p["want"]):
+            if not ownership(rows,{**p,"owns":self.data["owned"]},"owns",p["want"]):
                 self.mark(now,"changement_externe_ou_observation_invalide_aucun_ecrasement",phase="attention");return
             zone=p["zone"];eid=p["eid"]
-            r=rows.get(zone,{})
-            temp=n(a(r).get("current_temperature"))
-            due=(now+60>=p["end"] or not self.last.get("circuit")
+            temp=n(a(fresh(rows,zone,now,ROOM_REPORT_AGE)).get("current_temperature"))
+            outcome=None
+            if self.trial is not None:
+                outcome, continuous=self.trial.evaluate(rows,self.last,now,self.decision.max_gap)
+                if not continuous:
+                    self.trial=None
+            due=(now+self.return_lead>=p["end"] or not self.last.get("circuit")
                  or (p["goal"] is not None and temp is not None and temp>=p["goal"]-.05))
             if eid==DAY:
                 # Restore promptly on comfort loss, heat priorities or changed evidence.
                 # A non-base target itself prevents a fresh proposal; don't test that proposal for continued ownership.
-                due=due or (p["want"]<23 and any(z.get("gap",0)>.3 for z in self.last.get("zones",{}).values()))
+                zones=self.last["zones"]
+                due=due or (p["want"]<23 and (
+                    any(z.get("gap",0)>.3 for z in zones.values())
+                    or any(zones.get(e,{}).get("target")!=baseline["goal"]
+                           for e,baseline in (p.get("baseline") or {}).items())))
                 due=due or (p["want"]>23 and (self.last.get("circuit",{}).get("supply",99)>=58 or not any(z.get("gap",0)>.35 for z in self.last.get("zones",{}).values())))
             if not due:
-                start_temp=n(p.get("start_temp"));started=n(p.get("started"))
-                # Escalate once only when the room barely responds, water is still
-                # available, and at least five minutes remain in the same lease.
-                escalated=min(24,round(p["before"]+1.5,1))
-                if (eid!=DAY and not p.get("escalated") and start_temp is not None and temp is not None
-                    and started is not None and now-started>=8*60 and p["end"]-now>=5*60
-                    and p["goal"]-temp>=.4 and temp-start_temp<.15 and escalated>p["want"]
-                    and self.last.get("circuit",{}).get("supply",0)>=43
-                    and self.legacy_clear() and self.backend.clear()):
-                    fresh_rows=reread(); fluid,_=plumbing(fresh_rows,now)
-                    if fluid and fluid["supply"]>=43 and same_policy(fresh_rows,p,now) and ownership(fresh_rows,{**p,"owns":self.data["owned"]},now,"owns",p["want"]):
-                        pp={**p,"want":escalated,"escalated":True}
-                        self.mark(now,"pas_de_reponse_augmentation_locale_bornee",phase="pending",sent_at=now,receipt=None,order=pp)
-                        receipt=self.backend.write(eid,escalated,p["before"])
-                        if receipt:self.store(receipt=receipt)
                 return
-            if eid==DAY and not self.resumed and now<p["end"]:return
-            if not self.legacy_clear() or not self.backend.clear() or (eid==DAY and not self.resumed):
-                self.mark(now,"retour_bloque_verifier_manuellement",phase="attention");return
+            if not self.legacy_clear() or not self.backend.clear():
+                self.blocked("autre_regulateur_ou_journal_actif")
+                return
             fresh_rows=reread()
-            if not same_policy(fresh_rows,p,now) or not ownership(fresh_rows,{**p,"owns":self.data["owned"]},now,"owns",p["want"]):
+            now=self.clock() if self.clock else now
+            if not same_policy(fresh_rows,p,now) or not ownership(fresh_rows,{**p,"owns":self.data["owned"]},"owns",p["want"]):
                 self.mark(now,"programme_ou_propriete_modifie_aucun_ecrasement",phase="attention");return
-            self.mark(now,"intention_retour",phase="returning",sent_at=now,receipt=None)
+            if eid==DAY:
+                _, proof=modbus_proof(fresh_rows,now)
+                if not proof or proof.get("hot_water_pump")!="off":
+                    self.blocked("retour_attend_fin_ecs_et_lecture_diematic")
+                    return
+            self.mark(now,"intention_retour",phase="returning",sent_at=now,receipt=None,trial_outcome=outcome)
             receipt=self.backend.write(eid,p["before"],p["before"])
             if receipt:self.store(receipt=receipt)
             return
         p=self.last.get("order")
-        if not p or not self.resumed or not self.legacy_clear():return
-        if p["end"]<now+300 or now-self.data.get("last_completed",0)<300 or now-self.data.get("cooldown",{}).get(p["zone"],0)<COOLDOWN_MINUTES*60:return
-        if not self.backend.clear():return
+        if not p:
+            return
+        if not self.resumed:
+            self.blocked("attente_nouvelle_lecture_diematic")
+            return
+        if not self.legacy_clear() or not self.backend.clear():
+            self.blocked("autre_regulateur_ou_journal_actif")
+            return
+        if p["eid"]==DAY and (self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240):
+            self.blocked("attente_compteur_vie_wilo")
+            return
+        if p["end"]<now+max(300,self.return_lead+60) or now-self.data.get("last_completed",0)<300:
+            self.blocked("delai_entre_commandes_ou_fin_du_programme")
+            return
         fresh_rows=reread()
-        fluid,_=plumbing(fresh_rows,now)
-        if fluid is None or not same_policy(fresh_rows,p,now):return
-        if p["eid"]==DAY and (fluid["supply"]>=58 or (p["want"]>23 and fluid["supply"]>=43)):return
-        if not ownership(fresh_rows,p,now,"refs",p["before"]):return
-        if p["eid"]!=DAY:
-            current=n(a(fresh_rows.get(p["zone"],{})).get("current_temperature"))
-            if current is None or p["goal"]-current<.35:return
-        self.mark(now,"intention_commande",phase="pending",order={**p,"started":now},sent_at=now,receipt=None)
-        receipt=self.backend.write(p["eid"],p["want"],p["before"])
+        now=self.clock() if self.clock else now
+        latest=self.plan(fresh_rows,clean,now,record=False)
+        new=latest["order"]
+        if (new is None or (new["zone"],new["before"],new["want"],new["refs"])
+            != (p["zone"],p["before"],p["want"],p["refs"]) or not same_policy(fresh_rows,p,now)):
+            self.blocked("decision_modifiee_a_la_relecture")
+            return
+        if not ownership(fresh_rows,p,"refs",p["before"]):
+            self.blocked("consigne_ou_propriete_modifiee")
+            return
+        zones=latest["zones"]
+        watched=zones if p["eid"]==DAY and p["want"]<p["before"] else (
+            {e:z for e,z in zones.items() if z["gap"]>=.45} if p["eid"]==DAY else {p["zone"]:zones[p["zone"]]})
+        baseline={e:{"temperature": z["t"], "goal":z["target"], "trend":z["slope_30m"]}
+                  for e,z in watched.items()}
+        self.mark(now,"intention_commande",phase="pending",order={**new,"baseline":baseline},
+                  sent_at=now,receipt=None,trial_outcome=None)
+        receipt=self.backend.write(new["eid"],new["want"],new["before"])
         if receipt:self.store(receipt=receipt)
 
 def legacy_journals_clear(base):
