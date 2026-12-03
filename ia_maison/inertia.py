@@ -3,6 +3,7 @@ import datetime as dt
 import math
 from zoneinfo import ZoneInfo
 import thermal
+import weather_forecast
 
 WX="sensor.chauffage_c_solaire_prevision_historique"
 MODE="select.meylan_house_mode"
@@ -59,12 +60,15 @@ def target(rows,eid,t):
     except (KeyError,TypeError,ValueError):return current,"current_assumed_constant"
 
 def weather(rows,now,t):
+    independent=weather_forecast.sample(rows,now,t)
+    if independent is not None:
+        return independent
     r=rows.get(WX,{});a=r.get("a",{});issued=num(a.get("issued"))
     if r.get("q")!="ok" or issued is None or not -60<=now-issued<=10800 or t<now:return None
     vals=[q for q in a.get("hourly",[]) if isinstance(q,dict) and num(q.get("t")) is not None]
     if not vals:return None
     q=min(vals,key=lambda q:abs(q["t"]-t))
-    return q if abs(q["t"]-t)<=3600 and num(q.get("temp")) is not None else None
+    return {**q,"source":"legacy_ha","retrieved_at":issued} if abs(q["t"]-t)<=3600 and num(q.get("temp")) is not None else None
 
 def val(rows,eid):
     r=thermal.fresh(rows,eid,1800)

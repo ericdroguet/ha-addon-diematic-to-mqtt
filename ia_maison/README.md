@@ -296,6 +296,35 @@ conditions restent comparables. Ce suivi en lecture seule n'alimente
 pas l'apprentissage. Un redémarrage abandonne cette évaluation
 en mémoire et conserve le journal.
 
+## Prévisions météo autonomes
+
+IA Maison interroge Open-Meteo avec un travailleur indépendant de la boucle
+de pilotage. Il réutilise le contrat horaire du producteur solaire historique
+et actualise au plus toutes les 30 minutes. Le cache local horodaté
+`weather_forecast.json` survit au redémarrage. En cas d'échec, il reste
+utilisable trois heures au maximum. Une donnée absente, périmée ou aux
+unités inattendues reste indisponible. Les échéances sont calculées en UTC,
+y compris au changement d'heure en France.
+
+Le contexte météo fournit la température, le rayonnement global en W/m²,
+le vent en km/h et la nébulosité en pourcentage. Les cumuls en kWh/m²
+sur 6, 24 et 72 heures exigent un horizon complet. Les scénarios
+d'inertie, le contexte solaire, l'arbitrage maison et les projections
+d'énergie peuvent utiliser le même cache. Les projections d'énergie
+utilisent une température par heure si l'horizon est couvert. À défaut,
+elles restent conditionnelles à la dernière température extérieure
+mesurée. Le réemploi des anciens relevés et prévisions reste possible
+si leur provenance et leur fraîcheur sont connues.
+
+Les nouveaux relevés conservent la date de récupération du lot. Cette
+date indique quand IA Maison disposait de la prévision. Elle ne prétend
+pas être la date de publication du modèle externe. Le rejeu ne peut pas
+utiliser un lot récupéré après l'observation. Les fichiers d'historique
+existants restent lisibles. Le backtest énergétique conserve sa référence
+à dernière température connue et ne réinterprète pas les archives en
+prévisions ayant existé à l'époque.
+
+
 ## 0.2.4.2 — reprise Danfoss et quarantaine locale
 
 Recorder peut omettre `options` sur les sélecteurs et les capacités

@@ -124,18 +124,23 @@ def temperature(rows,eid):
 
 
 def solar_context(rows):
+    from weather_forecast import ENTITY
     sun=fresh(rows,"sun.sun",1800)
     weather=fresh(rows,"weather.forecast_maison",7200)
     elevation=bounded(sun.get("a",{}).get("elevation"),-90,90) if sun else None
     azimuth=bounded(sun.get("a",{}).get("azimuth"),0,360) if sun else None
     cloud=bounded(weather.get("a",{}).get("cloud_coverage"),0,100) if weather else None
-    forecasts={}
+    independent=fresh(rows,ENTITY,10800)
+    forecasts=dict(independent["a"].get("forecast_kwh_m2",{})) if independent else {}
+    sources=dict.fromkeys(forecasts,"open_meteo")
     for hours in (6,24,72):
         r=fresh(rows,f"sensor.chauffage_c_solaire_prevision_solar_{hours}h",10800)
         n=bounded(r.get("s"),0,100) if r else None
         if n is not None and r.get("a",{}).get("unit_of_measurement")=="kWh/m²":
-            forecasts[str(hours)]=n
-    return {"elevation":elevation,"azimuth":azimuth,"cloud_coverage":cloud,"forecast_kwh_m2":forecasts}
+            forecasts.setdefault(str(hours),n)
+            sources.setdefault(str(hours),"legacy_ha")
+    return {"elevation":elevation,"azimuth":azimuth,"cloud_coverage":cloud,
+            "forecast_kwh_m2":forecasts,"forecast_sources":sources}
 
 
 def solar_proxy(rows,surfaces,context=None):
