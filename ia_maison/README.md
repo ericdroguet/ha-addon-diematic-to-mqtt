@@ -296,6 +296,54 @@ conditions restent comparables. Ce suivi en lecture seule n'alimente
 pas l'apprentissage. Un redémarrage abandonne cette évaluation
 en mémoire et conserve le journal.
 
+## Prévisions météo autonomes
+
+IA Maison interroge Open-Meteo avec un travailleur indépendant de la boucle
+de pilotage. Il réutilise le contrat horaire du producteur solaire historique
+et actualise au plus toutes les 30 minutes. Le cache local horodaté
+`weather_forecast.json` survit au redémarrage. En cas d'échec, il reste
+utilisable trois heures au maximum. Une donnée absente, périmée ou aux
+unités inattendues reste indisponible. Les échéances sont calculées en UTC,
+y compris au changement d'heure en France.
+
+Une réponse HTTP tronquée laisse le cache à son âge initial et le
+travailleur réessaie au prochain rafraîchissement. Les variables sont
+validées séparément. Un trou de rayonnement invalide le cumul solaire
+concerné, tandis que les températures disponibles restent utilisables
+par les projections d'énergie. Une interpolation exige les deux
+valeurs de la variable concernée aux heures adjacentes.
+
+À 30 minutes, température, vent et nébulosité sont interpolés entre
+deux échéances horaires du modèle. Le rayonnement conserve la moyenne de
+l'heure se terminant à l'horodatage indiqué. Le tableau distingue la
+température extérieure mesurée de la température du modèle.
+
+Le contexte météo fournit la température, le rayonnement global en W/m²,
+le vent en km/h et la nébulosité en pourcentage. Les cumuls en kWh/m²
+sur 6, 24 et 72 heures exigent un horizon complet. Les scénarios
+d'inertie, le contexte solaire, l'arbitrage maison et les projections
+d'énergie peuvent utiliser le même cache. Les projections d'énergie
+utilisent une température par heure si l'horizon est couvert. À défaut,
+elles restent conditionnelles à la dernière température extérieure
+mesurée. Le réemploi des anciens relevés et prévisions reste possible
+si leur provenance et leur fraîcheur sont connues.
+
+Les nouveaux relevés conservent la date de récupération du lot. Cette
+date indique quand IA Maison disposait de la prévision. Elle ne prétend
+pas être la date de publication du modèle externe. Le rejeu ne peut pas
+utiliser un lot récupéré après l'observation. Les fichiers d'historique
+existants restent lisibles. Le backtest énergétique conserve sa référence
+à dernière température connue et ne réinterprète pas les archives en
+prévisions ayant existé à l'époque.
+
+Chaque fichier horaire garde un exemplaire complet par lot de
+prévisions. Les lignes suivantes conservent la date de récupération
+et leurs cumuls, et le rejeu restaure la série uniquement à partir
+d'une ligne précédente du même fichier. Les consommateurs hérités
+peuvent toujours lire leurs anciennes entités si elles sont disponibles.
+Le nouveau cache n'émet aucune entité MQTT sous les anciens noms.
+
+
 ## 0.2.4.2 — reprise Danfoss et quarantaine locale
 
 Recorder peut omettre `options` sur les sélecteurs et les capacités
@@ -339,3 +387,10 @@ quarantaine avant d'évaluer un autre essai. Si la preuve de restitution
 manque, conserver le journal et vérifier la cible dans Danfoss. Avant
 un retour à une version antérieure, désarmer tous les pilotes pour
 conserver l'exclusivité lorsque le journal contient un incident.
+
+## 0.2.4.3 — fraîcheur pendant la quarantaine
+
+Pour les thermostats en quarantaine, la vérification groupée du cache de
+Home Assistant utilise le seuil de 420 s exigé par la preuve d'isolement.
+Un rapport réellement plus ancien reste insuffisant. Les autres pièces
+conservent le seuil de 1 200 s et la vérification ne sollicite pas Danfoss.

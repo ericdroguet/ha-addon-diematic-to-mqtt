@@ -8,6 +8,7 @@ import json
 import math
 import time
 import thermal
+import wilo_observation
 
 P = 'sensor.wilo_circuit_c_'
 D = 'sensor.shellyplusuni_c88a7beb1558_temperature_2'
@@ -134,6 +135,8 @@ def sample(rows, profiles):
     mix = None
     if None not in (boiler, dep, ret) and boiler-ret >= 5 and ret <= dep <= boiler:
         mix = (dep-ret)/(boiler-ret)
+    sun=fresh(rows,"sun.sun",1800)
+    weather=fresh(rows,"weather.forecast_maison",7200)
     return {'burner':burner,'stage1':a,'stage2':b,'boiler':boiler,'supply':dep,'return':ret,
             'delta':delta,'flow':flow,'life':life,'err':err,'fault':fault,
             'raw_valid':None not in (flow, delta, life) and err == fault == 0 and -40 <= delta <= 50,
@@ -158,10 +161,12 @@ def sample(rows, profiles):
             'mode':w('mode_regulation_brut',0,255,float('inf')),'setpoint_pct':w('consigne_bus_relative',0,100,float('inf')),
             'wilo_static_ages_seconds':static_ages,'wilo_static_quality':'known_states_pending_heartbeat_corroboration',
             'fuel_l':val(rows,'sensor.fioul_suivi_fin_total',0,1e9,600),
-            'rooms':rooms}
+            'rooms':rooms,'rooms_expected':len(profiles),
+            'sun_elevation':thermal.bounded(sun.get("a",{}).get("elevation"),-90,90) if sun else None,
+            'cloud_coverage':thermal.bounded(weather.get("a",{}).get("cloud_coverage"),0,100) if weather else None}
 
 
-def summarize_cycle(points):
+def summarize_cycle(points, wilo_initial=None):
     # points start at observed OFF->ON and finish at the next OFF->ON.
     start,end=points[0][0],points[-1][0]
     stop=next(t for t,s in points if s['burner']==0)
@@ -172,6 +177,7 @@ def summarize_cycle(points):
     phase={k:{'seconds':0.,'valid_seconds':0.,'positive_kwh':0.,'signed_kwh':0.,'fuel_l_observed':0.,'fuel_seconds':0.} for k in ('burner_on','post_cut_rise','off_cooling','off_unknown','restart_boundary')}
     valve=collections.Counter(); stages=collections.Counter(); ecs=set(); electric=set(); room_changes=0; action_changes=0
     weighted=collections.defaultdict(float); secs=collections.Counter(); fuel_reset=0
+    wilo_regime=wilo_observation.cycle_context([sample for _,sample in points],wilo_initial)
     for (t,a),(u,b) in zip(points,points[1:]):
         gap=u-t
         k='burner_on' if t<stop else 'off_unknown' if peak_t is None else 'post_cut_rise' if t<peak_t else 'off_cooling'
@@ -193,6 +199,10 @@ def summarize_cycle(points):
         for room in a['rooms'].keys() & b['rooms'].keys():
             room_changes+=abs(a['rooms'][room]['target']-b['rooms'][room]['target'])>.01
             action_changes+=a['rooms'][room]['action']!=b['rooms'][room]['action']
+        if wilo_regime:
+            rooms=a['rooms'].values()
+            weighted['comfort_deficit_c']+=sum(max(0,room['target']-room['temp']) for room in rooms)*gap/len(rooms)
+            secs['comfort_deficit_c']+=gap
     total=end-start; valid=sum(z['valid_seconds'] for z in phase.values()); fuel_sec=sum(z['fuel_seconds'] for z in phase.values())
     # Restart is a boundary, not a fictitious interval of positive duration.
     phase['restart_boundary']['boiler_c']=points[-1][1]['boiler']
@@ -210,6 +220,7 @@ def summarize_cycle(points):
             'room_target_changes':room_changes,'room_action_changes':action_changes,
             'room_target_events':[{'t':u,'room':eid,'from':a['rooms'][eid]['target'],'to':b['rooms'][eid]['target']} for (t,a),(u,b) in zip(points,points[1:]) for eid in sorted(a['rooms'].keys() & b['rooms'].keys()) if abs(a['rooms'][eid]['target']-b['rooms'][eid]['target'])>.01][:100],
             'wilo_settings_changed':len({(s['mode'],s['setpoint_pct']) for _,s in points})>1,
+            'wilo_observation':wilo_regime,
             'trace':[{'t':t,**{k:s[k] for k in ('stage1','stage2','boiler','supply','return','delta','flow','kw','valve_command','rpm','head_m','mode','setpoint_pct','target_departure','ecs','pump','mix_proxy')}} for t,s in points[:120]],'trace_truncated':len(points)>120,'observed_means':{k:weighted[k]/secs[k] for k in secs},
             'mean_coverage_seconds':dict(secs),'heat_coverage':valid/total,'positive_kwh_observed':sum(z['positive_kwh'] for z in phase.values()) if valid else None,
             'signed_kwh_observed':sum(z['signed_kwh'] for z in phase.values()) if valid else None,'fuel_coverage':fuel_sec/total,
@@ -223,11 +234,13 @@ class Tracker:
         for k in ('positive_kwh','signed_kwh','valid_seconds','observed_seconds','complete_cycles','discarded_cycles'):
             self.totals.setdefault(k,0.)
         self.prev=None; self.points=[]; self.life=None; self.life_changed=None
+        self.wilo_previous=collections.deque(maxlen=24);self.wilo_initial=None
         self.balance_window=collections.deque((saved.get('balance_window',[]) if saved else [])[-3000:])
         self.memory=None; self.instant=None; self.boot=None; self.last_seen=saved.get('last_seen') if saved else None; self.window=collections.deque((saved.get('window',[]) if saved else [])[-3000:])
     def reset(self):
         if self.points:self.totals['discarded_cycles']+=1
         self.prev=None; self.points=[]; self.life=None; self.life_changed=None; self.memory=None; self.instant=None
+        self.wilo_previous.clear();self.wilo_initial=None
     def observe(self,t,rows,profiles,boot):
         if self.boot!=boot or (self.prev and not 0<t-self.prev[0]<=MAX_GAP):self.reset()
         self.boot=boot
@@ -264,14 +277,16 @@ class Tracker:
                 self.points=[]
             elif p['burner']==0 and s['burner']==1:
                 if self.points:
-                    self.points.append((t,s)); self.cycles.append(summarize_cycle(self.points)); self.cycles=self.cycles[-MAX_CYCLES:];self.totals['complete_cycles']+=1
+                    self.points.append((t,s)); self.cycles.append(summarize_cycle(self.points,self.wilo_initial)); self.cycles=self.cycles[-MAX_CYCLES:];self.totals['complete_cycles']+=1
                     if len(self.cycles)>20:self.cycles[-21].pop('trace',None)
                 self.points=[(t,s)]
+                self.wilo_initial=wilo_observation.initial_room_state(t,s,self.wilo_previous)
             elif self.points:
                 self.points.append((t,s))
                 if t-self.points[0][0]>21600:
                     self.points=[]; self.totals['discarded_cycles']+=1
         self.prev=t,s; self.instant=s
+        self.wilo_previous.append((t,s))
         while self.window and self.window[0][1]<t-86400:self.window.popleft()
         while self.balance_window and self.balance_window[0][1]<t-86400:self.balance_window.popleft()
         return s
@@ -287,7 +302,8 @@ class Tracker:
         for k in ('heating_only','ecs_active','mixed','unknown'):
             c=[x for x in recent if x['context']==k]
             grouped[k]={'count':len(c),'mean_on_min':sum(x['on_s'] for x in c)/60/len(c) if c else None,'mean_off_min':sum(x['off_s'] for x in c)/60/len(c) if c else None,'mean_period_min':sum(x['duration_s'] for x in c)/60/len(c) if c else None,'short_on_le_4min':sum(x['on_s']<=240+SHORT_CYCLE_JITTER_S for x in c)}
-        return {'control':False,'causal':False,'status':'observation','instant':{k:v for k,v in (self.instant or {}).items() if k!='rooms'},'cycles_24h':grouped,'recent_cycles':[{k:v for k,v in c.items() if k!='trace'} for c in recent[-5:]],'latest_cycle_trace':recent[-1].get('trace',[]) if recent else [], 'totals_since_activation':self.totals.copy(),'energy_coverage_observed':self.totals['valid_seconds']/self.totals['observed_seconds'] if self.totals['observed_seconds'] else None,'hydraulic_windows_hours':windows,'energy_validation':{'status':'uncalibrated','usable_for_efficiency':False,'usable_for_optimization':False,'fuel_source':'burner runtime estimate, not meter','heat_source':'Wilo estimated flow and contact probes','pci_reference_kwh_l':FUEL_PCI_KWH_L,'screen_kwh_l':BALANCE_ALERT_KWH_L,'paired_windows':{str(h):paired_balance(self.balance_window,now,h) for h in (1,6,24)},'limitations':'Only matching valid intervals, primary DHW off, circuit pump on; boundary temperature and coverage checks are screening, not an efficiency measurement. No correction applied.'},'short_cycle_jitter_seconds':SHORT_CYCLE_JITTER_S,'windows_scope':'observed intervals since activation; gaps excluded; checkpoint every five minutes','active_cycle_start':self.points[0][0] if self.points else None,'limitations':'Estimated flow; sampled command edges, not flame; no valve position or measured room heat; gap or reboot interrupts a cycle. Signed and positive energies are separate estimates.'}
+        return {'control':False,'causal':False,'status':'observation','instant':{k:v for k,v in (self.instant or {}).items() if k!='rooms'},'cycles_24h':grouped,'recent_cycles':[{k:v for k,v in c.items() if k not in ('trace','wilo_observation')} for c in recent[-5:]],'latest_cycle_trace':recent[-1].get('trace',[]) if recent else [], 'totals_since_activation':self.totals.copy(),'energy_coverage_observed':self.totals['valid_seconds']/self.totals['observed_seconds'] if self.totals['observed_seconds'] else None,'hydraulic_windows_hours':windows,'energy_validation':{'status':'uncalibrated','usable_for_efficiency':False,'usable_for_optimization':False,'fuel_source':'burner runtime estimate, not meter','heat_source':'Wilo estimated flow and contact probes','pci_reference_kwh_l':FUEL_PCI_KWH_L,'screen_kwh_l':BALANCE_ALERT_KWH_L,'paired_windows':{str(h):paired_balance(self.balance_window,now,h) for h in (1,6,24)},'limitations':'Only matching valid intervals, primary DHW off, circuit pump on; boundary temperature and coverage checks are screening, not an efficiency measurement. No correction applied.'},'short_cycle_jitter_seconds':SHORT_CYCLE_JITTER_S,'windows_scope':'observed intervals since activation; gaps excluded; checkpoint every five minutes','active_cycle_start':self.points[0][0] if self.points else None,'limitations':'Estimated flow; sampled command edges, not flame; no valve position or measured room heat; gap or reboot interrupts a cycle. Signed and positive energies are separate estimates.',
+                'wilo_comparison':wilo_observation.comparisons(self.cycles)}
 
 
 class Candidate:
@@ -444,6 +460,7 @@ def replay(root, profiles, cutoff, feature_fn, write, days=14, budget=128*1024**
         time.sleep(.02)
     report['status']='partial' if report['errors'] or report['budget_limited'] else 'complete'
     report['complete_cycles']=tracker.totals['complete_cycles'];report['model_evaluations']=sum(m['n'] for m in model.rooms.values())
+    report['wilo_comparison']=wilo_observation.comparisons(tracker.cycles)
     report['scores']={eid:{'samples':m['n'],'mae':m['ae']/m['n'] if m['n'] else None,'paired_samples':m['paired_n'],'paired_mae':m['paired_ae']/m['paired_n'] if m['paired_n'] else None,'paired_reference_mae':m['reference_ae']/m['paired_n'] if m['paired_n'] else None} for eid,m in model.rooms.items()}
     write(root/'hydraulic_replay.json',{'schema':1,'report':report,'tracker':tracker.state(),'rooms':model.rooms})
     return report
