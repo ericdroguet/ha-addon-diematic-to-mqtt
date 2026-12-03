@@ -16,7 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import thermal
 import inertia
 import hydraulic
-from house_control import Coordinator, Backend as HouseBackend, legacy_journals_clear
+from house_control import Coordinator, Backend as HouseBackend, legacy_journals_clear, refresh_room_reports
+from supervised_transport import _safe_opener
 from active_control import Controller as ActiveController, Backend as ActiveBackend
 from phase_observer import PhaseObserver, empty_view as empty_phase_view
 from supervised_web import SupervisedWeb
@@ -55,7 +56,7 @@ def installed_version():
     try:
         manifest=Path(__file__).with_name("config.yaml").read_text(encoding="utf-8")
         for line in manifest.splitlines():
-            match=re.fullmatch(r'version:\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-(?:phase|pilot)\.[0-9]+)?)"\s*',line)
+            match=re.fullmatch(r'version:\s*"([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-(?:phase|pilot)\.[0-9]+)?)"\s*',line)
             if match:
                 return match.group(1)
         return "inconnue"
@@ -178,6 +179,8 @@ def clean(raw, now):
         elif state is None and not attrs:
             quality = "unsupported_state"
         out[eid] = {"s": state, "a": attrs, "age": age, "q": quality}
+        if r.get("ia_report_source")=="ha_live_state":
+            out[eid]["report_source"]="ha_live_state"
         if eid in ("sensor.boiler_max_temp","number.boiler_max_temp_set","switch.chauffe_eau","sensor.chauffe_eau_puissance","sensor.fioul_remplissage_cuve_corrige","sensor.fioul_stock_physique_estime"):
             out[eid]["report_source"]="last_reported" if r.get("last_reported") else "last_updated_fallback"
     confirm_diematic(out,now)
@@ -1931,6 +1934,13 @@ def main():
                        enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA),
                        poll_seconds=interval,clock=time.time)
     house.seed(DATA,time.time())
+    report_opener=_safe_opener()
+    def read_house_snapshot():
+        raw=read_states()
+        if house.enabled and not stopping.is_set():
+            refresh_room_reports(raw,time.time(),os.environ["SUPERVISOR_TOKEN"],report_opener)
+        return raw
+
     house_exclusive=house_enabled or house.data["phase"]!="idle"
     if options.get("supervised_pilot_enabled") is True and not house_exclusive:
         supervisor_token=os.environ.get("SUPERVISOR_TOKEN")
@@ -2030,7 +2040,7 @@ def main():
         start = time.monotonic()
         now = time.time()
         try:
-            raw = read_states()
+            raw = read_house_snapshot()
             if stopping.is_set():break
             now = time.time()
             rows = clean(raw,now)
@@ -2038,7 +2048,7 @@ def main():
                 raise ValueError("no usable entity records")
             try:
                 house_view=house.step({r["entity_id"]:r for r in raw},rows,time.time(),
-                                     lambda:({r["entity_id"]:r for r in read_states()} if not stopping.is_set() else {}))
+                                     lambda:({r["entity_id"]:r for r in read_house_snapshot()} if not stopping.is_set() else {}))
                 update_status(house_control=house_view,autonomous_control=house.enabled or active.enabled,
                               control=house.enabled or active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
             except Exception as exc:
