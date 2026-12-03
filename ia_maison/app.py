@@ -1938,7 +1938,8 @@ def main():
     def read_house_snapshot():
         raw=read_states()
         if house.enabled and not stopping.is_set():
-            refresh_room_reports(raw,time.time(),os.environ["SUPERVISOR_TOKEN"],report_opener)
+            refresh_room_reports(raw,time.time(),os.environ["SUPERVISOR_TOKEN"],report_opener,
+                                 quarantined=house.unresolved_incidents())
         return raw
 
     house_exclusive=house_enabled or house.data["phase"]!="idle" or bool(house.unresolved_incidents())
