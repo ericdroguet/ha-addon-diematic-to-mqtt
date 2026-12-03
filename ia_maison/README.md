@@ -216,8 +216,8 @@ synthétiques, dont un mode/presence stable, un état retardé, une réponse
 de service vide et un redémarrage pendant une dérogation. Le format est
 vérifié dans le code de la version Core installée. Les réponses exactes de
 la passerelle Supervisor et celles d'une commande Danfoss réelle restent
-à relever à Meylan pendant un essai autorisé. Un changement de contexte
-ultérieur reste traité comme une perte de propriété.
+à relever à Meylan pendant un essai autorisé. La confirmation initiale
+garde ce contrat en 0.2.4.1.
 
 ### Wilo — contrat de préparation de l'intégration
 
@@ -239,7 +239,7 @@ appartenir à un seul pilote et céder la main en cas de défaut, de perte de
 liaison ou d'intervention manuelle. L'opération de mémorisation actuelle
 n'offre pas ce contrat. La 0.2.4 utilise uniquement la télémétrie Wilo.
 
-## 0.2.4.1 — horodatage des thermostats stables
+## 0.2.4.1 — fraîcheur et restitution Danfoss
 
 Si la réponse REST d'un thermostat participant au pilotage maison paraît
 trop ancienne, IA Maison demande en un seul appel au moteur de modèles de
@@ -254,3 +254,44 @@ désormais l'âge du rapport, l'indisponibilité, le contexte et le mode.
 La limite d'âge des mesures, le seuil de correction de confort et les
 protections hydrauliques restent en vigueur. L'absence de correction à un
 écart de 0,3 °C est compatible avec une pièce effectivement analysée.
+
+### Restitution Danfoss et reprise du journal
+
+La restitution utilise le service individuel `climate.set_temperature`.
+Elle peut avoir lieu avant l'échéance sur un rapport frais lorsque le seuil
+de fin est atteint. À l'échéance, elle est évaluée indépendamment du
+nombre de rapports thermiques. Dès la fin du créneau, l'add-on laisse le
+planning appliquer sa nouvelle cible et attend de la relire dans HA.
+
+Si le contexte a changé après une commande confirmée, la restitution
+exige un historique local Recorder qui relie la commande à l'état relu.
+La consigne, le mode et les attributs de programmation doivent rester
+stables. Seuls la mesure ambiante et l'état de chauffe peuvent varier.
+Une nouvelle lecture juste avant l'appel vérifie que le thermostat et
+les sélecteurs n'ont pas changé. La confirmation du retour exige
+toujours un accusé HA attribuable et une relecture. Une intervention
+manuelle observée annule la restitution différée. Un historique absent,
+incomplet ou incompatible laisse le retour bloqué. Recorder ne permet
+pas de prouver une intervention qui n'a produit aucun état enregistré.
+
+Après autorisation d'installer le candidat, conserver
+`/data/house_control.json` et consulter le bloc « Pilotage maison » dans
+le statut. Avec le pilotage désarmé, l'add-on reste en lecture seule.
+Une fois le pilotage réarmé, il peut reprendre automatiquement une
+dérogation Danfoss confirmée dans un journal 0.2.4 en `attention`. Si le
+contexte d'origine a disparu, Recorder doit montrer la transition de
+la cible initiale vers la dérogation entre l'intention et la
+confirmation. La recherche est limitée aux dernières 24 heures. Le
+retour automatique reste limité au créneau d'origine. Si le planning a
+déjà repris avec une consigne confirmée, la session se clôt sans
+écriture. Sinon, le motif du blocage apparaît dans le statut. Garder
+le pilotage désarmé si la situation exige une intervention du propriétaire.
+Une intention d'écriture incertaine ou un journal illisible reste en
+vérification. Conserver le fichier pour le diagnostic.
+
+Sans deux rapports distincts après confirmation de la commande,
+l'effet reste `effet_non_mesurable`. Après un retour confirmé, une
+observation en mémoire peut continuer jusqu'à dix minutes si les
+conditions restent comparables. Ce suivi en lecture seule n'alimente
+pas l'apprentissage. Un redémarrage abandonne cette évaluation
+en mémoire et conserve le journal.

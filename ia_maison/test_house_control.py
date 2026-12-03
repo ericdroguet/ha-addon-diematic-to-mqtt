@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 import house_control as h
 
 T=dt.datetime(2026,12,3,12,tzinfo=h.PARIS).timestamp()
@@ -403,7 +404,9 @@ class RESTCycleTest(unittest.TestCase):
         self.now=T
         self.actions=[]
         self.receipt_empty=False
+        self.history=[]
         cold(self.rows,self.eid,20.4)
+        self.rows[self.eid]["attributes"]["supported_features"]=1
         self.pending=None
         self.backend=h.Backend("synthetic-rest-token",self.open)
         self.backend.guard.old_regulator_stopped=lambda:True
@@ -418,7 +421,20 @@ class RESTCycleTest(unittest.TestCase):
 
     def open(self, request, timeout):
         path=request.full_url
-        if request.get_method()=="GET":
+        if path.startswith(h.ROOT+"/history/period/"):
+            query=parse_qs(urlsplit(path).query)
+            self.assertEqual(request.get_method(),"GET")
+            self.assertEqual(timeout,3)
+            self.assertEqual(query["significant_changes_only"],["0"])
+            ids=query["filter_entity_id"][0].split(",")
+            self.assertEqual(ids,[self.eid,h.DANFOSS[self.eid],h.HOUSE_MODE,h.HOUSE_STATE])
+            # Recorder's full REST response omits contexts. Selector states at
+            # the query boundary can have a synthetic timestamp.
+            data=[[{k:v for k,v in row.items() if k!="context"} | {
+                "attributes":{k:v for k,v in row["attributes"].items() if k!="supported_features"}
+            } for row in self.history]]
+            data.extend([[{**self.rows[e],"last_updated":iso(T+59)}] for e in ids[1:]])
+        elif request.get_method()=="GET":
             self.assertEqual(path,h.ROOT+"/states")
             data=list(self.rows.values())
         else:
@@ -501,6 +517,123 @@ class RESTCycleTest(unittest.TestCase):
         self.controller=h.Coordinator(self.path,self.backend,True)
         self.assertEqual(self.tick(240)["phase"],"attention")
         self.assertEqual(self.actions,[22.])
+
+    def begin_danfoss(self):
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.history=[copy.deepcopy(self.rows[self.eid]),copy.deepcopy(self.pending)]
+        self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(120)["phase"],"active")
+
+    def ambient_report(self, elapsed, **context):
+        row=copy.deepcopy(self.rows[self.eid])
+        row.update(last_updated=iso(T+elapsed),last_reported=iso(T+elapsed),
+                   context={"id":f"report-{elapsed}","parent_id":None,"user_id":None,**context})
+        row["attributes"]["current_temperature"]+=.1
+        self.rows[self.eid]=row
+        self.history.append(copy.deepcopy(row))
+
+    def test_ambient_context_change_and_restart_restore_once_with_relecture(self):
+        self.begin_danfoss()
+        self.ambient_report(600)
+        self.assertEqual(self.tick(601)["phase"],"active")
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.assertEqual(self.tick(1200)["phase"],"returning")
+        self.assertEqual(self.actions,[22.,21.5])
+        self.assertEqual(self.tick(1230)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        done=self.tick(1260)
+        self.assertEqual(done["phase"],"idle")
+        self.assertEqual(done["last_evaluation"]["result"],"effet_non_mesurable")
+        self.assertEqual(self.actions,[22.,21.5])
+
+    def test_legacy_attention_recovers_with_recorded_transition_and_preserves_events(self):
+        self.begin_danfoss()
+        self.ambient_report(600)
+        self.controller.data["order"].pop("slot_end")
+        self.controller.data.pop("confirmed_update")
+        reason="changement_externe_ou_observation_invalide_aucun_ecrasement"
+        self.controller.mark(T+601,reason,phase="attention",learning={"prior":{"at":T-10}})
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.assertEqual(self.tick(1200)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        done=self.tick(1260)
+        self.assertEqual(done["phase"],"idle")
+        self.assertEqual(done["learning"],{"prior":{"at":T-10}})
+        self.assertIn(reason,[event["event"] for event in done["events"]])
+        self.assertIn("reprise_restitution_danfoss_verifiee",[event["event"] for event in done["events"]])
+        self.assertEqual(self.actions,[22.,21.5])
+
+    def test_manual_same_setting_cancels_return_even_after_later_ambient_report(self):
+        self.begin_danfoss()
+        self.ambient_report(600,user_id="human")
+        self.assertEqual(self.tick(601)["phase"],"attention")
+        self.ambient_report(1100)
+        self.assertEqual(self.tick(1200)["phase"],"attention")
+        self.assertEqual(self.actions,[22.])
+        self.rows[self.eid]["attributes"]["temperature"]=21.5
+        self.assertEqual(self.tick(1260)["phase"],"idle")
+        self.assertEqual(self.actions,[22.])
+
+    def test_history_with_intervening_setpoint_or_missing_anchor_never_restores(self):
+        self.begin_danfoss()
+        self.ambient_report(600)
+        self.history[-1]["attributes"]["temperature"]=22.5
+        self.ambient_report(1100)
+        self.assertEqual(self.tick(1200)["phase"],"attention")
+        self.history=self.history[-1:]
+        self.assertEqual(self.tick(1260)["phase"],"attention")
+        self.assertEqual(self.actions,[22.])
+
+    def test_reread_detects_manual_change_after_history_lookup(self):
+        self.begin_danfoss()
+        self.ambient_report(600)
+        history=self.backend.danfoss_history
+
+        def intervene(*args):
+            events=history(*args)
+            self.ambient_report(1200,user_id="human")
+            return events
+
+        with patch.object(self.backend,"danfoss_history",side_effect=intervene):
+            self.tick(1200)
+        self.assertEqual(self.tick(1260)["phase"],"attention")
+        self.assertEqual(self.actions,[22.])
+
+    def test_slot_change_waits_for_current_program_instead_of_rewriting_baseline(self):
+        self.rows[self.eid]["attributes"].update(
+            schedule={d:["06:00-12:15"] for d in h.DAYS},away_setpoint=17.)
+        self.begin_danfoss()
+        self.assertEqual(self.tick(900)["phase"],"active")
+        self.assertEqual(self.actions,[22.])
+        self.ambient_report(960)
+        self.rows[self.eid]["attributes"]["temperature"]=17.
+        self.assertEqual(self.tick(960)["reason"],"consigne_nouveau_creneau_confirmee")
+        self.assertEqual(self.actions,[22.])
+
+    def test_deadline_does_not_wait_for_two_reports_and_follow_up_is_read_only(self):
+        self.begin_danfoss()
+        raw=self.app.read_states
+
+        def rereport_without_new_measurement():
+            rows=raw()
+            next(r for r in rows if r["entity_id"]==self.eid)["last_reported"]=iso(T+60)
+            return rows
+
+        with patch.object(self.app,"read_states",side_effect=rereport_without_new_measurement):
+            for elapsed in range(180,1200,60):
+                self.assertEqual(self.tick(elapsed)["phase"],"active")
+            self.assertEqual(self.tick(1200)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        done=self.tick(1260)
+        self.assertEqual(done["last_evaluation"]["result"],"effet_non_mesurable")
+        self.assertFalse(done["learning"])
+        self.rows[self.eid]["attributes"]["current_temperature"]=21.5
+        self.assertEqual(self.tick(1320)["last_evaluation"]["result"],"effet_non_mesurable")
+        done=self.tick(1380)
+        self.assertTrue(done["last_evaluation"]["apres_restitution"])
+        self.assertFalse(done["learning"])
+        self.assertEqual(self.actions,[22.,21.5])
 
 class DashboardTest(unittest.TestCase):
     def test_decision_served_from_normal_ingress_routes(self):
