@@ -66,6 +66,11 @@ function render(s){
  for(const [id,reason] of Object.entries(hd.excluded||{}))roomList.append(element("p",named(id)+" : "+reason.replaceAll("_"," "),"note"));
  const h=s.heat_observation||{},hr=$("heatResults");hr.replaceChildren();put("heatStatus",h.status==="observation"?(h.instant?.valid?"Estimations brutes non étalonnées":"Mesures indisponibles ou trop anciennes"):(h.error||h.status||"Initialisation"));if(h.status==="observation"){const lines=[["Puissance thermique",fmt(h.instant?.kw,2)+" kW"],["Total depuis activation",fmt(h.total_kwh,3)+" kWh"],["Couverture depuis activation",fmt(h.coverage*100,1)+" %"],...Object.entries({hours:"Heure",days:"Aujourd’hui",months:"Mois",years:"Année"}).map(([k,label])=>[label,fmt(h.periods?.[k]?.kwh,3)+" kWh"]),["Heures comparables",fmt(h.learning?.eligible_hours)],["Prévision prochaine heure",fmt(h.learning?.forecast_next_hour_kwh,2)+" kWh"]];for(const [a,b] of lines){const line=element("div",undefined,"line");line.append(element("span",a),element("strong",b));hr.append(line)}}
  const hy=s.hydraulic_analysis||{},hyr=$("hydraulicResults");hyr.replaceChildren();put("hydraulicStatus",hy.status==="observation"?(hy.persistence_error||hy.sampling_warning||"Observation active"):(hy.error||hy.status||"Initialisation"));
+ const wilo=hy.wilo_comparison;
+ if(wilo){
+  const pairs=wilo.comparisons.reduce((total,row)=>total+row.pairs,0);
+  hyr.append(element("p","Wilo · "+pairs+" paire(s) de cycles comparables sur "+wilo.cycles_examined+" cycles examinés","note"));
+ }
  if(hy.status==="observation"){
  const i=hy.instant||{},c=hy.recent_cycles?.at(-1),tt=hy.totals_since_activation||{};
  hyr.append(element("p","Débit "+fmt(i.flow,2)+" m³/h · ΔT "+fmt(i.delta,2)+" °C · puissance signée "+fmt(i.kw,2)+" kW"),element("p","V3V : "+({open:"ouverture",close:"fermeture",idle:"repos",conflict:"conflit",unknown:"inconnue"}[i.valve_command]||"—")+" · vitesse "+fmt(i.rpm)+" tr/min · hauteur "+fmt(i.head_m,2)+" m"),element("p","Énergie positive "+fmt(tt.positive_kwh,2)+" kWh · énergie nette "+fmt(tt.signed_kwh,2)+" kWh · couverture "+fmt(hy.energy_coverage_observed==null?null:hy.energy_coverage_observed*100,1)+" %","note"));
