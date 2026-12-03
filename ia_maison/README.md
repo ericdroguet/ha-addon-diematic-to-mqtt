@@ -413,3 +413,17 @@ Le journal conserve l'intention et l'accusé même en cas d'interruption,
 sans réémission automatique. Le statut peut distinguer un accusé absent,
 un état indisponible, une consigne ou un contexte différent, une date
 incompatible et un changement de politique.
+
+## 0.2.4.5 — fin de dérogation Ève en mode nuit
+
+Le passage en mode nuit empêche toute nouvelle dérogation Ève. Il permet
+de restituer une dérogation existante si l'attribution est toujours établie
+sur les deux têtes et si le programme local ainsi que la consigne de confort
+sont inchangés. Le régulateur revalide ces conditions avant l'ordre groupé
+et attend une confirmation attribuable sur les deux têtes.
+
+Si les deux têtes sont déjà revenues à la consigne initiale, le pilote peut
+clore la session, y compris si elle était en `attention`. Ce constat ne
+compte pas comme une restitution automatique et n'alimente pas l'apprentissage.
+Le journal précise la cause lorsqu'une divergence, une intervention sur une
+tête ou un changement du programme empêche le retour.

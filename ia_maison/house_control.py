@@ -46,6 +46,8 @@ RETRY_AFTER_POOR_S = 3 * 3600
 DANFOSS_HISTORY_LIMIT = 24 * 3600
 DANFOSS_TELEMETRY = {"current_temperature", "hvac_action"}
 DANFOSS_EXTERNAL = "intervention_danfoss_ou_attribution_invalide_aucun_ecrasement"
+EVE_ALREADY_RESTORED = "consigne_initiale_deja_retablie"
+EVE_REPORTS_MISSING = "retour_eve_etats_indisponibles_ou_perimes"
 RECORDER_EXCLUDED_ATTRS = {"attribution", "restored", "supported_features"}
 DANFOSS_CAPABILITY_ATTRS = {"hvac_modes", "min_temp", "max_temp", "target_temp_step"}
 LOCAL_SEPARATION_SECONDS = 300
@@ -688,13 +690,65 @@ def same_policy(rows,p,now):
         # after the daytime window closes. Decision.run limits new excursions.
         return state(rows,"select.zone_c_mode")=="AUTO"
     if e==LEAD:
-        return (state(rows,EVE_PLAN)=="off" and state(rows,EVE_AUTOMATION)=="on" and
-                state(rows,EVE_ABSENT)=="off" and n(state(rows,EVE_COMFORT))==p["before"] and
-                all(state(rows,id)=="heat" for id in (LEAD,FOLLOWER)))
+        return eve_program_blocker(rows,p) is None and all(state(rows,id)=="heat" for id in (LEAD,FOLLOWER))
     r=rows.get(e,{}); attr=a(r)
     return (r.get("state")=="auto" and attr.get("room_state")=="Normal" and
             state(rows,DANFOSS[e])=="schedule" and
             n(attr.get("at_home_setpoint"))==p["before"] and window(attr.get("schedule"),now) is not None)
+
+
+def eve_program_blocker(rows, order):
+    if state(rows,EVE_PLAN) != "off":
+        return "plage_de_reduction_eve_non_inactive"
+    if state(rows,EVE_AUTOMATION) != "on":
+        return "automatisation_du_programme_eve_non_active"
+    if state(rows,EVE_ABSENT) != "off":
+        return "mode_absence_eve_non_inactif"
+    if n(state(rows,EVE_COMFORT)) != order["before"]:
+        return "cible_de_confort_eve_modifiee"
+    return None
+
+
+def eve_return_status(rows, order, owned, sent_at, now):
+    heads = {eid:fresh(rows,eid,now,ROOM_REPORT_AGE) for eid in (LEAD,FOLLOWER)}
+    if not all(heads.values()):
+        return EVE_REPORTS_MISSING
+    if any(row["state"] != "heat" for row in heads.values()):
+        return "mode_des_tetes_eve_modifie"
+    targets = [setpoint(row,eid) for eid,row in heads.items()]
+    if None in targets:
+        return EVE_REPORTS_MISSING
+    if all(target == order["before"] for target in targets):
+        if all((t:=stamp(row.get("last_updated"))) is not None and sent_at<=t<=now+5
+               and ctx(row) not in (None,owned[eid]) for eid,row in heads.items()):
+            return EVE_ALREADY_RESTORED
+        return "retour_eve_deja_retabli_non_confirme"
+
+    # Sleeping forbids a new boost. It still allows relinquishing one already owned.
+    if state(rows,HOUSE_MODE) != "schedule" or state(rows,HOUSE_STATE) not in ("at_home","asleep"):
+        return "mode_maison_non_compatible_avec_retour_eve"
+    blocker = eve_program_blocker(rows,order)
+    if blocker is not None:
+        return blocker
+    transition = stamp(a(rows[EVE_PLAN]).get("next_event"))
+    if transition is None:
+        return "creneau_local_eve_non_confirme"
+    if now>=transition or transition!=order.get("slot_end",transition):
+        return "creneau_local_eve_modifie"
+    # Program attributes can change the next transition. For the switches and
+    # helper, only changes of state matter (for example not last_triggered).
+    changes = [stamp(rows[EVE_PLAN].get("last_updated"))]
+    changes.extend(stamp(rows[eid].get("last_changed",rows[eid].get("last_updated")))
+                   for eid in (EVE_AUTOMATION,EVE_ABSENT,EVE_COMFORT))
+    if any(changed is None or changed>sent_at for changed in changes):
+        return "continuite_programme_eve_non_confirmee"
+    if targets[0]!=targets[1]:
+        return "consignes_des_tetes_eve_divergentes"
+    if targets[0]!=order["want"]:
+        return "consigne_eve_modifiee"
+    if not ownership(heads,{**order,"owns":owned},"owns",order["want"]):
+        return "propriete_de_la_derogation_eve_perdue"
+    return None
 
 def validated_record(s):
     if not isinstance(s,dict) or s.get("schema")!=1 or s.get("phase") not in {"idle","pending","active","returning","attention"}:
@@ -1186,6 +1240,48 @@ class Coordinator:
         if outcome or not continuous:
             self.post_return_trial = None
 
+    def eve_return(self, rows, now, reread, *, observe_only=False):
+        order = self.data["order"]
+        owned = self.data["owned"]
+        sent_at = n(self.data["sent_at"])
+        status = eve_return_status(rows,order,owned,sent_at,now)
+        if status == EVE_ALREADY_RESTORED:
+            latest = reread()
+            read_at = self.clock() if self.clock else now
+            if eve_return_status(latest,order,owned,sent_at,read_at) == EVE_ALREADY_RESTORED:
+                self.complete(order,read_at,EVE_ALREADY_RESTORED,latest)
+            else:
+                self.blocked("retour_eve_deja_retabli_non_confirme")
+            return
+        if observe_only:
+            return
+        if status is not None:
+            self.blocked(status)
+            if status != EVE_REPORTS_MISSING or now>=order["end"]:
+                self.mark(now,status,phase="attention")
+            self.trial = None
+            return
+
+        temp = n(a(fresh(rows,EVE,now,ROOM_REPORT_AGE)).get("current_temperature"))
+        outcome = self.evaluate_trial(rows,now)
+        due = (now+self.return_lead>=order["end"] or not self.last.get("circuit")
+               or (order["goal"] is not None and temp is not None and temp>=order["goal"]-.05))
+        if not due:
+            return
+        if not self.legacy_clear() or not self.backend.clear():
+            self.blocked("autre_regulateur_ou_journal_actif")
+            return
+        latest = reread()
+        now = self.clock() if self.clock else now
+        status = eve_return_status(latest,order,owned,sent_at,now)
+        if status == EVE_ALREADY_RESTORED:
+            self.complete(order,now,EVE_ALREADY_RESTORED,latest)
+        elif status is not None:
+            self.blocked(status)
+            self.mark(now,status,phase="attention")
+        else:
+            self.dispatch(order,"returning",now,owned,trial_outcome=outcome)
+
     def step(self,rows,clean,now,reread=None):
         self.last=self.plan(rows,clean,now)
         if not self.enabled:return self.reply()
@@ -1211,6 +1307,10 @@ class Coordinator:
         self.observe_incidents(rows,now,reread)
         phase=self.data["phase"];p=self.data.get("order")
         if phase=="attention":
+            if (isinstance(p,dict) and p.get("eid")==LEAD
+                and validated_record({**self.data,"phase":"active"})):
+                self.eve_return(rows,now,reread,observe_only=True)
+                return
             reason = self.data.get("reason")
             if reason in {
                 "changement_externe_ou_observation_invalide_aucun_ecrasement",
@@ -1233,6 +1333,9 @@ class Coordinator:
                 self.danfoss_return(rows,now,reread)
                 if self.data["phase"]=="active" and now>=p["end"] and self.last.get("dispatch_blocker"):
                     self.quarantine_danfoss(now,self.last["dispatch_blocker"])
+                return
+            if p["eid"]==LEAD:
+                self.eve_return(rows,now,reread)
                 return
             present=[setpoint(rows.get(e,{}),e) for e in refs_for(p["eid"])]
             if all(v==p["before"] for v in present):
@@ -1311,8 +1414,9 @@ class Coordinator:
         baseline={e:{"temperature": z["t"], "goal":z["target"], "trend":z["slope_30m"]}
                   for e,z in watched.items()}
         order={**new,"baseline":baseline}
-        if new["eid"] in DANFOSS:
+        if new["eid"]==LEAD or new["eid"] in DANFOSS:
             order["slot_end"]=zones[new["zone"]]["end"]
+        if new["eid"] in DANFOSS:
             if self.unresolved_incidents():
                 order["isolated_from"]=sorted(self.unresolved_incidents())
         self.dispatch(order,"pending",now,new["refs"])

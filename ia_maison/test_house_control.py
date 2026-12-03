@@ -330,6 +330,105 @@ class CoordinatorTest(unittest.TestCase):
         self.r=snapshot();eve(self.r);self.tick(T);self.tick(T+60)
         self.f.apply(self.r,T+60);self.r[h.FOLLOWER]["context"]["id"]="unconfirmed"
         self.assertEqual(self.tick(T+120),"pending");self.assertEqual(self.tick(T+300),"attention")
+
+    def start_eve(self):
+        self.r = snapshot()
+        eve(self.r)
+        self.start()
+        self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5)])
+
+    def test_eve_restores_both_heads_when_home_switches_to_night(self):
+        self.start_eve()
+        put(self.r, h.HOUSE_STATE, "asleep", T+180)
+        automation = self.r[h.EVE_AUTOMATION]
+        automation.update(last_changed=iso(T), last_updated=iso(T+180))
+        automation["attributes"]["last_triggered"] = iso(T+180)
+        self.assertEqual(self.tick(T+180), "returning")
+        self.f.apply(self.r, T+180)
+        self.assertEqual(self.tick(T+240), "idle")
+        self.assertEqual(self.c.data["reason"], "retour_confirme_dans_ha")
+        self.tick(T+900)
+        self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5), (h.LEAD, 21.5, 21.5)])
+
+    def test_eve_recognizes_manual_return_in_existing_attention_session(self):
+        self.start_eve()
+        # A journal left by 0.2.4.4 after the night guard refused the return.
+        self.c.data["order"].pop("slot_end", None)
+        self.c.mark(T+180, "programme_ou_propriete_modifie_aucun_ecrasement", phase="attention")
+        self.c = h.Coordinator(self.path, self.f, True)
+        put(self.r, h.HOUSE_STATE, "asleep", T+180)
+        for eid in (h.LEAD, h.FOLLOWER):
+            put(self.r, eid, "heat", T+240, context="manual-"+eid, temperature=21.5)
+        self.assertEqual(self.tick(T+240), "idle")
+        self.assertEqual(self.c.data["reason"], "consigne_initiale_deja_retablie")
+        self.assertIsNone(self.c.data["last_evaluation"])
+        self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5)])
+
+    def test_eve_does_not_start_a_boost_after_switch_to_night_on_reread(self):
+        self.r = snapshot()
+        eve(self.r)
+        self.tick(T)
+        now = T+60
+        advance(self.r, now)
+        latest = copy.deepcopy(self.r)
+        put(latest, h.HOUSE_STATE, "asleep", now)
+        self.c.step(self.r, {}, now, lambda: latest)
+        self.r = latest
+        self.assertEqual(self.tick(T+120), "idle")
+        self.assertEqual(self.f.actions, [])
+
+    def test_eve_preserves_changed_manual_setpoint_and_diverging_heads(self):
+        self.start_eve()
+        put(self.r, h.HOUSE_STATE, "asleep", T+180)
+        put(self.r, h.LEAD, "heat", T+180, context="manual", temperature=23.)
+        self.assertEqual(self.tick(T+180), "attention")
+        self.assertEqual(self.c.data["reason"], "consignes_des_tetes_eve_divergentes")
+        self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5)])
+
+    def test_eve_preserves_a_new_manual_target_on_both_heads(self):
+        self.start_eve()
+        put(self.r, h.HOUSE_STATE, "asleep", T+180)
+        for eid in (h.LEAD, h.FOLLOWER):
+            put(self.r, eid, "heat", T+180, context="manual-"+eid, temperature=23.)
+        self.assertEqual(self.tick(T+180), "attention")
+        self.assertEqual(self.c.data["reason"], "consigne_eve_modifiee")
+        self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5)])
+
+    def test_eve_checks_the_room_schedule_again_before_returning(self):
+        self.start_eve()
+        now = T+180
+        advance(self.r, now)
+        put(self.r, h.HOUSE_STATE, "asleep", now)
+        latest = copy.deepcopy(self.r)
+        put(latest, h.EVE_PLAN, "off", now, next_event=iso(T+3600))
+        session = self.c.step(self.r, {}, now, lambda: latest)["session"]
+        self.assertEqual(session["phase"], "attention")
+        self.assertEqual(session["reason"], "creneau_local_eve_modifie")
+        self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5)])
+
+    def test_eve_checks_ownership_of_each_head_again_before_returning(self):
+        self.start_eve()
+        now = T+180
+        advance(self.r, now)
+        put(self.r, h.HOUSE_STATE, "asleep", now)
+        latest = copy.deepcopy(self.r)
+        put(latest, h.FOLLOWER, "heat", now, context="other-writer", temperature=22.)
+        session = self.c.step(self.r, {}, now, lambda: latest)["session"]
+        self.assertEqual(session["phase"], "attention")
+        self.assertEqual(session["reason"], "propriete_de_la_derogation_eve_perdue")
+        self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5)])
+
+    def test_eve_does_not_confirm_or_repeat_a_return_with_one_unattributed_head(self):
+        self.start_eve()
+        put(self.r, h.HOUSE_STATE, "asleep", T+180)
+        self.assertEqual(self.tick(T+180), "returning")
+        self.f.apply(self.r, T+180)
+        self.r[h.FOLLOWER]["context"]["id"] = "other-writer"
+        self.assertEqual(self.tick(T+240), "returning")
+        self.assertEqual(self.tick(T+360), "attention")
+        self.assertEqual(self.c.data["confirmation_blocker"], "contexte_relecture_ha_non_concordant")
+        self.assertNotIn("retour_confirme_dans_ha", [e["event"] for e in self.c.data["events"]])
+        self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5), (h.LEAD, 21.5, 21.5)])
     def test_old_journals(self):
         base=self.path.parent
         self.assertTrue(h.legacy_journals_clear(base))
@@ -949,7 +1048,7 @@ class DashboardTest(unittest.TestCase):
             self.assertFalse(live["enabled"])
             with urlopen(root+"/",timeout=3) as res:body=res.read().decode()
             self.assertIn("Pilotage maison",body)
-            self.assertIn("0.2.4.4",body)
+            self.assertIn(f'<span id="appVersion">{app.APP_VERSION}</span>',body)
         finally:
             server.shutdown();server.server_close();t.join(3)
             with app.LOCK:app.STATUS.clear();app.STATUS.update(old)
