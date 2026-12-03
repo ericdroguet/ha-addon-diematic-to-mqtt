@@ -15,6 +15,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import thermal
 import inertia
+import weather_forecast
 import hydraulic
 from house_control import Coordinator, Backend as HouseBackend, legacy_journals_clear, refresh_room_reports
 from supervised_transport import _safe_opener
@@ -662,8 +663,8 @@ def hour_distance(a,b):
     d=abs(int(a//3600)%24-int(b//3600)%24)
     return min(d,24-d)
 
-def energy_forecast(hours,now,settings,outdoor,history,key):
-    if outdoor is None or settings is None:
+def energy_forecast(hours,now,settings,outdoor,history,key,*,temperatures=None):
+    if settings is None or (outdoor is None and temperatures is None):
         return {"estimate":None,"reason":"missing_configuration_or_weather"}
     eligible=[h for h in history if h["hour"]+3600<=now and h["settings"]==settings
               and energy_rate(h,key) is not None and h["mean"].get("outdoor") is not None
@@ -671,16 +672,19 @@ def energy_forecast(hours,now,settings,outdoor,history,key):
     predictions=[]
     for n in range(hours):
         t=now+n*3600
+        expected=outdoor if temperatures is None else temperatures[n]
         candidates=[h for h in eligible if hour_distance(t,h["hour"])<=2
-                    and abs(h["mean"]["outdoor"]-outdoor)<=3]
-        candidates.sort(key=lambda h: abs(h["mean"]["outdoor"]-outdoor)+hour_distance(t,h["hour"]))
+                    and abs(h["mean"]["outdoor"]-expected)<=3]
+        candidates.sort(key=lambda h: abs(h["mean"]["outdoor"]-expected)+hour_distance(t,h["hour"]))
         candidates=candidates[:12]
         if len(candidates)<3 or len({h["hour"]//86400 for h in candidates})<2:
             return {"estimate":None,"reason":"insufficient_comparable_hours","matched_forecast_hours":n}
         rates=[energy_rate(h,key) for h in candidates]
         predictions.append(sum(rates)/len(rates))
     return {"estimate":round(sum(predictions),2),"matched_forecast_hours":hours,
-            "assumption":"constant_outdoor_temperature_and_unchanged_settings",
+            "assumption":("constant_outdoor_temperature_and_unchanged_settings" if temperatures is None
+                          else "forecast_outdoor_temperature_and_unchanged_settings"),
+            "weather_forecast_used":temperatures is not None,
             "validated":False}
 
 def energy_compare(history,settings):
@@ -772,7 +776,7 @@ class EnergyObserver(SettingsJournal):
         if not self.error:
             atomic_json(self.path,self.data)
 
-    def view(self,now):
+    def view(self,now,rows=None):
         all_hours=[energy_hour_view(h) for h in self.data["hours"].values() if h["hour"]+3600<=now]
         all_hours.sort(key=lambda h:h["hour"])
         prev=self.data["prev"] or {}
@@ -789,8 +793,20 @@ class EnergyObserver(SettingsJournal):
             if out["fuel_l"] is not None and prev.get("fuel_price") is not None:
                 out["fuel_cost_estimated_eur"]=round(out["fuel_l"]*prev["fuel_price"],2)
             balances[str(n)]=out
-        predictions={str(h):{k:energy_forecast(h,end,settings,outdoor,all_hours,k)
-                              for k in ("fuel_l","electric_kwh","ecs_kwh")} for h in (6,24,72)}
+        weather_rows=[inertia.weather(rows or {},now,now+(offset+.5)*3600) or {}
+                      for offset in range(72)]
+        predictions={}
+        for hours in (6,24,72):
+            forecast=weather_rows[:hours]
+            sources={row.get("source") for row in forecast}
+            use_forecast=None not in sources and len(sources)==1
+            temperatures=[row["temp"] for row in forecast] if use_forecast else None
+            predictions[str(hours)]={}
+            for key in ("fuel_l","electric_kwh","ecs_kwh"):
+                result=energy_forecast(hours,now if use_forecast else end,settings,outdoor,all_hours,key,
+                                       temperatures=temperatures)
+                result["weather_source"]=forecast[0]["source"] if use_forecast else "observed_constant"
+                predictions[str(hours)][key]=result
         # Retrospective, time-ordered one-hour validation versus recent mean.
         scores={}
         for key in ("fuel_l","electric_kwh","ecs_kwh"):
@@ -815,7 +831,9 @@ class EnergyObserver(SettingsJournal):
                 "replay":self.replay,"error":self.error,"control":False,
                 "fuel_source":"existing_burner_runtime_estimate_not_meter",
                 "electric_source":"sampled_whole_home_power_not_heating_only",
-                "ecs_electric_source":"sampled_ecs_power","weather_forecast_used":False}
+                "ecs_electric_source":"sampled_ecs_power",
+                "weather_forecast_used":any(result.get("weather_forecast_used",False)
+                                            for outputs in predictions.values() for result in outputs.values())}
 
 
 
@@ -1929,6 +1947,10 @@ def main():
     days = max(30,min(365,int(options.get("retention_days",365))))
     max_bytes = max(1,min(8,int(options.get("max_storage_gib",5))))*1024**3
     DATA.mkdir(parents=True, exist_ok=True)
+    forecast_opener=_safe_opener()
+    forecast_cache=weather_forecast.ForecastCache(
+        DATA/"weather_forecast.json",atomic_json,lambda:weather_forecast.fetch(forecast_opener))
+    threading.Thread(target=forecast_cache.run,args=(stopping,),name="weather-forecast",daemon=True).start()
     house_enabled=options.get("house_control_enabled") is True
     house=Coordinator(DATA/"house_control.json",HouseBackend(os.environ.get("SUPERVISOR_TOKEN","")),
                        enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA),
@@ -2046,6 +2068,7 @@ def main():
             rows = clean(raw,now)
             if not rows:
                 raise ValueError("no usable entity records")
+            forecast_cache.inject(rows,now)
             try:
                 house_view=house.step({r["entity_id"]:r for r in raw},rows,time.time(),
                                      lambda:({r["entity_id"]:r for r in read_house_snapshot()} if not stopping.is_set() else {}))
@@ -2081,7 +2104,7 @@ def main():
                 energy.observe(now,rows)
                 if now-last_energy_save>=300:
                     energy.checkpoint(now)
-                    energy_view=energy.view(now)
+                    energy_view=energy.view(now,rows)
                     last_energy_save=now
             except Exception as exc:
                 energy.error=type(exc).__name__
@@ -2219,7 +2242,11 @@ def main():
                     inertia_view={"control":False,"status":"observation","live":inertia_live.report(),
                       "historical":{k:m.report() for k,m in inertia_seeds.items()},
                       "scenarios":{k:m.scenarios(now,rows,profiles) for k,m in inertia_seeds.items()},
-                      "future_targets":targets,"weather":{str(h):inertia.weather(rows,now,now+h*3600) for h in LONG_HOURS}}
+                      "future_targets":targets,
+                      "weather":{str(h):inertia.weather(rows,now,now+h*3600) for h in (.5,*LONG_HOURS)},
+                      "weather_cache":{"available":rows[weather_forecast.ENTITY]["q"]=="ok",
+                                       "age_seconds":rows[weather_forecast.ENTITY]["age"],
+                                       "error":rows[weather_forecast.ENTITY]["a"]["error"]}}
                     if now-last_inertia_save>=300:
                         atomic_json(DATA/"inertia_live.json",{"schema":1,"rooms":inertia_live.rooms})
                         last_inertia_save=now
