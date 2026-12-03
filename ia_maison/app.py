@@ -53,7 +53,7 @@ def installed_version():
     try:
         manifest=Path(__file__).with_name("config.yaml").read_text(encoding="utf-8")
         for line in manifest.splitlines():
-            match=re.fullmatch(r'version:\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-(?:phase|pilot)\.[0-9]+)?)"\s*',line)
+            match=re.fullmatch(r'version:\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-(?:phase|pilot|codex)\.[0-9]+)?)"\s*',line)
             if match:
                 return match.group(1)
         return "inconnue"
@@ -205,17 +205,7 @@ def atomic_json(path, data):
     finally:
         os.close(fd)
 
-def prune(root, days, max_bytes, now):
-    files = sorted(root.glob("obs-*.jsonl.gz"), key=lambda p: p.stat().st_mtime)
-    total = sum(p.stat().st_size for p in files)
-    for p in files:
-        st = p.stat()
-        if st.st_mtime < now - days * 86400 or total > max_bytes:
-            total -= st.st_size
-            p.unlink()
-    return total
-
-def archive(root, row, now):
+def archive(root, row, now, remaining_bytes=None):
     if shutil.disk_usage(root).free < 5 * 1024**3:
         raise OSError("reserve disque de 5 Gio atteinte")
     hour = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y%m%d-%H")
@@ -223,6 +213,8 @@ def archive(root, row, now):
     # Each sample is a standalone gzip member with CRC; never append to a prior boot.
     payload = json.dumps(row, allow_nan=False, separators=(",", ":")).encode() + b"\n"
     blob = gzip.compress(payload, compresslevel=3)
+    if remaining_bytes is not None and len(blob) > remaining_bytes:
+        return 0
     with path.open("ab") as f:
         f.write(blob)
         f.flush()
@@ -1947,7 +1939,8 @@ def main():
             threading.Thread(target=watch_pilot,daemon=True,name="supervised-pilot").start()
     def active_read():
         raw=read_states();return raw,clean(raw,time.time())
-    active=ActiveController(DATA/"active_control.json",ActiveBackend(os.environ.get("SUPERVISOR_TOKEN",""),active_read),enabled=options.get("active_circuit_c_enabled") is True)
+    active=ActiveController(DATA/"active_control.json",ActiveBackend(os.environ.get("SUPERVISOR_TOKEN",""),active_read),enabled=options.get("active_circuit_c_enabled") is True,poll_seconds=interval,
+        allow_boost=options.get("circuit_c_allow_boost") is True)
     # Do not run two independent command authorities simultaneously.
     if active.enabled and options.get("supervised_pilot_enabled") is True:
         active.enabled=False
@@ -2005,7 +1998,7 @@ def main():
     last_diagnostic=0
     server = ThreadingHTTPServer(("0.0.0.0",8099), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    LOG.info("Observation seule; aucun service HA ni API externe; intervalle=%ss",interval)
+    LOG.info("Boucle IA Maison: circuit C actif=%s, intervalle=%ss",active.enabled,interval)
     replay_thread=threading.Thread(target=historical_worker,args=(DATA,(PROFILES or {}).get("rooms",{}),time.time()),daemon=True)
     replay_thread.start()
     replay_validators=None
@@ -2018,7 +2011,6 @@ def main():
         if saved.get("schema")==1:inertia_live=inertia.Inertia(saved.get("rooms",{}))
     except (OSError,ValueError,TypeError):pass
     last_long_save=0
-    last_prune = 0
     last_save = 0
     last_shadow_save = 0
     last_solar_save = 0
@@ -2033,12 +2025,16 @@ def main():
             rows = clean(raw,now)
             if not rows:
                 raise ValueError("no usable entity records")
-            if now-last_prune >= 3600:
-                prune(DATA,days,max_bytes,now)
-                last_prune=now
             with KNOWLEDGE_LOCK:
                 CATALOG=make_catalog(rows)
-            size=archive(DATA,{"schema":1,"ts":now,"boot":BOOT,"entities":rows},now)
+            size = 0
+            storage = sum(p.stat().st_size for p in DATA.glob("obs-*.jsonl.gz"))
+            if storage < max_bytes:
+                try:
+                    size = archive(DATA,{"schema":1,"ts":now,"boot":BOOT,"entities":rows},
+                                   now, remaining_bytes=max_bytes-storage)
+                except OSError as exc:
+                    LOG.warning("Archivage suspendu: %s", exc)
             try:
                 changed=journal.observe(now,rows)
                 if changed:
@@ -2219,7 +2215,7 @@ def main():
                           entities=len(rows), quality=q, room_predictions=preds, snapshot_bytes=size,
                           boot=BOOT, consecutive=consecutive, last_error=None,
                           session_samples=total_cycles, session_failures=failures,
-                          storage_bytes=sum(p.stat().st_size for p in DATA.glob("obs-*.jsonl.gz")),
+                          storage_bytes=storage+size,
                           storage_limit_bytes=max_bytes, retention_days=days, poll_seconds=interval,
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
@@ -2234,7 +2230,8 @@ def main():
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
                               "predictions":solar_preds,"error":solar_error,"control":False})
             try:
-                active_view=active.step(rows,now)
+                active_view=active.step(rows,now,hydraulics=hs,
+                    forecasts={**shadow_preds, **solar_preds},room_inertia=inertia_view.get("live"))
                 update_status(active_circuit_c=active_view,autonomous_control=active.enabled,control=active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
             except Exception as exc:
                 LOG.warning("Controle circuit C: %s",type(exc).__name__)

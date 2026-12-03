@@ -134,3 +134,80 @@ cycles courts. Jauge et stock estimé distingués, aucun recalage automatique.
 
 ## 0.2.0 Preview — consultation seule
 Journal accessible depuis le tableau de bord historique (lien en bas). Lecture du cache existant, profils et annotations déjà chargés, navigation dans les archives fermées. Pas de migration ni de commande. Le moteur de décision et le cockpit de recherche G restent hors production. Aucune économie attribuée. Même slug, mêmes options et rétention. Retour possible par restauration de la sauvegarde ciblée de l'application.
+
+## 0.2.3-codex.1 — boucle autonome du circuit C
+
+L'option existante `active_circuit_c_enabled` active la boucle périodique
+intégrée à `app.py`. Elle reste désactivée par défaut. Le pilote supervisé doit
+être désactivé et le Supervisor doit confirmer que l'ancien régulateur du
+circuit C est arrêté et en démarrage manuel. L'extension de la limite
+de jour à 23,5 °C requiert l'option `circuit_c_allow_boost`, désactivée par
+défaut jusqu'à validation de la marge sur l'installation. Cette option
+autorise la plage une fois pour toutes. Chaque décision demeure automatique.
+Pour retirer l'autorisation de hausse, désactiver cette option en laissant
+la boucle active jusqu'à confirmation du retour à 23 °C. Pour arrêter la
+boucle alors qu'un essai est en cours, remettre la consigne de référence
+via la régulation native après avoir vérifié l'état ECS et le journal.
+
+### Décisions et vérification
+
+- **Déficit réparti.** Après 15 minutes de déficit persistant dans au moins deux
+  pièces demandant du chauffage, le moteur peut passer la consigne de jour de
+  23 à 23,5 °C. Le Wilo doit fournir des mesures corroborées par son compteur de
+  vie, le circuit doit délivrer de la chaleur et le départ doit suivre la
+  consigne calculée avec une marge sous le plafond. La correction décale la
+  demande transmise à la régulation native du départ, de la V3V et du brûleur.
+- **Déficit local ou distribution suspecte.** Une seule pièce froide alors que
+  de la chaleur circule, un défaut Wilo ou un débit estimé très faible
+  interdisent une hausse centrale. La demande du thermostat, la chaleur
+  estimée au circuit et la réponse ambiante restent trois observations
+  distinctes. Le code disponible ne fournit ni preuve du débit par radiateur
+  ni contrat de commande Wilo avec relecture confirmée.
+- **Marge de confort.** Une baisse à 22,5 °C exige une marge présente et
+  projetée dans les douze pièces. Une pièce indisponible ne bloque pas une
+  correction de confort répartie. Les prévisions issues des modèles thermique
+  et solaire pèsent sur la projection lorsque leur erreur historique est
+  inférieure à celle de la persistance. Le planning Danfoss, la météo locale
+  déjà collectée et les coefficients de refroidissement existants modulent le
+  besoin à 30 minutes. Une hausse solaire observée peut aussi apparaître dans
+  la trajectoire de température.
+- **Autorité et récupération.** La fenêtre de jour, le mode automatique, la
+  priorité ECS, les limites de température et l'exclusion entre régulateurs
+  restent applicables. Le journal existant mémorise chaque tentative avant
+  l'envoi. La consigne et sa révision sont relues via Home Assistant. Une
+  écriture ambiguë ne part pas une seconde fois. Une intervention externe
+  l'emporte. À expiration, le retour à 23 °C attend la confirmation que
+  l'ECS primaire est au repos. Une coupure ne prolonge pas l'essai.
+- **Mesure de réponse.** Le journal conserve la variation des températures
+  comparables et, lorsque disponible, la variation de l'estimation de fioul.
+  Une réponse défavorable allonge l'intervalle avant un nouvel essai du même
+  type. Un redémarrage ou un trou de mesures invalide le score. Ces observations
+  ne permettent pas d'attribuer une économie de fioul à une décision isolée.
+
+Les thermostats sont considérés selon leur cadence de remontée, avec une
+fenêtre maximale d'une heure. Un état Diematic stable peut être corroboré par
+une lecture Modbus récente et concordante. La télémétrie hydraulique suit les
+fenêtres du module Wilo et des Shelly. Un arrêt de remontées n'est jamais
+remplacé par des valeurs fabriquées.
+
+Les fichiers d'apprentissage et le journal utilisent les chemins existants.
+Lorsque le quota d'archives ou la réserve disque est atteint, la collecte
+arrête d'ajouter des enregistrements bruts et conserve les fichiers présents.
+L'option historique `retention_days` reste acceptée pour la compatibilité des
+installations. Elle ne déclenche plus de suppression automatique.
+
+### Validation et périmètre matériel
+
+`python -m unittest -v test_active_control` exerce le contrôleur, le journal et
+la télémétrie hydraulique sur des scénarios simulés, dont le déficit local
+avec départ chaud, le débit insuffisant, le déficit réparti avec récupération,
+l'apport solaire et la reprise après coupure avec priorité ECS.
+
+La commande porte sur la consigne de jour du circuit C. La pente, les
+temporisations du brûleur, le Wilo, les objectifs Danfoss/Eve et les bascules
+Tempo/ECS restent régis par leurs contrôleurs actuels. La mesure indépendante
+de l'émission par pièce et la confirmation du contrat d'écriture du Wilo
+restent nécessaires pour automatiser la correction hydraulique locale.
+Les archives et les profils de l'installation résident sur le Raspberry Pi.
+Les scénarios de cette branche ne mesurent ni le confort à Meylan ni la
+consommation réelle de fioul.

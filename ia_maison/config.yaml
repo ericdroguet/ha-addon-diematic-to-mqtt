@@ -1,7 +1,7 @@
 name: "IA Maison - Meylan"
-version: "0.2.2"
+version: "0.2.3-codex.1"
 slug: ia_maison
-description: "Régulation bornée circuit C selon les pièces, opt-in"
+description: "Régulation autonome bornée du circuit C selon le confort"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
 arch:
   - aarch64
@@ -19,12 +19,14 @@ panel_title: IA Maison
 options:
   supervised_pilot_enabled: false
   active_circuit_c_enabled: false
+  circuit_c_allow_boost: false
   poll_seconds: 60
   retention_days: 365
   max_storage_gib: 5
 schema:
   supervised_pilot_enabled: bool
   active_circuit_c_enabled: bool
+  circuit_c_allow_boost: bool
   poll_seconds: "int(30,300)"
   retention_days: "int(30,365)"
   max_storage_gib: "int(1,8)"
