@@ -1,7 +1,7 @@
 name: "IA Maison - Meylan"
-version: "0.2.2"
+version: "0.2.3"
 slug: ia_maison
-description: "Régulation bornée circuit C selon les pièces, opt-in"
+description: "Arbitrage et commandes locales Danfoss, Ève et circuit C, sur activation"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
 arch:
   - aarch64
@@ -17,12 +17,14 @@ ingress_port: 8099
 panel_icon: mdi:brain
 panel_title: IA Maison
 options:
+  house_control_enabled: false
   supervised_pilot_enabled: false
   active_circuit_c_enabled: false
   poll_seconds: 60
   retention_days: 365
   max_storage_gib: 5
 schema:
+  house_control_enabled: bool
   supervised_pilot_enabled: bool
   active_circuit_c_enabled: bool
   poll_seconds: "int(30,300)"

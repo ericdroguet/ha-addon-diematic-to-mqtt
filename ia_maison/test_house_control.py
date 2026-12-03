@@ -1,0 +1,253 @@
+import copy
+import datetime as dt
+import gzip
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import house_control as h
+
+T=dt.datetime(2026,12,3,12,tzinfo=h.PARIS).timestamp()
+F=dt.timezone.utc
+def iso(t):return dt.datetime.fromtimestamp(t,F).isoformat()
+def put(rows,e,state,t=T,context=None,**attrs):
+    rows[e]={"entity_id":e,"state":str(state),"attributes":attrs,"last_reported":iso(t),
+             "last_updated":iso(t),"context":{"id":context or "initial-"+e}}
+def snapshot(t=T):
+    out={}
+    for e,s in [(h.HOUSE_MODE,"schedule"),(h.HOUSE_STATE,"at_home"),("select.zone_c_mode","AUTO"),(h.DAY,23.)]:put(out,e,s,t)
+    put(out,h.PROOF,t,t,read_at=t,hot_water_pump="off",zone_c_pump="on",zone_c_departure_temp=52,ext_temp=4.5)
+    for k,v in {"debit_estime":2.4,"code_defaut_wilo":0,"erreurs_consecutives":0,"puissance_electrique":37,
+                "mode_regulation_brut":4,"consigne_bus_relative":64.5,"compteur_vie_module":22000}.items():put(out,h.WILO+k,v,t)
+    put(out,"sensor.shellyplusuni_c88a7beb1558_temperature_2",52,t)
+    put(out,"sensor.shellyplusuni_c88a7beb1558_temperature",46,t)
+    for e,v in h.DANFOSS.items():
+        put(out,e,"auto",t,temperature=21.5,at_home_setpoint=21.5,current_temperature=21.8,
+          room_state="Normal",schedule={d:["06:00-22:00"] for d in h.DAYS},hvac_action="idle")
+        put(out,v,"schedule",t)
+    return out
+def cold(rows,e,temp=20.3):
+    rows[e]["attributes"].update(current_temperature=temp,hvac_action="heating")
+def advance(rows,t,modbus=True):
+    for e in rows:
+        if e==h.DAY:continue
+        rows[e]["last_reported"]=iso(t)
+    if modbus:
+        rr=rows[h.PROOF];rr["state"]=str(t);rr["attributes"]["read_at"]=t
+
+def eve(rows,t=T,temp=20.0):
+    for e in (h.EVE,h.LEAD,h.FOLLOWER):put(rows,e,"heat",t,temperature=21.5,current_temperature=temp,hvac_action="heating")
+    put(rows,h.EVE_PLAN,"off",t,next_event=iso(t+7200));put(rows,h.EVE_AUTOMATION,"on",t)
+    put(rows,h.EVE_ABSENT,"off",t);put(rows,h.EVE_COMFORT,21.5,t)
+
+class Fake:
+    def __init__(self):self.actions=[];self.bus=True;self.confirm=True
+    def clear(self):return self.bus
+    def write(self,eid,target,baseline):
+        self.actions.append((eid,target,baseline))
+        return {key:f"write-{len(self.actions)}-{key}" for key in h.refs_for(eid)} if self.confirm else None
+    def apply(self,rows,now):
+        eid,target,_=self.actions[-1]
+        for key in h.refs_for(eid):
+            row=rows[key];row["context"]={"id":f"write-{len(self.actions)}-{key}"}
+            if eid==h.DAY:row["state"]=str(target)
+            else:row["attributes"]["temperature"]=target
+        if eid==h.LEAD:rows[h.EVE]["attributes"]["temperature"]=target
+
+class DecisionTest(unittest.TestCase):
+    def pick(self,r):return h.Decision().run(r,{},T)
+    def test_selects_any_eligible_danfoss(self):
+        for eid in h.DANFOSS:
+            with self.subTest(eid=eid):
+                r=snapshot();cold(r,eid)
+                d=self.pick(r)
+                self.assertEqual((d["duty"],d["order"]["eid"],d["order"]["want"]),("Danfoss",eid,22.))
+    def test_excludes_mitsubishi_old_valeric_and_manual(self):
+        r=snapshot();e="climate.chambre_invite";cold(r,e)
+        r[h.DANFOSS[e]]["state"]="manual"
+        put(r,"climate.cuisine","heat",temperature=25,current_temperature=10)
+        put(r,"climate.chambre_valeric","auto",temperature=25,current_temperature=10)
+        d=self.pick(r);self.assertIsNone(d["order"]);self.assertEqual(d["excluded"][e],"manuel_preserve")
+    def test_selects_eve_as_one_zone_not_two(self):
+        r=snapshot();eve(r);d=self.pick(r)
+        self.assertEqual((d["duty"],d["order"]["zone"]),("Ève",h.EVE))
+        self.assertEqual(set(d["order"]["refs"]),{h.LEAD,h.FOLLOWER})
+    def test_eve_override_preserved(self):
+        r=snapshot();eve(r)
+        for e in (h.EVE,h.LEAD,h.FOLLOWER):r[e]["attributes"]["temperature"]=22
+        self.assertIsNone(self.pick(r)["order"])
+    def test_avoid_imminent_program_transition(self):
+        r=snapshot();eve(r);r[h.EVE_PLAN]["attributes"]["next_event"]=iso(T+240)
+        self.assertIsNone(self.pick(r)["order"])
+    def test_absence_ecs_and_stale_proof(self):
+        for e,k,v in [(h.HOUSE_STATE,"state","away"),(h.PROOF,"hot_water_pump","on"),(h.PROOF,"read_at",T-100)]:
+            r=snapshot();cold(r,"climate.cuisine_2")
+            if k=="state":r[e][k]=v
+            else:r[e]["attributes"][k]=v
+            self.assertIsNone(self.pick(r)["order"])
+    def test_marks_wilo_bottleneck_without_speculative_write(self):
+        r=snapshot()
+        for e in ("climate.cuisine_2","climate.salon_tv","climate.bureau"):cold(r,e)
+        r[h.FLOW]["state"]="1.0"
+        d=self.pick(r);self.assertEqual(d["duty"],"Wilo");self.assertIsNone(d["order"])
+    def test_warm_circuit_does_not_block_local_and_c_is_not_raised(self):
+        r=snapshot();cold(r,"climate.cuisine_2")
+        r[h.PROOF]["attributes"]["zone_c_departure_temp"]=59.2
+        self.assertEqual(self.pick(r)["order"]["eid"],"climate.cuisine_2")
+    def test_one_cold_room_does_not_raise_boiler(self):
+        r=snapshot();cold(r,"climate.cuisine_2");r[h.PROOF]["attributes"]["zone_c_departure_temp"]=39
+        self.assertIsNone(self.pick(r)["order"])
+    def test_collective_shortfall_and_low_supply_raise_day_only(self):
+        r=snapshot();eids=("climate.cuisine_2","climate.salon_tv","climate.bureau")
+        for e in h.DANFOSS:r[e]["attributes"]["current_temperature"]=21.5
+        for e in eids:cold(r,e)
+        r[h.PROOF]["attributes"]["zone_c_departure_temp"]=39
+        d=h.Decision();d.history.extend((T-i,{e:(20.4,21.5) for e in eids}) for i in (360,240,120))
+        p=d.run(r,{},T)["order"];self.assertEqual((p["eid"],p["want"]),(h.DAY,23.5))
+    def test_warm_stable_rooms_and_weather_allow_small_reduction(self):
+        r=snapshot();d=h.Decision()
+        d.history.extend((T-i,{e:(21.8,21.5) for e in h.DANFOSS}) for i in (360,240,120))
+        with patch.object(h,"environment",return_value={"outside_30m":5,"ghi":30,"sun":15,"cloud":60}):
+            p=d.run(r,{},T)["order"]
+        self.assertEqual((p["eid"],p["want"]),(h.DAY,22.5))
+    def test_keeps_signed_delta(self):
+        r=snapshot();r["sensor.shellyplusuni_c88a7beb1558_temperature"]["state"]="55"
+        d=self.pick(r);self.assertEqual(d["hydraulic"]["delta"],-3.);self.assertLess(d["hydraulic"]["kw"],0.)
+    def test_reads_recent_archives_without_modifying_them(self):
+        d=h.Decision()
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"obs-2026-12-03-11.jsonl.gz"
+            with gzip.open(p,"wt") as f:
+                json.dump({"ts":T-60,"entities":{"climate.salon_tv":{"q":"ok","age":100,"a":{"current_temperature":20.3,"temperature":21.5}}}},f)
+            before=p.read_bytes()
+            d.seed(tmp,T)
+            self.assertEqual(d.history[0][1]["climate.salon_tv"],(20.3,21.5))
+            self.assertEqual(p.read_bytes(),before)
+
+class CoordinatorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.path=Path(self.tmp.name)/"journal.json";self.f=Fake()
+        self.c=h.Coordinator(self.path,self.f,True);self.r=snapshot();cold(self.r,"climate.cuisine_2")
+    def tick(self,t,update=True):
+        advance(self.r,t,update)
+        return self.c.step(self.r,{},t)["session"]["phase"]
+    def start(self):
+        self.assertEqual(self.tick(T),"idle")
+        self.assertEqual(self.tick(T+60),"pending")
+        self.f.apply(self.r,T+60)
+        self.assertEqual(self.tick(T+120),"active")
+    def test_initial_retained_proof_not_enough(self):
+        self.tick(T);self.tick(T+60,False);self.assertEqual(self.f.actions,[])
+    def test_actual_cycle_two_writes_and_dwell(self):
+        self.start();self.r["climate.cuisine_2"]["attributes"]["current_temperature"]=21.5
+        self.assertEqual(self.tick(T+180),"returning")
+        self.f.apply(self.r,T+180);self.assertEqual(self.tick(T+240),"idle")
+        self.assertEqual(self.f.actions,[("climate.cuisine_2",22.,21.5),("climate.cuisine_2",21.5,21.5)])
+        self.assertEqual(self.c.reply()["session"]["events"][-1]["end_temp"],21.5)
+        cold(self.r,"climate.salon_tv")
+        self.assertEqual(self.tick(T+300),"idle");self.assertEqual(len(self.f.actions),2)
+    def test_escalates_once_when_local_response_is_insufficient(self):
+        self.start()
+        self.assertEqual(self.tick(T+540),"pending")
+        self.assertEqual(self.f.actions[-1],("climate.cuisine_2",23.,21.5))
+        self.f.apply(self.r,T+540)
+        self.assertEqual(self.tick(T+600),"active")
+        self.assertEqual(self.tick(T+660),"active")
+        self.assertEqual(len(self.f.actions),2)
+        self.r["climate.cuisine_2"]["attributes"]["current_temperature"]=21.5
+        self.assertEqual(self.tick(T+720),"returning")
+        self.assertEqual(self.f.actions[-1],("climate.cuisine_2",21.5,21.5))
+    def test_disablement_is_readonly(self):
+        self.c.enabled=False;self.tick(T);self.tick(T+60);self.assertEqual(self.f.actions,[])
+    def test_protects_manual_even_when_same_numeric_setting(self):
+        self.start();self.r["climate.cuisine_2"]["context"]["id"]="new-person"
+        self.assertEqual(self.tick(T+180),"attention");self.assertEqual(len(self.f.actions),1)
+    def test_unattributed_send_not_replayed(self):
+        self.f.confirm=False;self.tick(T);self.tick(T+60);self.f.apply(self.r,T+60)
+        self.c=h.Coordinator(self.path,self.f,True)
+        self.assertEqual(self.tick(T+300),"attention");self.assertEqual(len(self.f.actions),1)
+    def test_restart_expiry_restores_only_if_still_owned(self):
+        self.start();self.c=h.Coordinator(self.path,self.f,True)
+        self.assertEqual(self.tick(T+1200),"returning");self.assertEqual(len(self.f.actions),2)
+    def test_no_second_controller(self):
+        self.f.bus=False;self.tick(T);self.tick(T+60);self.assertEqual(self.f.actions,[])
+    def test_legacy_journal_and_manual_intent_are_read_at_dispatch(self):
+        self.c.legacy_clear=lambda:False;self.tick(T);self.tick(T+60);self.assertEqual(self.f.actions,[])
+        self.c.legacy_clear=lambda:True
+        t=T+120;advance(self.r,t);changed=copy.deepcopy(self.r)
+        changed[h.DANFOSS["climate.cuisine_2"]]["state"]="manual"
+        self.c.step(self.r,{},t,lambda:changed);self.assertEqual(self.f.actions,[])
+    def test_eve_half_write_not_counted(self):
+        self.r=snapshot();eve(self.r);self.tick(T);self.tick(T+60)
+        self.f.apply(self.r,T+60);self.r[h.FOLLOWER]["context"]["id"]="unconfirmed"
+        self.assertEqual(self.tick(T+120),"pending");self.assertEqual(self.tick(T+300),"attention")
+    def test_old_journals(self):
+        base=self.path.parent
+        self.assertTrue(h.legacy_journals_clear(base))
+        p=base/"supervised_pilot.json";p.write_text('{"schema":1,"current":null,"history":[]}')
+        self.assertTrue(h.legacy_journals_clear(base))
+        p.write_text('{"schema":1,"current":{"phase":"manual_attention"},"history":[]}')
+        self.assertFalse(h.legacy_journals_clear(base))
+    def test_allowlist_rejects_wilo_ecs_and_arbitrary_ac(self):
+        b=h.Backend("",opener=lambda *args: self.fail("unexpected I/O"))
+        for e in ("climate.cuisine",h.FLOW,"climate.hot_water_climate"):
+            with self.assertRaises(ValueError):b.write(e,22,21.5)
+        with self.assertRaises(ValueError):b.write(h.DAY,24,23)
+
+class BackendTest(unittest.TestCase):
+    def write(self,eid,target,baseline,rows):
+        calls=[]
+        class Response:
+            def __init__(self,url):self.url=url
+            def __enter__(self):return self
+            def __exit__(self,*args):return None
+            def geturl(self):return self.url
+            def getcode(self):return 200
+            def read(self,sz):return json.dumps(rows).encode()
+        def open_req(req,timeout):
+            calls.append((req.full_url,json.loads(req.data),req.get_method()))
+            return Response(req.full_url)
+        b=h.Backend("fake",open_req)
+        return b.write(eid,target,baseline),calls
+    def test_eve_sends_one_service_call_and_requires_both_results(self):
+        r=snapshot();eve(r)
+        for e in (h.LEAD,h.FOLLOWER):r[e]["attributes"]["temperature"]=22.
+        receipt,calls=self.write(h.LEAD,22.,21.5,[r[h.LEAD],r[h.FOLLOWER]])
+        self.assertEqual(set(receipt),{h.LEAD,h.FOLLOWER})
+        self.assertEqual(calls,[(h.ROOT+"/services/climate/set_temperature",{"entity_id":[h.LEAD,h.FOLLOWER],"temperature":22.},"POST")])
+        self.assertIsNone(self.write(h.LEAD,22.,21.5,[r[h.LEAD]])[0])
+    def test_diematic_sends_virtual_day_only(self):
+        r=snapshot();r[h.DAY]["state"]="23.5"
+        receipt,calls=self.write(h.DAY,23.5,23.,[r[h.DAY]])
+        self.assertEqual(set(receipt),{h.DAY})
+        self.assertEqual(calls,[(h.ROOT+"/services/number/set_value",{"entity_id":h.DAY,"value":23.5},"POST")])
+
+class DashboardTest(unittest.TestCase):
+    def test_decision_served_from_normal_ingress_routes(self):
+        import app
+        import threading
+        from urllib.request import urlopen
+        r=snapshot();cold(r,"climate.entree")
+        with tempfile.TemporaryDirectory() as tmp:
+            d=h.Coordinator(Path(tmp)/"j.json",Fake(),False)
+            view=d.step(r,app.clean(list(r.values()),T),T)
+        with app.LOCK:old=app.STATUS.copy()
+        app.update_status(house_control=view)
+        server=app.ThreadingHTTPServer(("127.0.0.1",0),app.Handler)
+        t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
+        root=f"http://127.0.0.1:{server.server_port}"
+        try:
+            with urlopen(root+"/api/status/house_control",timeout=3) as res:live=json.load(res)
+            self.assertEqual(live["decision"]["proposed"]["zone"],"climate.entree")
+            self.assertNotIn("refs",live["decision"]["proposed"])
+            self.assertFalse(live["enabled"])
+            with urlopen(root+"/",timeout=3) as res:body=res.read().decode()
+            self.assertIn("Pilotage maison",body)
+            self.assertIn("0.2.3",body)
+        finally:
+            server.shutdown();server.server_close();t.join(3)
+            with app.LOCK:app.STATUS.clear();app.STATUS.update(old)
+
+if __name__=="__main__":unittest.main()

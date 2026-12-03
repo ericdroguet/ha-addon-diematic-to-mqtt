@@ -1,4 +1,4 @@
-"""Read-only local observation. No HA service calls, no external API."""
+"""IA Maison: local observation and explicit opt-in heating control."""
 import datetime as dt
 import gzip
 import json
@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import threading
 import time
 import urllib.request
@@ -15,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import thermal
 import inertia
 import hydraulic
+from house_control import Coordinator, Backend as HouseBackend, legacy_journals_clear
 from active_control import Controller as ActiveController, Backend as ActiveBackend
 from phase_observer import PhaseObserver, empty_view as empty_phase_view
 from supervised_web import SupervisedWeb
@@ -1923,13 +1925,21 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global KNOWLEDGE,CATALOG,PROFILES
+    stopping=threading.Event()
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM,lambda *_:stopping.set())
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     options = json.loads(Path("/data/options.json").read_text())
     interval = max(30, min(300, int(options.get("poll_seconds",60))))
     days = max(30,min(365,int(options.get("retention_days",365))))
     max_bytes = max(1,min(8,int(options.get("max_storage_gib",5))))*1024**3
     DATA.mkdir(parents=True, exist_ok=True)
-    if options.get("supervised_pilot_enabled") is True:
+    house_enabled=options.get("house_control_enabled") is True
+    house=Coordinator(DATA/"house_control.json",HouseBackend(os.environ.get("SUPERVISOR_TOKEN","")),
+                       enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA))
+    house.seed(DATA,time.time())
+    house_exclusive=house_enabled or house.data["phase"]!="idle"
+    if options.get("supervised_pilot_enabled") is True and not house_exclusive:
         supervisor_token=os.environ.get("SUPERVISOR_TOKEN")
         if supervisor_token:
             SUPERVISED_WEB.runner=PilotRunner(DATA/"supervised_pilot.json",supervisor_token,enabled=True)
@@ -1937,8 +1947,7 @@ def main():
                           supervised_pilot_enabled=SUPERVISED_WEB.runner.view().get("enabled") is True,
                           autonomous_control=False)
             def watch_pilot():
-                while True:
-                    time.sleep(10)
+                while not stopping.wait(10):
                     SUPERVISED_WEB.runner.tick()
                     pilot=SUPERVISED_WEB.runner.view()
                     update_status(control=pilot.get("enabled") is True,
@@ -1947,13 +1956,13 @@ def main():
             threading.Thread(target=watch_pilot,daemon=True,name="supervised-pilot").start()
     def active_read():
         raw=read_states();return raw,clean(raw,time.time())
-    active=ActiveController(DATA/"active_control.json",ActiveBackend(os.environ.get("SUPERVISOR_TOKEN",""),active_read),enabled=options.get("active_circuit_c_enabled") is True)
+    active=ActiveController(DATA/"active_control.json",ActiveBackend(os.environ.get("SUPERVISOR_TOKEN",""),active_read),enabled=options.get("active_circuit_c_enabled") is True and not house_exclusive)
     # Do not run two independent command authorities simultaneously.
     if active.enabled and options.get("supervised_pilot_enabled") is True:
         active.enabled=False
         active.error="desactiver_le_pilote_salon_tv_avant_regulation_c"
     active.seed(DATA,time.time())
-    update_status(active_circuit_c=active.view())
+    update_status(active_circuit_c=active.view(),house_control=house.reply())
     KNOWLEDGE = load_knowledge(DATA/"human_knowledge.json")
     model_path = DATA/"model.json"
     model = Learner(load_model(model_path))
@@ -2005,7 +2014,7 @@ def main():
     last_diagnostic=0
     server = ThreadingHTTPServer(("0.0.0.0",8099), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    LOG.info("Observation seule; aucun service HA ni API externe; intervalle=%ss",interval)
+    LOG.info("Collecte et apprentissage locaux; pilotage maison=%s; ancien circuit C=%s; intervalle=%ss",house.enabled,active.enabled,interval)
     replay_thread=threading.Thread(target=historical_worker,args=(DATA,(PROFILES or {}).get("rooms",{}),time.time()),daemon=True)
     replay_thread.start()
     replay_validators=None
@@ -2025,14 +2034,22 @@ def main():
     consecutive = 0
     total_cycles = 0
     failures = 0
-    while True:
+    while not stopping.is_set():
         start = time.monotonic()
         now = time.time()
         try:
             raw = read_states()
+            if stopping.is_set():break
             rows = clean(raw,now)
             if not rows:
                 raise ValueError("no usable entity records")
+            try:
+                house_view=house.step({r["entity_id"]:r for r in raw},rows,time.time(),
+                                     lambda:({r["entity_id"]:r for r in read_states()} if not stopping.is_set() else {}))
+                update_status(house_control=house_view,autonomous_control=house.enabled or active.enabled,
+                              control=house.enabled or active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
+            except Exception as exc:
+                LOG.warning("Pilotage maison: %s",type(exc).__name__)
             if now-last_prune >= 3600:
                 prune(DATA,days,max_bytes,now)
                 last_prune=now
@@ -2215,7 +2232,7 @@ def main():
             q={}
             for r in rows.values():
                 q[r["q"]]=q.get(r["q"],0)+1
-            update_status(phase="regulation_c" if active.enabled else "observation", last_snapshot=dt.datetime.fromtimestamp(now,dt.timezone.utc).isoformat(),
+            update_status(phase="pilotage_maison" if house.enabled else ("regulation_c" if active.enabled else "observation"), last_snapshot=dt.datetime.fromtimestamp(now,dt.timezone.utc).isoformat(),
                           entities=len(rows), quality=q, room_predictions=preds, snapshot_bytes=size,
                           boot=BOOT, consecutive=consecutive, last_error=None,
                           session_samples=total_cycles, session_failures=failures,
@@ -2234,8 +2251,8 @@ def main():
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
                               "predictions":solar_preds,"error":solar_error,"control":False})
             try:
-                active_view=active.step(rows,now)
-                update_status(active_circuit_c=active_view,autonomous_control=active.enabled,control=active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
+                active_view=active.step(rows,now) if not stopping.is_set() else active.view()
+                update_status(active_circuit_c=active_view)
             except Exception as exc:
                 LOG.warning("Controle circuit C: %s",type(exc).__name__)
             try:
@@ -2266,7 +2283,10 @@ def main():
                           thermal_phases=empty_phase_view("data_error"),
                           last_error=type(exc).__name__, session_failures=failures)
             LOG.warning("Observation interrompue: %s",type(exc).__name__)
-        time.sleep(max(interval-(time.monotonic()-start),10))
+        stopping.wait(max(interval-(time.monotonic()-start),10))
+    LOG.info("Arrêt demandé; aucune nouvelle commande. Journal de dérogation conservé.")
+    server.shutdown()
+    server.server_close()
 
 if __name__=="__main__":
     main()
