@@ -1941,7 +1941,7 @@ def main():
             refresh_room_reports(raw,time.time(),os.environ["SUPERVISOR_TOKEN"],report_opener)
         return raw
 
-    house_exclusive=house_enabled or house.data["phase"]!="idle"
+    house_exclusive=house_enabled or house.data["phase"]!="idle" or bool(house.unresolved_incidents())
     if options.get("supervised_pilot_enabled") is True and not house_exclusive:
         supervisor_token=os.environ.get("SUPERVISOR_TOKEN")
         if supervisor_token:

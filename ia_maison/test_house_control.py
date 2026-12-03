@@ -282,6 +282,16 @@ class CoordinatorTest(unittest.TestCase):
         self.f.confirm=False;self.tick(T);self.tick(T+60);self.f.apply(self.r,T+60)
         self.c=h.Coordinator(self.path,self.f,True)
         self.assertEqual(self.tick(T+300),"attention");self.assertEqual(len(self.f.actions),1)
+        self.assertEqual(self.tick(T+360),"idle")
+        eid="climate.cuisine_2"
+        self.assertIsNone(self.c.data["danfoss_incidents"][eid]["command"]["confirmed_at"])
+        self.r[eid]["attributes"]["temperature"]=21.5
+        self.r[eid]["last_updated"]=iso(T+420)
+        self.assertEqual(self.tick(T+420),"idle")
+        self.assertIsNone(self.c.data["danfoss_incidents"][eid].get("resolved_at"))
+        self.assertEqual(self.tick(T+1260),"idle")
+        self.assertEqual(self.c.data["danfoss_incidents"][eid]["resolution"],"consigne_initiale_deja_retablie")
+        self.assertEqual(len(self.f.actions),1)
     def test_restart_expiry_restores_only_if_still_owned(self):
         self.start();self.c=h.Coordinator(self.path,self.f,True)
         self.assertEqual(self.tick(T+1200),"returning");self.assertEqual(len(self.f.actions),2)
@@ -346,6 +356,15 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(self.tick(T+300),"returning")
         self.assertEqual(self.f.actions[-1],(h.DAY,23.,23.))
 
+    def test_uncertain_circuit_c_keeps_the_global_lock(self):
+        self.begin_reduction()
+        self.r[h.DAY]["context"]["id"]="external"
+        self.assertEqual(self.tick(T+240),"attention")
+        cold(self.r,"climate.bureau")
+        self.assertEqual(self.tick(T+300),"attention")
+        self.assertEqual(self.c.unresolved_incidents(),{})
+        self.assertEqual(self.f.actions,[(h.DAY,22.5,23.)])
+
     def test_allowlist_rejects_wilo_ecs_and_arbitrary_ac(self):
         b=h.Backend("",opener=lambda *args: self.fail("unexpected I/O"))
         for e in ("climate.cuisine",h.FLOW,"climate.hot_water_climate"):
@@ -403,6 +422,7 @@ class RESTCycleTest(unittest.TestCase):
         self.eid="climate.salon_tv"
         self.now=T
         self.actions=[]
+        self.commands=[]
         self.receipt_empty=False
         self.history=[]
         cold(self.rows,self.eid,20.4)
@@ -456,9 +476,11 @@ class RESTCycleTest(unittest.TestCase):
             journal=json.loads(self.path.read_text())
             self.assertIn(journal["phase"],("pending","returning"))
             command=json.loads(request.data)
-            self.assertEqual(command["entity_id"],self.eid)
+            eid=command["entity_id"]
+            self.assertIn(eid,h.DANFOSS)
             self.actions.append(command["temperature"])
-            state=copy.deepcopy(self.rows[self.eid])
+            self.commands.append((eid,command["temperature"]))
+            state=copy.deepcopy(self.rows[eid])
             state["attributes"]["temperature"]=command["temperature"]
             state["context"]={"id":f"synthetic-ha-{len(self.actions)}","parent_id":None,"user_id":None}
             state["last_updated"]=iso(self.now)
@@ -480,6 +502,8 @@ class RESTCycleTest(unittest.TestCase):
         advance(self.rows,self.now)
         # Core can serve the same cached JSON even though these policy states are valid.
         for eid in (h.HOUSE_MODE,h.HOUSE_STATE,h.DANFOSS[self.eid]):
+            if self.rows[eid]["state"]=="manual":
+                continue
             for key in ("last_reported","last_updated","last_changed"):
                 self.rows[eid][key]=iso(T-86400)
         raw=self.app.read_states()
@@ -582,10 +606,14 @@ class RESTCycleTest(unittest.TestCase):
         self.ambient_report(600,user_id="human")
         self.assertEqual(self.tick(601)["phase"],"attention")
         self.ambient_report(1100)
-        self.assertEqual(self.tick(1200)["phase"],"attention")
+        status=self.tick(1200)
+        self.assertEqual(status["phase"],"idle")
+        self.assertEqual(status["danfoss_incidents"][self.eid]["reason"],h.DANFOSS_EXTERNAL)
         self.assertEqual(self.actions,[22.])
+        self.ambient_report(1260,user_id="human")
         self.rows[self.eid]["attributes"]["temperature"]=21.5
-        self.assertEqual(self.tick(1260)["phase"],"idle")
+        incident=self.tick(1260)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["resolution"],"consigne_initiale_deja_retablie")
         self.assertEqual(self.actions,[22.])
 
     def test_history_with_intervening_setpoint_or_missing_anchor_never_restores(self):
@@ -596,7 +624,9 @@ class RESTCycleTest(unittest.TestCase):
         self.assertEqual(self.tick(1200)["phase"],"attention")
         self.assertEqual(self.controller.last["danfoss_history_blocker"],"changement_thermostat_non_thermique")
         self.history=self.history[-1:]
-        self.assertEqual(self.tick(1260)["phase"],"attention")
+        status=self.tick(1260)
+        self.assertEqual(status["phase"],"idle")
+        self.assertEqual(status["danfoss_incidents"][self.eid]["recorder_reason"],"commande_confirmee_absente_du_recorder")
         self.assertEqual(self.controller.last["danfoss_history_blocker"],"commande_confirmee_absente_du_recorder")
         self.assertEqual(self.actions,[22.])
 
@@ -642,19 +672,75 @@ class RESTCycleTest(unittest.TestCase):
 
         with patch.object(self.backend,"danfoss_history",side_effect=intervene):
             self.tick(1200)
-        self.assertEqual(self.tick(1260)["phase"],"attention")
+        self.assertIn(self.eid,self.tick(1260)["danfoss_incidents"])
         self.assertEqual(self.actions,[22.])
 
     def test_slot_change_waits_for_current_program_instead_of_rewriting_baseline(self):
         self.rows[self.eid]["attributes"].update(
             schedule={d:["06:00-12:15"] for d in h.DAYS},away_setpoint=17.)
         self.begin_danfoss()
-        self.assertEqual(self.tick(900)["phase"],"active")
+        self.assertIn(self.eid,self.tick(900)["danfoss_incidents"])
         self.assertEqual(self.actions,[22.])
         self.ambient_report(960)
         self.rows[self.eid]["attributes"]["temperature"]=17.
-        self.assertEqual(self.tick(960)["reason"],"consigne_nouveau_creneau_confirmee")
+        self.assertEqual(self.tick(960)["danfoss_incidents"][self.eid]["resolution"],
+                         "consigne_nouveau_creneau_confirmee")
         self.assertEqual(self.actions,[22.])
+
+    def test_quarantine_persists_and_another_room_runs_only_with_bounded_interactions(self):
+        self.begin_danfoss()
+        self.ambient_report(600)
+        self.history=[]
+        self.assertEqual(self.tick(1200)["phase"],"attention")
+        quarantined=self.tick(1260)["danfoss_incidents"][self.eid]
+        self.assertEqual(quarantined["reason"],"historique_danfoss_non_probant")
+        self.assertNotIn("command",quarantined)
+        disk=json.loads(self.path.read_text())
+        self.assertEqual(disk["danfoss_incidents"][self.eid]["command"]["order"]["eid"],self.eid)
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        other="climate.bureau"
+        cold(self.rows,other,20.3)
+        self.tick(1320)
+        self.rows[h.WILO+"compteur_vie_module"]["state"]="22001"
+        self.tick(1380)
+        self.assertEqual(self.commands,[(self.eid,22.)])
+        put(self.rows,self.eid,"heat",T+1440,temperature=21.,current_temperature=21.5,
+            hvac_action="idle",room_state="Normal")
+        put(self.rows,h.DANFOSS[self.eid],"manual",T+1440)
+        self.tick(1440)
+        self.tick(1680)
+        self.assertEqual(self.commands,[(self.eid,22.)])
+        self.tick(1740)
+        self.assertEqual(self.controller.last["dispatch_blocker"],"independance_essai_local_non_confirmee")
+        self.rows[h.WILO+"compteur_vie_module"]["state"]="22002"
+        self.assertEqual(self.tick(1800)["phase"],"pending")
+        self.assertEqual(self.commands,[(self.eid,22.),(other,22.)])
+        self.rows[other]=self.pending
+        self.assertEqual(self.tick(1860)["phase"],"active")
+        # A new demand in the affected room invalidates the independent trial.
+        self.rows[self.eid]["attributes"]["hvac_action"]="heating"
+        self.assertEqual(self.tick(1920)["phase"],"returning")
+        self.assertEqual(self.commands[-1],(other,21.5))
+        self.rows[other]=self.pending
+        done=self.tick(1980)
+        self.assertIn(self.eid,done["danfoss_incidents"])
+        self.assertIsNone(done["danfoss_incidents"][self.eid].get("resolved_at"))
+        self.assertFalse(done["learning"])
+
+    def test_quarantine_excludes_circuit_c_even_when_collective_deficit_justifies_it(self):
+        self.begin_danfoss()
+        self.ambient_report(600)
+        self.history=[]
+        self.tick(1200)
+        self.tick(1260)
+        self.rows[h.PROOF]["attributes"]["zone_c_departure_temp"]=39
+        for eid in ("climate.bureau","climate.cuisine_2","climate.sejour"):
+            cold(self.rows,eid)
+        self.rows[h.WILO+"compteur_vie_module"]["state"]="22001"
+        for elapsed in range(1320,1800,60):
+            self.tick(elapsed)
+        self.assertEqual(self.controller.last["deferred"][h.DAY],"interaction_avec_incident_danfoss")
+        self.assertEqual(self.commands,[(self.eid,22.)])
 
     def test_deadline_does_not_wait_for_two_reports_and_follow_up_is_read_only(self):
         self.begin_danfoss()
