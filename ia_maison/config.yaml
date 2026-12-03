@@ -1,7 +1,7 @@
 name: "IA Maison - Meylan"
-version: "0.2.0"
+version: "0.2.1-pilot.3"
 slug: ia_maison
-description: "Preview 0.2.0 : observation, journal et archives, aucune commande"
+description: "Candidat corrigé - pilotage Salon TV supervisé désactivé par défaut"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
 arch:
   - aarch64
@@ -10,15 +10,19 @@ startup: services
 boot: auto
 init: false
 homeassistant_api: true
+hassio_api: true
+hassio_role: default
 ingress: true
 ingress_port: 8099
 panel_icon: mdi:brain
 panel_title: IA Maison
 options:
+  supervised_pilot_enabled: false
   poll_seconds: 60
   retention_days: 365
   max_storage_gib: 5
 schema:
+  supervised_pilot_enabled: bool
   poll_seconds: "int(30,300)"
   retention_days: "int(30,365)"
   max_storage_gib: "int(1,8)"

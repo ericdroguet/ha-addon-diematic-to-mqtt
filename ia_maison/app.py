@@ -15,6 +15,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import thermal
 import inertia
 import hydraulic
+from phase_observer import PhaseObserver, empty_view as empty_phase_view
+from supervised_web import SupervisedWeb
+from supervised_runner import PilotRunner
+SUPERVISED_WEB = SupervisedWeb()
 from decision_preview import Preview, page as decision_preview_page
 import knowledge_preview
 DECISION_PREVIEW = Preview()
@@ -48,7 +52,7 @@ def installed_version():
     try:
         manifest=Path(__file__).with_name("config.yaml").read_text(encoding="utf-8")
         for line in manifest.splitlines():
-            match=re.fullmatch(r'version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*',line)
+            match=re.fullmatch(r'version:\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-(?:phase|pilot)\.[0-9]+)?)"\s*',line)
             if match:
                 return match.group(1)
         return "inconnue"
@@ -1779,6 +1783,9 @@ def status_report(path):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path in ("/pilot","/api/supervised"):
+            SUPERVISED_WEB.serve_get(self,self.path)
+            return
         path = self.path.split("?")[0]
         status = 200
         if path == "/":
@@ -1863,6 +1870,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         global KNOWLEDGE,PROFILES
         path=self.path.split("?")[0]
+        if self.path=="/api/supervised":
+            SUPERVISED_WEB.serve_post(self)
+            return
         if path not in ("/api/knowledge","/api/thermal/profiles"):
             self.send_error(404)
             return
@@ -1918,6 +1928,22 @@ def main():
     days = max(30,min(365,int(options.get("retention_days",365))))
     max_bytes = max(1,min(8,int(options.get("max_storage_gib",5))))*1024**3
     DATA.mkdir(parents=True, exist_ok=True)
+    if options.get("supervised_pilot_enabled") is True:
+        supervisor_token=os.environ.get("SUPERVISOR_TOKEN")
+        if supervisor_token:
+            SUPERVISED_WEB.runner=PilotRunner(DATA/"supervised_pilot.json",supervisor_token,enabled=True)
+            update_status(control=SUPERVISED_WEB.runner.view().get("enabled") is True,
+                          supervised_pilot_enabled=SUPERVISED_WEB.runner.view().get("enabled") is True,
+                          autonomous_control=False)
+            def watch_pilot():
+                while True:
+                    time.sleep(10)
+                    SUPERVISED_WEB.runner.tick()
+                    pilot=SUPERVISED_WEB.runner.view()
+                    update_status(control=pilot.get("enabled") is True,
+                                  supervised_pilot_enabled=pilot.get("enabled") is True,
+                                  supervised_pilot_state=pilot.get("status"), autonomous_control=False)
+            threading.Thread(target=watch_pilot,daemon=True,name="supervised-pilot").start()
     KNOWLEDGE = load_knowledge(DATA/"human_knowledge.json")
     model_path = DATA/"model.json"
     model = Learner(load_model(model_path))
@@ -1950,6 +1976,7 @@ def main():
     hydraulic_path=DATA/"hydraulic_live.json"
     hydraulic_saved,hydraulic_error=hydraulic.read_state(hydraulic_path)
     hydraulic_tracker=hydraulic.Tracker(hydraulic_saved.get("tracker"))
+    phase_memory=PhaseObserver()
     hydraulic_model=hydraulic.Candidate(hydraulic_saved.get("rooms"))
     hydraulic_seed=hydraulic.Candidate(hydraulic_saved["seeded_rooms"]) if "seeded_rooms" in hydraulic_saved else None
     last_hydraulic_save=0
@@ -2081,6 +2108,7 @@ def main():
                 experiment={"stage":"data_error","error":type(exc).__name__,"control":False}
                 LOG.warning("Conseiller experimental: %s",type(exc).__name__)
             hydraulic_view={"status":"initialisation","control":False}
+            hs=None
             try:
                 hs=hydraulic_tracker.observe(now,rows,profiles,BOOT)
                 reference=dict(shadow_preds)
@@ -2106,6 +2134,7 @@ def main():
             except Exception as exc:
                 hydraulic_tracker.reset();hydraulic_model.reset()
                 if hydraulic_seed is not None:hydraulic_seed.reset()
+                hs=None
                 hydraulic_view={"status":"error","error":type(exc).__name__,"control":False,"replay":hydraulic_replay_report}
                 LOG.warning("Observation hydraulique: %s",type(exc).__name__)
             if now-last_diagnostic>=300:
@@ -2163,6 +2192,16 @@ def main():
             except Exception as exc:
                 inertia_view={"control":False,"status":"error","error":type(exc).__name__}
                 LOG.warning("Inertie: %s",type(exc).__name__)
+            phase_view=empty_phase_view("initialisation")
+            try:
+                if profile_ok:
+                    phase_view=phase_memory.step(now,rows,profiles,hs)
+                else:
+                    phase_memory.reset()
+            except Exception:
+                phase_memory.reset()
+                phase_view=empty_phase_view("data_error")
+                LOG.warning("Phases thermiques : diagnostic séparé indisponible")
             q={}
             for r in rows.values():
                 q[r["q"]]=q.get(r["q"],0)+1
@@ -2175,7 +2214,7 @@ def main():
                           learned_samples=sum(m["n"] for m in model.rooms.values()),
                           learned_rooms=sum(m["n"]>0 for m in model.rooms.values()),
                           settings_journal=journal_view, energy_observation=energy_view, heat_observation=heat_view, experiments=experiment, diagnostics=diagnostics,
-                          historical_live_validation=replay_live,long_horizon=long_view,inertia=inertia_view,hydraulic_analysis=hydraulic_view,
+                          historical_live_validation=replay_live,long_horizon=long_view,inertia=inertia_view,hydraulic_analysis=hydraulic_view,thermal_phases=phase_view,
                           diematic_freshness={"status":rows.get(DIEMATIC_PROOF,{}).get("proof_status","missing"),
                               "proof_age_seconds":round(now-rows[DIEMATIC_PROOF]["s"],1) if number(rows.get(DIEMATIC_PROOF,{}).get("s")) is not None else None,
                               "confirmed_count":sum(r.get("freshness_source")=="modbus_confirmed" for r in rows.values()),
@@ -2194,6 +2233,7 @@ def main():
                          len(rows),q,len(preds),size)
         except Exception as exc:
             DECISION_PREVIEW.fail()
+            phase_memory.reset()
             consecutive=0
             heat.prev=None
             hydraulic_tracker.reset();hydraulic_model.reset()
@@ -2208,6 +2248,7 @@ def main():
                           long_horizon={"status":"data_error","control":False},
                           heat_observation={"status":"data_error","control":False},
                           hydraulic_analysis={"status":"data_error","control":False},
+                          thermal_phases=empty_phase_view("data_error"),
                           last_error=type(exc).__name__, session_failures=failures)
             LOG.warning("Observation interrompue: %s",type(exc).__name__)
         time.sleep(max(interval-(time.monotonic()-start),10))

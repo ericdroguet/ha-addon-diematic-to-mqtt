@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IA Maison · Pilotage supervisé</title>
+<style>body{font:1rem system-ui;max-width:38rem;margin:2rem auto;padding:0 1rem}button{padding:.8rem;margin:.3rem 0}output{display:block;white-space:pre-wrap;padding:.6rem 0}</style></head>
+<body><p><a href="./">IA Maison</a></p><h1>Pilotage supervisé</h1>
+<p>Salon TV uniquement. Une consigne temporaire de 22 °C, sans changer l’objectif de 21,5 °C ni le mode Danfoss. Aucune commande chaudière, Wilo ou ECS.</p>
+<output id="out" aria-live="polite"></output>
+<output id="result" aria-live="polite"></output>
+<label><input id="consent" type="checkbox"> Je surveille le Salon TV et je peux remettre 21,5 °C dans Danfoss si la connexion coupe.</label><br>
+<button id="start" disabled>Démarrer · 22 °C</button>
+<button id="restore" disabled>Rendre la main · 21,5 °C</button>
+<button id="confirm_restore" disabled>Je confirme le retour à 21,5 °C malgré le changement de contexte</button>
+<p>Si la provenance de la commande est inconnue, vérifie d’abord qu’aucune consigne de 22 °C n’a été demandée manuellement. Après expiration ou redémarrage, utiliser Danfoss directement.</p>
+<button id="ack" disabled>J’ai vérifié le retour à 21,5 °C</button>
+<button id="refresh">Actualiser</button>
+<script>
+"use strict";
+const out=document.getElementById("out"), button=Object.fromEntries(["start","restore","ack","confirm_restore","refresh"].map(k=>[k,document.getElementById(k)]));
+const consent=document.getElementById("consent"), result=document.getElementById("result");
+let csrf="", running=false, last=null;
+const path="./api/supervised";
+function view(s) {
+  last=s;
+  out.textContent=JSON.stringify(s,null,2);
+  button.start.disabled=running||s.can_start!==true||!consent.checked;
+  const scoped=typeof s.session_id==="string"&&s.session_id.length>0;
+  button.restore.disabled=running||!scoped||s.can_restore!==true;
+  button.confirm_restore.disabled=running||!scoped||s.can_confirm_restore!==true||!consent.checked;
+  button.ack.disabled=running||!scoped||s.can_ack!==true;
+}
+async function refresh(){
+  try{const r=await fetch(path,{cache:"no-store"});if(!r.ok)throw Error();const v=await r.json();csrf=v.csrf;view(v.session);}
+  catch{csrf="";view({status:"Connexion indisponible : vérifie la consigne dans Danfoss."});}
+}
+async function command(action){
+  if(!csrf||running||!last||button[action].disabled)return;
+  const payload={action};
+  if(action!=="start")payload.session_id=last.session_id;
+  if(action==="start"||action==="confirm_restore")payload.accept_manual_fallback=consent.checked;
+  running=true;view(last);
+  try{const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-IA-Pilot-CSRF":csrf},body:JSON.stringify(payload)});const v=await r.json();result.textContent=r.status===409?"Session périmée : relire l’état actualisé avant toute nouvelle confirmation.":JSON.stringify(v,null,2);}
+  catch{result.textContent="Commande non confirmée. Ne pas répéter ; vérifier dans Danfoss.";}
+  running=false;
+  await refresh();
+}
+["start","restore","ack","confirm_restore"].forEach(x=>button[x].onclick=()=>command(x));
+button.refresh.onclick=()=>{if(!running)refresh()};
+consent.onchange=()=>{if(last)view(last)};
+refresh();
+</script></body></html>

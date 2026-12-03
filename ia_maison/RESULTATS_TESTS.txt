@@ -1,0 +1,19 @@
+Mémoire humaine illisible; écriture bloquée pour préserver le fichier
+Modele illisible: reprise sans apprentissage historique
+Journal des réglages illisible; fichier préservé
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : retour_danfoss_non_verifie_ne_pas_repeter ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : native_manual_or_evidence_changed_no_write ; vérifier la consigne dans Danfoss
+Pilotage supervisé Salon TV : retour_danfoss_non_verifie_ne_pas_repeter ; vérifier la consigne dans Danfoss
+----------------------------------------------------------------------
+Ran 183 tests in 0.980s
+
+OK
