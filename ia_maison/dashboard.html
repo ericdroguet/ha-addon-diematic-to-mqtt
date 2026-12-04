@@ -61,9 +61,35 @@ function render(s){
  const history=$("houseEvents");history.replaceChildren();
  for(const ev of (hs.events||[]).slice(-5).reverse())history.append(element("p",new Date(ev.at*1000).toLocaleTimeString("fr-FR")+" · "+named(ev.zone)+" · "+(ev.event||"").replaceAll("_"," ")+(evaluation[ev.evaluation]?" · "+evaluation[ev.evaluation]:"")+(ev.end_temp!=null?" · pièce "+temp(ev.start_temp)+" → "+temp(ev.end_temp):""),"note"));
  const roomList=$("houseRooms");roomList.replaceChildren();
- for(const [id,reason] of Object.entries(hd.deferred||{}))roomList.append(element("p",named(id)+" : "+reason.replaceAll("_"," "),"note"));
- for(const [id,z] of Object.entries(hd.zones||{}))roomList.append(element("p",named(id)+" : "+temp(z.t)+" / "+temp(z.target),"note"));
- for(const [id,reason] of Object.entries(hd.excluded||{}))roomList.append(element("p",named(id)+" : "+reason.replaceAll("_"," "),"note"));
+ const roomReasons={
+  ecart_sous_le_seuil:"Écart sous le seuil de correction",
+  pas_de_demande_du_thermostat:"Pas de demande du thermostat",
+  fin_du_programme_proche:"Fin du programme proche",
+  tendance_non_etablie_et_ecart_insuffisant:"Tendance encore inconnue et écart trop faible pour agir",
+  remontee_de_temperature_suffisante:"La température remonte suffisamment",
+  autre_piece_prioritaire:"Autre pièce prioritaire",
+  correction_locale_proposee:"Correction locale proposée",
+  depart_trop_bas_pour_correction_locale:"Départ trop froid pour une correction locale",
+  actionneur_en_quarantaine:"Thermostat en quarantaine",
+  interaction_avec_incident_danfoss:"Interaction possible avec un incident Danfoss",
+  delai_entre_commandes:"Délai entre deux commandes",
+  essai_precedent_defavorable:"Essai précédent défavorable dans des conditions comparables",
+  manuel_preserve:"Réglage manuel préservé",
+  consigne_manuelle_ou_derogation:"Consigne manuelle ou dérogation déjà en place",
+  pilotage_desactive:"Pilotage désactivé",
+  autre_session_de_regulation_en_cours:"Autre dérogation en cours de traitement",
+  derogation_en_cours:"Dérogation en cours",
+  restitution_en_cours:"Restitution en cours",
+  verification_manuelle:"Vérification manuelle nécessaire"
+ };
+ const roomDecisions={...hd.excluded,...hd.deferred,...hd.room_decisions};
+ for(const id of new Set([...Object.keys(hd.zones||{}),...Object.keys(roomDecisions)])){
+  if(!id.startsWith("climate.")&&id!=="number.zone_c_temp_day")continue;
+  const z=hd.zones?.[id],reason=roomDecisions[id];
+  const detail=reason&&(roomReasons[reason]||why[reason]||reason.replaceAll("_"," "));
+  const priority=reason==="autre_piece_prioritaire"&&hd.proposed?.zone?" ("+named(hd.proposed.zone)+")":"";
+  roomList.append(element("p",named(id)+(z?" · "+temp(z.t)+" / "+temp(z.target):"")+(detail?" · "+detail+priority:""),"note"));
+ }
  const h=s.heat_observation||{},hr=$("heatResults");hr.replaceChildren();put("heatStatus",h.status==="observation"?(h.instant?.valid?"Estimations brutes non étalonnées":"Mesures indisponibles ou trop anciennes"):(h.error||h.status||"Initialisation"));if(h.status==="observation"){const lines=[["Puissance thermique",fmt(h.instant?.kw,2)+" kW"],["Total depuis activation",fmt(h.total_kwh,3)+" kWh"],["Couverture depuis activation",fmt(h.coverage*100,1)+" %"],...Object.entries({hours:"Heure",days:"Aujourd’hui",months:"Mois",years:"Année"}).map(([k,label])=>[label,fmt(h.periods?.[k]?.kwh,3)+" kWh"]),["Heures comparables",fmt(h.learning?.eligible_hours)],["Prévision prochaine heure",fmt(h.learning?.forecast_next_hour_kwh,2)+" kWh"]];for(const [a,b] of lines){const line=element("div",undefined,"line");line.append(element("span",a),element("strong",b));hr.append(line)}}
  const hy=s.hydraulic_analysis||{},hyr=$("hydraulicResults");hyr.replaceChildren();put("hydraulicStatus",hy.status==="observation"?(hy.persistence_error||hy.sampling_warning||"Observation active"):(hy.error||hy.status||"Initialisation"));
  const wilo=hy.wilo_comparison;
