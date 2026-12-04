@@ -678,9 +678,15 @@ class RESTCycleTest(unittest.TestCase):
         self.receipt_empty=True
         self.tick(0)
         self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.controller.last["dispatch_blocker"],"service_ha_sans_contexte_attribuable")
         self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(120)["phase"],"pending")
+        self.assertIsNone(self.controller.data["receipt"])
+        self.assertIsNone(self.controller.data.get("owned"))
         self.controller=h.Coordinator(self.path,self.backend,True)
         self.assertEqual(self.tick(240)["phase"],"attention")
+        incident=self.tick(1200)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["confirmation_blocker"],"service_ha_sans_contexte_attribuable")
         self.assertEqual(self.fast_reads,0)
         self.assertEqual(self.actions,[22.])
 
@@ -766,6 +772,26 @@ class RESTCycleTest(unittest.TestCase):
         self.assertEqual(self.tick(240)["phase"],"attention")
         incident=self.tick(300)["danfoss_incidents"][self.eid]
         self.assertEqual(incident["confirmation_blocker"],"contexte_relecture_ha_non_concordant")
+        self.assertEqual(self.fast_reads,1)
+        self.assertEqual(self.actions,[22.])
+
+    def test_concurrent_manual_setpoint_is_never_claimed_or_restored(self):
+        def manually_changed():
+            rows=self.acknowledged_snapshot()
+            row=rows[self.eid]
+            row["attributes"]["temperature"]=23.
+            row["context"]={"id":"manual-change","parent_id":None,"user_id":"synthetic-user"}
+            self.rows=rows
+            return rows
+
+        self.fast_read=manually_changed
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.controller.last["dispatch_blocker"],"consigne_relecture_ha_non_concordante")
+        self.assertEqual(self.tick(240)["phase"],"attention")
+        incident=self.tick(1200)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["confirmation_blocker"],"consigne_relecture_ha_non_concordante")
+        self.assertEqual(self.rows[self.eid]["attributes"]["temperature"],23.)
         self.assertEqual(self.fast_reads,1)
         self.assertEqual(self.actions,[22.])
 
