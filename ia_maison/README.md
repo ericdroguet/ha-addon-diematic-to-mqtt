@@ -427,3 +427,28 @@ clore la session, y compris si elle était en `attention`. Ce constat ne
 compte pas comme une restitution automatique et n'alimente pas l'apprentissage.
 Le journal précise la cause lorsqu'une divergence, une intervention sur une
 tête ou un changement du programme empêche le retour.
+
+## 0.2.4.6 — attribution Danfoss et motif par pièce
+
+Chaque dérogation Danfoss et sa restitution utilisent un seul appel
+`climate.set_temperature` via le [WebSocket interne du Supervisor](https://developers.home-assistant.io/docs/apps/communication/#home-assistant-core).
+IA Maison journalise l'intention, authentifie la connexion avec le jeton
+du Supervisor, puis conserve le `context.id` renvoyé par
+[Home Assistant Core](https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/websocket_api/commands.py).
+La relecture REST du cache doit confirmer la consigne, le même contexte,
+une mise à jour postérieure à l'intention et la cohérence du programme.
+L'accusé du service et la relecture HA ne mesurent pas la réponse thermique.
+
+Si la connexion échoue ou si l'accusé manque, le journal conserve
+l'intention et le pilote refuse l'attribution. Aucune réémission ni
+bascule vers REST après un résultat incertain. Les vérifications de
+priorité manuelle et de récupération après redémarrage restent en place.
+La confirmation via le Supervisor et la propagation du contexte par
+l'intégration Danfoss restent à vérifier sur l'installation lors d'un
+essai autorisé.
+
+Le tableau de bord affiche le motif par pièce à partir de
+`/api/status/house_control/decision/room_decisions`. Il indique les exclusions
+locales, les blocages communs et la priorité accordée à une autre pièce.
+Une correction proposée ou en attente reste distincte d'une dérogation
+confirmée.

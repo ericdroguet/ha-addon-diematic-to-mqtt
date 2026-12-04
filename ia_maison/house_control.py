@@ -14,6 +14,10 @@ import time
 from urllib import request
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
+
+from websockets.exceptions import WebSocketException
+from websockets.sync.client import connect
+
 from hydraulic import fuel_delta
 from supervised_transport import SupervisedTransport, _safe_opener
 
@@ -37,6 +41,7 @@ FLOW = "sensor.wilo_circuit_c_debit_estime"
 WILO = "sensor.wilo_circuit_c_"
 FUEL_TOTAL = "sensor.fioul_suivi_fin_total"
 ROOT = "http://supervisor/core/api"
+CORE_WEBSOCKET = "ws://supervisor/core/websocket"
 KEYS = frozenset((*DANFOSS, LEAD, DAY))
 BOOST_MINUTES, COOLDOWN_MINUTES = 20, 45
 ROOM_REPORT_AGE = 20 * 60
@@ -300,26 +305,40 @@ class Decision:
         zones, skipped = zone_data(rows, now)
         hyd, wx = wilo_data(rows, now), environment(clean, now)
         p, reason = plumbing(rows, now)
+        room_decisions = dict(skipped)
         report = {"zones":zones,"excluded":skipped,"hydraulic":hyd,"weather":wx,
-                  "duty":"aucune","reason":reason,"order":None}
+                  "duty":"aucune","reason":reason,"order":None,"room_decisions":room_decisions}
+        for z in zones.values():
+            z["gap"]=round(z["target"]-z["t"],2)
         blocker = home_blocker(rows)
         if blocker or p is None:
             if blocker:
                 report["reason"] = blocker
+            room_decisions.update(dict.fromkeys(zones, report["reason"]))
             if record:
                 self.history.clear()
             return report
         report["circuit"] = p
         for e,z in zones.items():
-            z["gap"]=round(z["target"]-z["t"],2)
             v=self.recent(e,z,now)
             z["slope_30m"]=round(v,2) if v is not None else None
         if record and (not self.history or now>self.history[-1][0]):
             self.history.append((now,{e:(z["t"],z["target"]) for e,z in zones.items()}))
         cold=[(e,z) for e,z in zones.items() if z["gap"]>=.45]
-        deficit=[(e,z) for e,z in cold if z["action"]=="heating" and z["end"]>now+5*60
-                 and (z["gap"]>=.9 if z["slope_30m"] is None
-                      else z["gap"]-max(0,z["slope_30m"])>=.35)]
+        room_decisions.update(dict.fromkeys(zones, "ecart_sous_le_seuil"))
+        deficit = []
+        for e,z in cold:
+            slope = z["slope_30m"]
+            if z["action"] != "heating":
+                room_decisions[e] = "pas_de_demande_du_thermostat"
+            elif z["end"] <= now+5*60:
+                room_decisions[e] = "fin_du_programme_proche"
+            elif slope is None and z["gap"] < .9:
+                room_decisions[e] = "tendance_non_etablie_et_ecart_insuffisant"
+            elif slope is not None and z["gap"]-max(0,slope) < .35:
+                room_decisions[e] = "remontee_de_temperature_suffisante"
+            else:
+                deficit.append((e,z))
         deferred = {}
 
         def available(zone, target, goal):
@@ -338,12 +357,16 @@ class Decision:
         low_flow=hyd["valid"] and hyd["flow"]<1.3 and hyd["delta"]>=5
         if cold and hyd["valid"] and hyd["flow"]<=.15:
             report.update(duty="Wilo",reason="circulation_hydraulique_quasi_nulle")
+            room_decisions.update(dict.fromkeys((e for e,_ in cold), report["reason"]))
             return report
         local_trial=bool(deficit and p["supply"]>=43 and (len(cold)<=2 or not low_flow))
         eligible = [(e,z) for e,z in deficit
                     if available(e,min(24,round(z["target"]+.5,1)),z["target"])]
+        room_decisions.update(deferred)
         if local_trial and eligible:
             e,z=max(eligible,key=lambda q:(q[1]["gap"],q[0]))
+            room_decisions.update(dict.fromkeys((eid for eid,_ in eligible), "autre_piece_prioritaire"))
+            room_decisions[e] = "correction_locale_proposee"
             target=min(24,round(z["target"]+.5,1))
             report.update(duty=z["kind"],reason="deficit_local_eau_disponible",
                           order={"zone":e,"eid":z["eid"],"before":z["target"],"want":target,
@@ -352,7 +375,9 @@ class Decision:
             return report
         if len(cold)>=3 and low_flow:
             report.update(duty="Wilo",reason="debit_faible_pour_plusieurs_zones_passerelle_lecture_seule")
+            room_decisions.update(dict.fromkeys((e for e,_ in eligible), report["reason"]))
             return report
+        room_decisions.update(dict.fromkeys((e for e,_ in eligible), "depart_trop_bas_pour_correction_locale"))
         daytime=8<=dt.datetime.fromtimestamp(now,PARIS).hour<20
         current=setpoint(rows.get(DAY,{}),DAY)
         actual_mode=state(rows,"select.zone_c_mode")
@@ -388,6 +413,8 @@ class Decision:
             report.update(duty="Circuit C",reason="besoin_commun_depart_bas" if target_c>23 else "marge_confort_et_meteo",
                       order={"zone":DAY,"eid":DAY,"before":23.,"want":target_c,"refs":{DAY:ctx(rows[DAY])},
                              "end":min(now+BOOST_MINUTES*60,dt.datetime.fromtimestamp(now,PARIS).replace(hour=20,minute=0,second=0,microsecond=0).timestamp()),"goal":None})
+            if target_c > 23:
+                room_decisions.update(dict.fromkeys((e for e,_ in eligible), report["reason"]))
         elif deferred:
             report.update(reason="essai_differe", deferred=deferred)
         else:
@@ -461,6 +488,8 @@ class Backend:
         else:
             if not (16<=baseline<=23 and baseline<=target<=min(24,baseline+1.5)):raise ValueError("plage_piece")
             service="climate/set_temperature";field="temperature"
+        if eid in DANFOSS:
+            return self._write_danfoss(eid, target)
         ids=(LEAD,FOLLOWER) if eid==LEAD else (eid,)
         url=ROOT+"/services/"+service
         req=request.Request(url,data=json.dumps({"entity_id":list(ids) if len(ids)>1 else eid,field:target}).encode(),method="POST",
@@ -481,6 +510,39 @@ class Backend:
         if set(final)!=set(ids) or any(setpoint(row,e)!=target or not ctx(row) for e,row in final.items()):
             return None
         return {e:ctx(row) for e,row in final.items()}
+
+    def _write_danfoss(self, eid, target):
+        # A fresh connection carries exactly one service call. A lost result
+        # leaves the persisted intent uncertain and must never trigger a retry.
+        if not self.token:
+            return None
+        deadline = time.monotonic() + 8
+        try:
+            with connect(CORE_WEBSOCKET, proxy=None, open_timeout=3,
+                         close_timeout=.25, ping_interval=None, max_size=16384) as socket:
+                def receive():
+                    message = json.loads(socket.recv(timeout=max(0, deadline-time.monotonic())))
+                    return message if isinstance(message, dict) else {}
+
+                if receive().get("type") != "auth_required":
+                    return None
+                socket.send(json.dumps({"type":"auth","access_token":self.token}))
+                if receive().get("type") != "auth_ok":
+                    return None
+                socket.send(json.dumps({
+                    "id":1, "type":"call_service", "domain":"climate",
+                    "service":"set_temperature", "target":{"entity_id":eid},
+                    "service_data":{"temperature":target},
+                }))
+                message = receive()
+                if (message.get("type") != "result" or type(message.get("id")) is not int
+                    or message["id"] != 1 or message.get("success") is not True):
+                    return None
+                result = message.get("result")
+                context = ctx(result) if isinstance(result, dict) else None
+                return {eid:context} if context else None
+        except (OSError, ValueError, WebSocketException):
+            return None
 
 def refs_for(eid):
     return {LEAD,FOLLOWER} if eid==LEAD else {eid}
@@ -955,7 +1017,56 @@ class Coordinator:
         if order:status["order"]={k:v for k,v in order.items() if k!="refs"}
         public={k:v for k,v in self.last.items() if k not in {"zones","order"}}
         public["zones"]={key:{k:v for k,v in rec.items() if k!="refs"} for key,rec in self.last.get("zones",{}).items()}
-        if self.last.get("order"):public["proposed"]={k:v for k,v in self.last["order"].items() if k!="refs"}
+        proposal = self.last.get("order")
+        if proposal:public["proposed"]={k:v for k,v in proposal.items() if k!="refs"}
+        rooms = dict(self.last.get("room_decisions",{}))
+        phase = self.data["phase"]
+        if not self.enabled or phase != "idle":
+            reason = "pilotage_desactive" if not self.enabled else "autre_session_de_regulation_en_cours"
+            for room,decision in rooms.items():
+                if decision in {"correction_locale_proposee","autre_piece_prioritaire","besoin_commun_depart_bas"}:
+                    rooms[room] = reason
+        if self.enabled and order and order["zone"] in rooms:
+            rooms[order["zone"]] = self.last.get("dispatch_blocker") or {
+                "pending":"confirmation_ha_en_attente", "active":"derogation_en_cours",
+                "returning":"restitution_en_cours", "attention":"verification_manuelle",
+            }.get(phase,rooms[order["zone"]])
+        elif self.enabled and proposal and proposal["zone"] in rooms and self.last.get("dispatch_blocker"):
+            blocker = self.last["dispatch_blocker"]
+            rooms[proposal["zone"]] = blocker
+            if blocker in {"attente_nouvelle_lecture_diematic","autre_regulateur_ou_journal_actif"}:
+                for room,decision in rooms.items():
+                    if decision == "autre_piece_prioritaire":
+                        rooms[room] = blocker
+        circuit = order if order and order.get("eid")==DAY and phase!="idle" else (
+            proposal if proposal and proposal.get("eid")==DAY and phase=="idle" else None)
+        if circuit:
+            # A shared C command has no climate zone of its own. Its existing
+            # baseline identifies the rooms followed by the pending/active trial.
+            if circuit is order:
+                baseline = circuit.get("baseline")
+                affected = baseline if isinstance(baseline,dict) else {}
+                reason = self.last.get("dispatch_blocker") or {
+                    "pending":"confirmation_ha_en_attente", "active":"derogation_en_cours",
+                    "returning":"restitution_en_cours", "attention":"verification_manuelle",
+                }.get(phase)
+            else:
+                affected = self.last.get("zones",{}) if circuit["want"]<circuit["before"] else (
+                    room for room,decision in self.last.get("room_decisions",{}).items()
+                    if decision=="besoin_commun_depart_bas")
+                reason = self.last.get("dispatch_blocker")
+            if not self.enabled:
+                reason = "pilotage_desactive"
+            if reason:
+                excluded = self.last.get("excluded",{})
+                deferred = self.last.get("deferred",{})
+                local_deferrals = {"actionneur_en_quarantaine","interaction_avec_incident_danfoss",
+                                   "delai_entre_commandes","essai_precedent_defavorable"}
+                for room in affected:
+                    if (room in rooms and room not in excluded and room not in deferred
+                        and self.last.get("room_decisions",{}).get(room) not in local_deferrals):
+                        rooms[room] = reason
+        public["room_decisions"] = rooms
         return {"enabled":self.enabled,"session":status,"decision":public,"error":self.error,
                 "capabilities":{"Danfoss":"commande","Ève":"commande_zone","Circuit C":"commande_jour",
                                 "Wilo":"mesure_et_orientation_pas_de_service_volatil","ECS":"lecture"}}

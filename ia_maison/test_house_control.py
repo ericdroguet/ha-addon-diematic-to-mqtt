@@ -1,9 +1,11 @@
 import copy
+from contextlib import contextmanager
 import datetime as dt
 import gzip
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -94,6 +96,39 @@ class DecisionTest(unittest.TestCase):
         for e in ("climate.cuisine_2","climate.salon_tv","climate.bureau"):cold(r,e)
         r[h.FLOW]["state"]="1.0"
         d=self.pick(r);self.assertEqual(d["duty"],"Wilo");self.assertIsNone(d["order"])
+        self.assertEqual(d["room_decisions"]["climate.salon_tv"],d["reason"])
+
+    def test_room_decisions_explain_cuisine_then_salon_tv(self):
+        r=snapshot()
+        cuisine, salon = "climate.cuisine_2", "climate.salon_tv"
+        cold(r,cuisine,20.5)
+        cold(r,salon,21.3)
+        d=self.pick(r)
+        self.assertEqual(d["room_decisions"][cuisine],"correction_locale_proposee")
+        self.assertEqual(d["room_decisions"][salon],"ecart_sous_le_seuil")
+
+        cold(r,salon,19.6)
+        d=self.pick(r)
+        self.assertEqual(d["order"]["eid"],salon)
+        self.assertEqual(d["room_decisions"][cuisine],"autre_piece_prioritaire")
+        r[cuisine]["attributes"]["temperature"]=22.
+        d=h.Decision().run(r,{},T,quarantined={salon})
+        self.assertEqual(d["room_decisions"][cuisine],"consigne_manuelle_ou_derogation")
+        self.assertEqual(d["room_decisions"][salon],"actionneur_en_quarantaine")
+
+    def test_room_diagnostics_report_local_filters_and_common_block(self):
+        r=snapshot()
+        cuisine, salon = "climate.cuisine_2", "climate.salon_tv"
+        cold(r,cuisine,20.8)
+        cold(r,salon,19.6)
+        r[salon]["attributes"]["hvac_action"]="idle"
+        d=self.pick(r)
+        self.assertEqual(d["room_decisions"][cuisine],"tendance_non_etablie_et_ecart_insuffisant")
+        self.assertEqual(d["room_decisions"][salon],"pas_de_demande_du_thermostat")
+        r[h.PROOF]["attributes"]["hot_water_pump"]="on"
+        d=self.pick(r)
+        self.assertEqual(d["room_decisions"][salon],"priorite_ecs_ou_etat_inconnu")
+        self.assertEqual(d["zones"][salon]["gap"],1.9)
     def test_warm_circuit_does_not_block_local_and_c_is_not_raised(self):
         r=snapshot();cold(r,"climate.cuisine_2")
         r[h.PROOF]["attributes"]["zone_c_departure_temp"]=59.2
@@ -239,6 +274,109 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(self.tick(T+60),"pending")
         self.f.apply(self.r,T+60)
         self.assertEqual(self.tick(T+120),"active")
+    def collective_deficit(self):
+        self.r=snapshot()
+        for eid in h.DANFOSS:self.r[eid]["attributes"]["current_temperature"]=21.5
+        rooms=("climate.cuisine_2","climate.salon_tv","climate.sejour",h.EVE)
+        eve(self.r,temp=20.3)
+        for eid in rooms:cold(self.r,eid)
+        self.r[h.PROOF]["attributes"]["zone_c_departure_temp"]=39
+        self.c.decision.history.extend(
+            (T-offset,{eid:(20.4,21.5) for eid in rooms}) for offset in (360,240,120))
+        return rooms
+
+    def test_shared_circuit_guards_explain_all_four_affected_rooms_without_a_write(self):
+        rooms=self.collective_deficit()
+        for elapsed,blocker in ((0,"attente_nouvelle_lecture_diematic"),
+                                (60,"attente_compteur_vie_wilo")):
+            with self.subTest(blocker=blocker):
+                self.assertEqual(self.tick(T+elapsed),"idle")
+                decision=self.c.reply()["decision"]
+                self.assertEqual(decision["proposed"]["zone"],h.DAY)
+                self.assertEqual(decision["proposed"]["want"],23.5)
+                self.assertEqual(decision["dispatch_blocker"],blocker)
+                self.assertEqual({eid:decision["room_decisions"][eid] for eid in rooms},
+                                 dict.fromkeys(rooms,blocker))
+                self.assertEqual(decision["room_decisions"]["climate.bureau"],"ecart_sous_le_seuil")
+                self.assertEqual(self.f.actions,[])
+
+    def test_shared_circuit_reports_confirmation_then_return_and_keeps_manual_exclusion(self):
+        rooms=self.collective_deficit()
+        self.assertEqual(self.tick(T),"idle")
+        self.r[h.WILO+"compteur_vie_module"]["state"]="22001"
+        self.assertEqual(self.tick(T+60),"pending")
+        self.assertEqual(self.f.actions,[(h.DAY,23.5,23.)])
+        self.assertEqual(set(self.c.data["order"]["baseline"]),set(rooms))
+        pending=self.c.reply()["decision"]["room_decisions"]
+        self.assertEqual({eid:pending[eid] for eid in rooms},
+                         dict.fromkeys(rooms,"confirmation_ha_en_attente"))
+
+        self.f.apply(self.r,T+60)
+        self.assertEqual(self.tick(T+120),"active")
+        active=self.c.reply()["decision"]["room_decisions"]
+        self.assertEqual({eid:active[eid] for eid in rooms},
+                         dict.fromkeys(rooms,"derogation_en_cours"))
+        self.assertEqual(active["climate.bureau"],"ecart_sous_le_seuil")
+
+        manual="climate.sejour"
+        self.r[h.DANFOSS[manual]]["state"]="manual"
+        self.assertEqual(self.tick(T+180),"active")
+        self.assertEqual(self.c.reply()["decision"]["room_decisions"][manual],"manuel_preserve")
+        self.r[h.PROOF]["attributes"]["zone_c_departure_temp"]=58
+        self.assertEqual(self.tick(T+240),"returning")
+        returning=self.c.reply()["decision"]["room_decisions"]
+        self.assertEqual(returning[manual],"manuel_preserve")
+        self.assertTrue(all(returning[eid]=="restitution_en_cours" for eid in rooms if eid!=manual))
+        self.assertEqual(self.f.actions,[(h.DAY,23.5,23.),(h.DAY,23.,23.)])
+
+        stored=self.path.read_bytes()
+        before_data,before_decision=copy.deepcopy(self.c.data),copy.deepcopy(self.c.last)
+        self.c.reply()
+        self.assertEqual((self.c.data,self.c.last),(before_data,before_decision))
+        self.assertEqual(self.path.read_bytes(),stored)
+
+        self.f.apply(self.r,T+240)
+        self.assertEqual(self.tick(T+300),"idle")
+        self.assertEqual(len(self.f.actions),2)
+
+    def test_shared_circuit_keeps_local_cooldown_during_confirmation(self):
+        rooms=self.collective_deficit()
+        delayed="climate.salon_tv"
+        self.c.data["cooldown"]={delayed:T-10}
+        self.assertEqual(self.tick(T),"idle")
+        self.assertEqual(self.c.reply()["decision"]["room_decisions"][delayed],"delai_entre_commandes")
+        self.r[h.WILO+"compteur_vie_module"]["state"]="22001"
+        self.assertEqual(self.tick(T+60),"pending")
+        decisions=self.c.reply()["decision"]["room_decisions"]
+        self.assertEqual(decisions[delayed],"delai_entre_commandes")
+        self.assertTrue(all(decisions[eid]=="confirmation_ha_en_attente" for eid in rooms if eid!=delayed))
+        self.assertEqual(self.f.actions,[(h.DAY,23.5,23.)])
+
+    def test_shared_circuit_old_journal_without_room_baseline_keeps_global_status(self):
+        rooms=self.collective_deficit()
+        self.tick(T)
+        self.r[h.WILO+"compteur_vie_module"]["state"]="22001"
+        self.assertEqual(self.tick(T+60),"pending")
+        self.f.apply(self.r,T+60)
+        self.assertEqual(self.tick(T+120),"active")
+        original=copy.deepcopy(self.c.data)
+        for missing in (True,False):
+            with self.subTest(baseline="absent" if missing else None):
+                saved=copy.deepcopy(original)
+                if missing:saved["order"].pop("baseline")
+                else:saved["order"]["baseline"]=None
+                self.assertTrue(h.validated_record(saved))
+                self.path.write_text(json.dumps(saved))
+                stored=self.path.read_bytes()
+                self.c=h.Coordinator(self.path,self.f,True)
+                self.assertEqual(self.tick(T+180),"active")
+                reply=self.c.reply()
+                self.assertIsNone(reply["error"])
+                self.assertEqual(reply["session"]["order"]["zone"],h.DAY)
+                self.assertTrue(all(reply["decision"]["room_decisions"][eid]!="derogation_en_cours"
+                                    for eid in rooms))
+                self.assertEqual(self.path.read_bytes(),stored)
+                self.assertEqual(self.f.actions,[(h.DAY,23.5,23.)])
     def test_initial_retained_proof_not_enough(self):
         self.tick(T);self.tick(T+60,False);self.assertEqual(self.f.actions,[])
     def test_actual_cycle_two_writes_and_dwell(self):
@@ -516,13 +654,14 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(calls,[(h.ROOT+"/services/climate/set_temperature",{"entity_id":[h.LEAD,h.FOLLOWER],"temperature":22.},"POST")])
         self.assertIsNone(self.write(h.LEAD,22.,21.5,[r[h.LEAD]])[0])
     def test_service_response_uses_the_final_change_for_each_entity(self):
-        r=snapshot()
-        eid="climate.salon_tv"
-        final=r[eid]
-        intermediate=copy.deepcopy(final)
-        intermediate["attributes"]["temperature"]=22.
-        self.assertIsNone(self.write(eid,22.,21.5,[intermediate,final])[0])
-        self.assertEqual(self.write(eid,22.,21.5,[final,intermediate])[0],{eid:h.ctx(intermediate)})
+        r=snapshot();eve(r)
+        initial=copy.deepcopy(r[h.LEAD])
+        for eid in (h.LEAD,h.FOLLOWER):
+            r[eid]["attributes"]["temperature"]=22.
+        changed=[r[h.LEAD],r[h.FOLLOWER]]
+        self.assertIsNone(self.write(h.LEAD,22.,21.5,[*changed,initial])[0])
+        self.assertEqual(self.write(h.LEAD,22.,21.5,[initial,*changed])[0],
+                         {eid:h.ctx(r[eid]) for eid in (h.LEAD,h.FOLLOWER)})
 
     def test_diematic_sends_virtual_day_only(self):
         r=snapshot();r[h.DAY]["state"]="23.5"
@@ -532,7 +671,7 @@ class BackendTest(unittest.TestCase):
 
 
 class RESTCycleTest(unittest.TestCase):
-    """Minimal stock Core REST payloads, with independent service and GET views."""
+    """Supervisor WebSocket results and independent REST views of Core's cache."""
 
     def setUp(self):
         import app
@@ -546,6 +685,9 @@ class RESTCycleTest(unittest.TestCase):
         self.actions=[]
         self.commands=[]
         self.receipt_empty=False
+        self.websocket_timeout=False
+        self.websocket_auth_ok=True
+        self.websocket_result_id=1
         self.fast_read=None
         self.fast_reads=0
         self.history=[]
@@ -567,6 +709,51 @@ class RESTCycleTest(unittest.TestCase):
         opener=patch.object(app.urllib.request,"urlopen",self.open)
         opener.start()
         self.addCleanup(opener.stop)
+        connector=patch.object(h,"connect",self.websocket)
+        connector.start()
+        self.addCleanup(connector.stop)
+
+    @contextmanager
+    def websocket(self, url, **options):
+        self.assertEqual(url,"ws://supervisor/core/websocket")
+        self.assertIsNone(options["proxy"])
+        messages=[{"type":"auth_required"}]
+
+        def send(raw):
+            msg=json.loads(raw)
+            if msg["type"]=="auth":
+                self.assertEqual(msg,{"type":"auth","access_token":"synthetic-rest-token"})
+                messages.append({"type":"auth_ok" if self.websocket_auth_ok else "auth_invalid"})
+                return
+            eid=msg["target"]["entity_id"]
+            target=msg["service_data"]["temperature"]
+            self.assertEqual(msg,{"id":1,"type":"call_service","domain":"climate","service":"set_temperature",
+                                  "target":{"entity_id":eid},"service_data":{"temperature":target}})
+            journal=json.loads(self.path.read_text())
+            self.assertIn(journal["phase"],("pending","returning"))
+            self.assertIsNone(journal["receipt"])
+            self.assertIn(eid,h.DANFOSS)
+            self.actions.append(target)
+            self.commands.append((eid,target))
+            state=copy.deepcopy(self.rows[eid])
+            state["attributes"]["temperature"]=target
+            state["context"]={"id":f"synthetic-ha-{len(self.actions)}","parent_id":None,"user_id":None}
+            state["last_updated"]=iso(self.now)
+            state["last_reported"]=iso(self.now)
+            self.pending=state
+            result={} if self.receipt_empty else {"context":state["context"]}
+            if not self.websocket_timeout:
+                messages.append({"id":self.websocket_result_id,"type":"result","success":True,"result":result})
+
+        def recv(*, timeout):
+            self.assertGreater(timeout,0)
+            self.assertLessEqual(timeout,8)
+            if not messages:
+                self.assertTrue(self.websocket_timeout)
+                raise TimeoutError
+            return json.dumps(messages.pop(0))
+
+        yield SimpleNamespace(send=send,recv=recv)
 
     def open(self, request, timeout):
         path=request.full_url
@@ -599,22 +786,7 @@ class RESTCycleTest(unittest.TestCase):
             else:
                 data=list(self.rows.values())
         else:
-            self.assertEqual(path,h.ROOT+"/services/climate/set_temperature")
-            # Disk state exists before any service call, including after a restart.
-            journal=json.loads(self.path.read_text())
-            self.assertIn(journal["phase"],("pending","returning"))
-            command=json.loads(request.data)
-            eid=command["entity_id"]
-            self.assertIn(eid,h.DANFOSS)
-            self.actions.append(command["temperature"])
-            self.commands.append((eid,command["temperature"]))
-            state=copy.deepcopy(self.rows[eid])
-            state["attributes"]["temperature"]=command["temperature"]
-            state["context"]={"id":f"synthetic-ha-{len(self.actions)}","parent_id":None,"user_id":None}
-            state["last_updated"]=iso(self.now)
-            state["last_reported"]=iso(self.now)
-            self.pending=state
-            data=[] if self.receipt_empty else [state]
+            self.fail(f"unexpected HTTP write: {path}")
 
         class Response:
             def __enter__(self):return self
@@ -640,7 +812,7 @@ class RESTCycleTest(unittest.TestCase):
         return self.controller.step({r["entity_id"]:r for r in raw},self.app.clean(raw,self.now),
                                     self.now,reread)["session"]
 
-    def test_command_confirmation_response_and_return_using_stock_rest_shapes(self):
+    def test_command_confirmation_response_and_return_using_core_payloads(self):
         self.assertEqual(self.tick(0)["phase"],"idle")
         self.assertEqual(self.tick(60)["phase"],"pending")
         self.assertEqual(self.tick(120)["phase"],"pending")
@@ -674,15 +846,58 @@ class RESTCycleTest(unittest.TestCase):
         self.assertEqual(self.actions,[22.,21.5])
         self.assertFalse(self.controller.data["learning"])
 
-    def test_http_success_without_context_is_not_replayed_or_claimed(self):
+    def test_websocket_success_without_context_is_not_replayed_or_claimed(self):
         self.receipt_empty=True
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.controller.last["dispatch_blocker"],"service_ha_sans_contexte_attribuable")
+        self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(120)["phase"],"pending")
+        self.assertIsNone(self.controller.data["receipt"])
+        self.assertIsNone(self.controller.data.get("owned"))
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.assertEqual(self.tick(240)["phase"],"attention")
+        incident=self.tick(1200)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["confirmation_blocker"],"service_ha_sans_contexte_attribuable")
+        self.assertEqual(self.fast_reads,0)
+        self.assertEqual(self.actions,[22.])
+
+    def test_lost_websocket_result_after_command_is_not_replayed(self):
+        self.websocket_timeout=True
         self.tick(0)
         self.assertEqual(self.tick(60)["phase"],"pending")
         self.rows[self.eid]=self.pending
         self.controller=h.Coordinator(self.path,self.backend,True)
         self.assertEqual(self.tick(240)["phase"],"attention")
-        self.assertEqual(self.fast_reads,0)
         self.assertEqual(self.actions,[22.])
+        self.assertEqual(self.fast_reads,0)
+
+    def test_websocket_result_for_a_different_request_is_not_an_acknowledgement(self):
+        self.websocket_result_id=2
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertIsNone(self.controller.data["receipt"])
+        self.assertEqual(self.actions,[22.])
+        self.assertEqual(self.fast_reads,0)
+
+    def test_websocket_auth_failure_does_not_send_a_command(self):
+        self.websocket_auth_ok=False
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.tick(240)["phase"],"attention")
+        self.assertEqual(self.actions,[])
+
+    def test_room_diagnostics_follow_the_common_dispatch_guard_and_active_session(self):
+        cuisine="climate.cuisine_2"
+        cold(self.rows,cuisine,20.5)
+        self.tick(0)
+        self.assertEqual(self.controller.reply()["decision"]["room_decisions"][cuisine],
+                         "attente_nouvelle_lecture_diematic")
+        self.fast_read=self.acknowledged_snapshot
+        self.assertEqual(self.tick(60)["phase"],"active")
+        rooms=self.controller.reply()["decision"]["room_decisions"]
+        self.assertEqual(rooms[self.eid],"derogation_en_cours")
+        self.assertEqual(rooms[cuisine],"autre_session_de_regulation_en_cours")
 
     def acknowledged_snapshot(self):
         stored=json.loads(self.path.read_text())
@@ -766,6 +981,26 @@ class RESTCycleTest(unittest.TestCase):
         self.assertEqual(self.tick(240)["phase"],"attention")
         incident=self.tick(300)["danfoss_incidents"][self.eid]
         self.assertEqual(incident["confirmation_blocker"],"contexte_relecture_ha_non_concordant")
+        self.assertEqual(self.fast_reads,1)
+        self.assertEqual(self.actions,[22.])
+
+    def test_concurrent_manual_setpoint_is_never_claimed_or_restored(self):
+        def manually_changed():
+            rows=self.acknowledged_snapshot()
+            row=rows[self.eid]
+            row["attributes"]["temperature"]=23.
+            row["context"]={"id":"manual-change","parent_id":None,"user_id":"synthetic-user"}
+            self.rows=rows
+            return rows
+
+        self.fast_read=manually_changed
+        self.tick(0)
+        self.assertEqual(self.tick(60)["phase"],"pending")
+        self.assertEqual(self.controller.last["dispatch_blocker"],"consigne_relecture_ha_non_concordante")
+        self.assertEqual(self.tick(240)["phase"],"attention")
+        incident=self.tick(1200)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["confirmation_blocker"],"consigne_relecture_ha_non_concordante")
+        self.assertEqual(self.rows[self.eid]["attributes"]["temperature"],23.)
         self.assertEqual(self.fast_reads,1)
         self.assertEqual(self.actions,[22.])
 
