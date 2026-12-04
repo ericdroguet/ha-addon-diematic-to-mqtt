@@ -274,6 +274,109 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(self.tick(T+60),"pending")
         self.f.apply(self.r,T+60)
         self.assertEqual(self.tick(T+120),"active")
+    def collective_deficit(self):
+        self.r=snapshot()
+        for eid in h.DANFOSS:self.r[eid]["attributes"]["current_temperature"]=21.5
+        rooms=("climate.cuisine_2","climate.salon_tv","climate.sejour",h.EVE)
+        eve(self.r,temp=20.3)
+        for eid in rooms:cold(self.r,eid)
+        self.r[h.PROOF]["attributes"]["zone_c_departure_temp"]=39
+        self.c.decision.history.extend(
+            (T-offset,{eid:(20.4,21.5) for eid in rooms}) for offset in (360,240,120))
+        return rooms
+
+    def test_shared_circuit_guards_explain_all_four_affected_rooms_without_a_write(self):
+        rooms=self.collective_deficit()
+        for elapsed,blocker in ((0,"attente_nouvelle_lecture_diematic"),
+                                (60,"attente_compteur_vie_wilo")):
+            with self.subTest(blocker=blocker):
+                self.assertEqual(self.tick(T+elapsed),"idle")
+                decision=self.c.reply()["decision"]
+                self.assertEqual(decision["proposed"]["zone"],h.DAY)
+                self.assertEqual(decision["proposed"]["want"],23.5)
+                self.assertEqual(decision["dispatch_blocker"],blocker)
+                self.assertEqual({eid:decision["room_decisions"][eid] for eid in rooms},
+                                 dict.fromkeys(rooms,blocker))
+                self.assertEqual(decision["room_decisions"]["climate.bureau"],"ecart_sous_le_seuil")
+                self.assertEqual(self.f.actions,[])
+
+    def test_shared_circuit_reports_confirmation_then_return_and_keeps_manual_exclusion(self):
+        rooms=self.collective_deficit()
+        self.assertEqual(self.tick(T),"idle")
+        self.r[h.WILO+"compteur_vie_module"]["state"]="22001"
+        self.assertEqual(self.tick(T+60),"pending")
+        self.assertEqual(self.f.actions,[(h.DAY,23.5,23.)])
+        self.assertEqual(set(self.c.data["order"]["baseline"]),set(rooms))
+        pending=self.c.reply()["decision"]["room_decisions"]
+        self.assertEqual({eid:pending[eid] for eid in rooms},
+                         dict.fromkeys(rooms,"confirmation_ha_en_attente"))
+
+        self.f.apply(self.r,T+60)
+        self.assertEqual(self.tick(T+120),"active")
+        active=self.c.reply()["decision"]["room_decisions"]
+        self.assertEqual({eid:active[eid] for eid in rooms},
+                         dict.fromkeys(rooms,"derogation_en_cours"))
+        self.assertEqual(active["climate.bureau"],"ecart_sous_le_seuil")
+
+        manual="climate.sejour"
+        self.r[h.DANFOSS[manual]]["state"]="manual"
+        self.assertEqual(self.tick(T+180),"active")
+        self.assertEqual(self.c.reply()["decision"]["room_decisions"][manual],"manuel_preserve")
+        self.r[h.PROOF]["attributes"]["zone_c_departure_temp"]=58
+        self.assertEqual(self.tick(T+240),"returning")
+        returning=self.c.reply()["decision"]["room_decisions"]
+        self.assertEqual(returning[manual],"manuel_preserve")
+        self.assertTrue(all(returning[eid]=="restitution_en_cours" for eid in rooms if eid!=manual))
+        self.assertEqual(self.f.actions,[(h.DAY,23.5,23.),(h.DAY,23.,23.)])
+
+        stored=self.path.read_bytes()
+        before_data,before_decision=copy.deepcopy(self.c.data),copy.deepcopy(self.c.last)
+        self.c.reply()
+        self.assertEqual((self.c.data,self.c.last),(before_data,before_decision))
+        self.assertEqual(self.path.read_bytes(),stored)
+
+        self.f.apply(self.r,T+240)
+        self.assertEqual(self.tick(T+300),"idle")
+        self.assertEqual(len(self.f.actions),2)
+
+    def test_shared_circuit_keeps_local_cooldown_during_confirmation(self):
+        rooms=self.collective_deficit()
+        delayed="climate.salon_tv"
+        self.c.data["cooldown"]={delayed:T-10}
+        self.assertEqual(self.tick(T),"idle")
+        self.assertEqual(self.c.reply()["decision"]["room_decisions"][delayed],"delai_entre_commandes")
+        self.r[h.WILO+"compteur_vie_module"]["state"]="22001"
+        self.assertEqual(self.tick(T+60),"pending")
+        decisions=self.c.reply()["decision"]["room_decisions"]
+        self.assertEqual(decisions[delayed],"delai_entre_commandes")
+        self.assertTrue(all(decisions[eid]=="confirmation_ha_en_attente" for eid in rooms if eid!=delayed))
+        self.assertEqual(self.f.actions,[(h.DAY,23.5,23.)])
+
+    def test_shared_circuit_old_journal_without_room_baseline_keeps_global_status(self):
+        rooms=self.collective_deficit()
+        self.tick(T)
+        self.r[h.WILO+"compteur_vie_module"]["state"]="22001"
+        self.assertEqual(self.tick(T+60),"pending")
+        self.f.apply(self.r,T+60)
+        self.assertEqual(self.tick(T+120),"active")
+        original=copy.deepcopy(self.c.data)
+        for missing in (True,False):
+            with self.subTest(baseline="absent" if missing else None):
+                saved=copy.deepcopy(original)
+                if missing:saved["order"].pop("baseline")
+                else:saved["order"]["baseline"]=None
+                self.assertTrue(h.validated_record(saved))
+                self.path.write_text(json.dumps(saved))
+                stored=self.path.read_bytes()
+                self.c=h.Coordinator(self.path,self.f,True)
+                self.assertEqual(self.tick(T+180),"active")
+                reply=self.c.reply()
+                self.assertIsNone(reply["error"])
+                self.assertEqual(reply["session"]["order"]["zone"],h.DAY)
+                self.assertTrue(all(reply["decision"]["room_decisions"][eid]!="derogation_en_cours"
+                                    for eid in rooms))
+                self.assertEqual(self.path.read_bytes(),stored)
+                self.assertEqual(self.f.actions,[(h.DAY,23.5,23.)])
     def test_initial_retained_proof_not_enough(self):
         self.tick(T);self.tick(T+60,False);self.assertEqual(self.f.actions,[])
     def test_actual_cycle_two_writes_and_dwell(self):

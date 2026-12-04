@@ -1038,6 +1038,34 @@ class Coordinator:
                 for room,decision in rooms.items():
                     if decision == "autre_piece_prioritaire":
                         rooms[room] = blocker
+        circuit = order if order and order.get("eid")==DAY and phase!="idle" else (
+            proposal if proposal and proposal.get("eid")==DAY and phase=="idle" else None)
+        if circuit:
+            # A shared C command has no climate zone of its own. Its existing
+            # baseline identifies the rooms followed by the pending/active trial.
+            if circuit is order:
+                baseline = circuit.get("baseline")
+                affected = baseline if isinstance(baseline,dict) else {}
+                reason = self.last.get("dispatch_blocker") or {
+                    "pending":"confirmation_ha_en_attente", "active":"derogation_en_cours",
+                    "returning":"restitution_en_cours", "attention":"verification_manuelle",
+                }.get(phase)
+            else:
+                affected = self.last.get("zones",{}) if circuit["want"]<circuit["before"] else (
+                    room for room,decision in self.last.get("room_decisions",{}).items()
+                    if decision=="besoin_commun_depart_bas")
+                reason = self.last.get("dispatch_blocker")
+            if not self.enabled:
+                reason = "pilotage_desactive"
+            if reason:
+                excluded = self.last.get("excluded",{})
+                deferred = self.last.get("deferred",{})
+                local_deferrals = {"actionneur_en_quarantaine","interaction_avec_incident_danfoss",
+                                   "delai_entre_commandes","essai_precedent_defavorable"}
+                for room in affected:
+                    if (room in rooms and room not in excluded and room not in deferred
+                        and self.last.get("room_decisions",{}).get(room) not in local_deferrals):
+                        rooms[room] = reason
         public["room_decisions"] = rooms
         return {"enabled":self.enabled,"session":status,"decision":public,"error":self.error,
                 "capabilities":{"Danfoss":"commande","Ève":"commande_zone","Circuit C":"commande_jour",

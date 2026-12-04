@@ -41,7 +41,7 @@ const fmt=(v,d=0)=>typeof v==="number"&&Number.isFinite(v)?v.toLocaleString("fr-
 const temp=v=>v==null?"—":fmt(v,1)+" °C";
 const bytes=v=>typeof v==="number"?v>=1073741824?fmt(v/1073741824,2)+" Gio":fmt(v/1048576,2)+" Mio":"—";
 const qualityMap={ok:["OK","#32997e"],unsupported_state:["État non interprété","#8b98a5"],unknown:["Inconnu","#c79a45"],unavailable:["Indisponible","#c96c64"],old_report:["Rapport ancien","#9382b7"],timestamp:["Horodatage invalide","#d47f35"]};
-const names={"climate.chambre_radiateurs_eve":"Chambre principale (Eve)","climate.cuisine_2":"Cuisine","climate.salon_tv":"Salon TV","climate.sdb_valeric":"Salle de bains"};
+const names={"climate.chambre_radiateurs_eve":"Chambre principale (Eve)","climate.cuisine_2":"Cuisine","climate.salon_tv":"Salon TV","climate.sejour":"Salon","climate.sdb_valeric":"Salle de bains"};
 function element(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
 function render(s){
  const hc=s.house_control||{}, hd=hc.decision||{}, hs=hc.session||{};
