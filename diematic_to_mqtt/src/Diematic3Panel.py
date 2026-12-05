@@ -10,6 +10,9 @@ from Diematic import Diematic,DDREGISTER
 from advanced_settings import AdvancedProbe
 
 #definition for state machine used for modBus data exchange
+from circuit_c_commands import CircuitCommands, REGISTERS
+
+
 class DDModBusStatus(IntEnum):
 	INIT=0;
 	SLAVE=1;
@@ -25,6 +28,8 @@ class Diematic3Panel(Diematic):
 		self.busStatus=DDModBusStatus.INIT;
 		self.advanced_probe = AdvancedProbe()
 		self.last_complete_read_at = None
+		self.circuit_commands = CircuitCommands()
+		self.verified_circuit_c = False
 		
 		super().__init__(ip,port,regulatorAddress,0,boilerTimezone,syncTime)
 
@@ -291,6 +296,9 @@ class Diematic3Panel(Diematic):
 						while (not(self.regUpdateRequest.empty()) and ((time.time()-self.masterTime) < 2)):
 							regSet=self.regUpdateRequest.get(False)
 							self.logger.debug('Write Request :'+str(regSet.address)+':'+str(regSet.data));
+							for regime, address in REGISTERS.items():
+								if regSet.address == address:
+									self.circuit_commands.forget(regime)
 							if regSet.address == 266:
 								if not self.advanced_probe.write_band(self.modBusInterface, self.regulatorAddress, regSet.data, self.logger, self.masterTime):
 									self.masterSlaveSynchro=False
@@ -312,6 +320,11 @@ class Diematic3Panel(Diematic):
 							self.refreshRequest=True;
 							
 						
+						if (self.verified_circuit_c and self.availability and self.regUpdateRequest.empty()
+							and self.zoneCModeUpdateRequest.empty() and time.time()-self.masterTime < 1):
+							if self.circuit_commands.apply(self.modBusInterface, self.regulatorAddress, time.time()):
+								self.refreshRequest = True
+
 						#update registers, todo condition for refresh launch
 						if (((time.time()-self.lastSynchroTimestamp) > (self.refreshPeriod-5)) or self.refreshRequest):
 							if (self.refreshRegisters()):

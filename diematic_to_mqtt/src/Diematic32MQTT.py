@@ -8,7 +8,8 @@ import DDModbus,Diematic3Panel,Diematic4Panel,DiematicDeltaPanel,Hassio
 import paho.mqtt.client as mqtt
 import json
 from diagnostics import OUTPUTS, diagnostic_messages, raw_snapshot
-from advanced_settings import SETTINGS, EXPERIMENTAL_SETTINGS, RETIRED_SETTINGS
+from advanced_settings import SETTINGS, EXPERIMENTAL_SETTINGS, RETIRED_SETTINGS, decode
+from circuit_c_commands import TOPIC_SUFFIX, REGISTERS
 import time,datetime
 
 
@@ -61,7 +62,7 @@ class MessageBuffer:
 	
 	
 
-def read_confirmation(panel, now):
+def read_confirmation(panel, now, command_topic=None):
 	"""A successful complete Diematic3 refresh, never an availability heartbeat."""
 	stamp=getattr(panel,'last_complete_read_at',None)
 	if not panel.availability or stamp is None or not 0<=now-stamp<=120:
@@ -82,6 +83,21 @@ def read_confirmation(panel, now):
 		word=reg.get(address)
 		if type(word) is int and 0<=word<0xFFFF and (key!='zone_c_pump' or panel.zoneCPump is not None):
 			data[key]='on' if word & (1<<bit) else 'off'
+	if command_topic:
+		data['zone_c_command_topic'] = command_topic
+		data['zone_c_owners'] = panel.circuit_commands.verify(reg)
+		mode = reg.get(38)
+		data['zone_c_auto'] = type(mode) is int and 0 <= mode < 65535 and (mode & 0x2F) == 8
+		for regime, address in REGISTERS.items():
+			word = reg.get(address)
+			if type(word) is int and 50 <= word <= 300 and word % 5 == 0:
+				data['zone_c_' + regime] = word / 10
+		for key, address in (('boiler_target_temp', 620), ('zone_c_max_departure', 671), ('boiler_max_temp', 678)):
+			sample = panel.advanced_probe.values.get(address)
+			if sample and 0 <= time.monotonic() - sample[1] <= 150:
+				value = decode(address, sample[0])
+				if value is not None:
+					data[key] = float(value)
 	return json.dumps(data,separators=(',',':'))
 
 def diematicPublish(self):
@@ -158,11 +174,14 @@ def diematicPublish(self):
 	if publishRawRegisters:
 		buffer.update('raw/registers', raw_snapshot(self.registers, self.availability, True))
 
-	# Confirm one full read per minute, with the values actually decoded.
+	# Publish each completed Modbus read, including the refresh after a verified command.
 	if regulatorType == 'Diematic3':
+		topic = mqttTopicPrefix + TOPIC_SUFFIX if self.verified_circuit_c else None
+		proof = read_confirmation(self, time.time(), topic)
 		previous=buffer.buffer.get('diagnostic/readConfirmation')
-		if not self.availability or previous is None or previous['last_sent'] is None or time.monotonic()-previous['last_sent']>=TELEMETRY_HEARTBEAT_SECONDS:
-			buffer.update('diagnostic/readConfirmation',read_confirmation(self,time.time()))
+		if (self.verified_circuit_c or not self.availability or previous is None
+			or previous['last_sent'] is None or time.monotonic()-previous['last_sent']>=TELEMETRY_HEARTBEAT_SECONDS):
+			buffer.update('diagnostic/readConfirmation', proof)
 	#send MQTT messages
 	buffer.send();
 
@@ -355,7 +374,10 @@ def dateSet(client, userdata, message):
 def paramSet(client, userdata, message):
 	try:
 		logger.debug('MQTT msg received :'+message.topic+' '+str(message.payload));
-		if message.topic == mqttTopicPrefix + '/advanced/678/set':
+		if message.topic == mqttTopicPrefix + TOPIC_SUFFIX:
+			if regulatorType == 'Diematic3' and panel.verified_circuit_c:
+				panel.circuit_commands.enqueue(message.payload, message.retain, time.time())
+		elif message.topic == mqttTopicPrefix + '/advanced/678/set':
 			if self_advanced_write_enabled() and not message.retain:
 				panel.request_boiler_max_temp(message.payload)
 			else:
@@ -447,6 +469,7 @@ if __name__ == '__main__':
 		
 		if regulatorType == 'Diematic3':
 			panel.advanced_probe.enabled = config.getboolean('Boiler','advancedRead',fallback=False)
+			panel.verified_circuit_c = config.getboolean('Boiler','verifiedCircuitC',fallback=False)
 
 		#set refresh period, with a minimum of 10s
 		panel.refreshPeriod=max(period,10);
