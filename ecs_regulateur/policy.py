@@ -236,10 +236,12 @@ class HeatBudget:
     deadline: float | None = None
     finished: bool = False
     slot: str | None = None
+    outcome: str | None = None
 
     def reset(self):
         self.started = self.deadline = None
         self.finished = False
+        self.outcome = None
 
 def budget_decision(b, settings, *, now, temp, color, period, pump, valid):
     """No historical error latch: a live guard simply suspends the current allowance."""
@@ -256,24 +258,33 @@ def budget_decision(b, settings, *, now, temp, color, period, pump, valid):
         # A new night permits one fresh recharge, never extends a running allowance.
         b.reset()
         b.slot = slot_id
+    if b.outcome == "complete":
+        if b.deadline is None and temp <= settings.fuel_target:
+            b.reset()
+        else:
+            return Proposal("complete", 50, False, "attente prochaine recharge")
+    if b.outcome == "expired" or (b.deadline is not None and (
+        b.started is None or now < b.started
+        or now >= min(b.deadline, b.started + settings.electric_max_minutes * 60)
+    )):
+        b.finished = True
+        b.outcome = "expired"
+        return Proposal("expired", 55, False, "durée maximale atteinte")
     if temp >= settings.electric_target:
         b.finished = True
+        b.outcome = "complete"
         b.slot = slot_id or b.slot
         return Proposal("complete", 50, False, "55 °C atteints")
-    if b.deadline is not None and (b.started is None or now < b.started or now >= b.deadline
-                                    or now >= b.started + settings.electric_max_minutes * 60):
-        b.finished = True
-        return Proposal("expired", 55, False, "durée maximale atteinte")
     if b.finished:
         if temp <= settings.fuel_target and b.deadline is None:
             b.reset()
         else:
-            return Proposal("complete", 55 if b.deadline is not None and now >= b.deadline else 50,
-                            False, "attente prochaine recharge")
+            return Proposal("complete", 50, False, "attente prochaine recharge")
     if temp < settings.fuel_target or pump != "off":
         return Proposal("fuel", 50, False, "attente 50 °C et pompe arrêtée")
     if b.deadline is not None and min(b.deadline, b.started + settings.electric_max_minutes * 60) - now <= 60:
         b.finished = True
+        b.outcome = "expired"
         return Proposal("expired", 55, False, "durée restante insuffisante")
     return Proposal("electric", 50, True, "complément requis",
                     int(b.deadline - now) if b.deadline is not None else settings.electric_max_minutes * 60)
