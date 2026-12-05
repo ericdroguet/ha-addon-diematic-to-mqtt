@@ -66,3 +66,25 @@
 ## 1.0.0
 
 - Home Assistant app packaging of [Benoit3/Diematic_to_MQTT](https://github.com/Benoit3/Diematic_to_MQTT): options configured from the UI.
+
+## 1.1.17 — commande vérifiée de la consigne virtuelle C
+
+Le mode optionnel `diematic3_verified_circuit_c` ajoute au pont Diematic 3
+le topic non retenu `<préfixe>/<client>/zoneC/verified/set`. Le message
+JSON contient `id`, `regime` (`day` ou `night`), `before` et `target`
+en dixièmes de degré, `owner` (dernier identifiant confirmé ou `null`)
+et `expires` (époque UTC, au plus 120 secondes à réception).
+Le pont compare la valeur du registre, le mode AUTO, les pompes et la
+propriété avant une écriture unique. Il publie l'identifiant sur le
+capteur de confirmation après l'accusé Modbus et une lecture complète
+concordante. Une écriture manuelle MQTT du registre révoque la propriété,
+même à valeur identique. Un changement de valeur constaté au panneau ou
+le redémarrage du pont révoque également cette preuve. Une modification
+au panneau entièrement survenue entre deux lectures reste inobservable.
+
+Les seules nouvelles commandes utilisent les registres de consigne
+existants 35 et 36. La demande chaudière et ses limites, ainsi que la
+limite de départ C, proviennent des lectures avancées déjà définies
+(620, 678 et 671). Validation de la correspondance avec le panneau
+requise sur l'installation avant activation.
+[Table Modbus Sofrel S500](https://community.jeedom.com/uploads/short-url/qjNF6pFIcvSXRka7EFug2vIEKZE.pdf)

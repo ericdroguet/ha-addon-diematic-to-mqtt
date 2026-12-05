@@ -452,3 +452,60 @@ Le tableau de bord affiche le motif par pièce à partir de
 locales, les blocages communs et la priorité accordée à une autre pièce.
 Une correction proposée ou en attente reste distincte d'une dérogation
 confirmée.
+
+### 0.2.4.7 — confirmation Danfoss et consigne virtuelle C adaptative
+
+Une commande Danfoss sans attribution reste isolée sans renvoi. Le journal
+distingue l'échec avant envoi, le résultat perdu après envoi possible,
+l'accusé reçu sans contexte et les réponses Core discordantes ou en échec.
+L'incident expose les consignes initiale, demandée et observée à l'ouverture.
+Un retour à la cible initiale confirmé par deux lectures, y compris en mode
+manuel, clôt l'incident sans comptabiliser de restitution du pilote.
+
+Le circuit adaptatif s'active avec `house_control_enabled` et
+`circuit_c_adaptive_enabled`. Le pont Diematic 1.1.17 doit publier une lecture
+complète avec `diematic3_advanced_read` et `diematic3_verified_circuit_c` activés.
+Renseigner dans `circuit_c_schedule` une entité HA `schedule.*` dont les plages
+actives suivent le confort du **programme C effectivement sélectionné au
+panneau**. Vérifier la concordance dans les deux sens de transition, fuseau
+et heure d'été inclus. L'état `off` désigne le réduit. Le mode AUTO lu dans
+le registre 38 confirme l'absence de dérogation, mais ne confirme pas à lui
+seul la plage active. Une reprogrammation du panneau exige de resynchroniser
+l'horaire HA avant de reprendre l'adaptation.
+
+Les options `circuit_c_minimum` et `circuit_c_maximum` resserrent l'enveloppe
+19–25 °C par demi-degrés. Les références de démarrage et de repli
+`circuit_c_fallback_day` et `circuit_c_fallback_night` valent 23 °C par
+défaut et doivent correspondre aux deux réglages autorisés au départ.
+Après activation, chaque palier est de 0,5 °C. La décision compare la demande
+d'eau et le départ réel C à la limite du circuit, ainsi que la demande
+chaudière et sa température mesurée à sa propre limite. Une hausse réserve
+2 K sous les limites, plus au moins 3 K pour un palier. Ces réserves initiales
+sont des choix d'essai conservateurs, à valider sur l'installation. Le gain
+d'eau observé dans un contexte comparable peut augmenter la réserve par
+palier. Un écart de plus de 4 K entre le départ et sa consigne, un débit insuffisant,
+le gel, l'ECS primaire et les données non confirmées suspendent les nouveaux
+essais. Le seuil chaudière minimum est indépendant du départ mélangé.
+
+La baisse exige une marge dans les pièces surveillées et une référence de
+45 minutes avec au moins trois cycles comparables. La hausse exige un déficit
+confirmé dans au moins trois pièces en demande et une distribution confirmée.
+Le salon TV ne vote à la hausse qu'avec la sonde ambiante indépendante
+disponible. Le pilote conserve un palier après 90 minutes au minimum, trois
+cycles de chauffage hors ECS, des relevés distincts par pièce et une réponse
+eau corroborée. Les degrés-heures de déficit, les durées de marche et d'arrêt,
+les coupures, les pics échantillonnés et le fioul estimé sont journalisés.
+Les essais et comparaisons sont séquentiels, dans la limite de trois heures
+et de la plage horaire. Aucun gain de consommation ne découle du seul rejeu.
+
+Le journal `house_control.json` conserve par régime le repli, la dernière valeur
+appliquée avec sa preuve, la valeur validée et son contexte. Une expérimentation
+interrompue ne produit pas d'apprentissage. Au redémarrage d'IA Maison, un
+essai actif peut revenir au dernier palier prouvé avec une lecture concordante
+du pont et après la fin de l'ECS. Un ordre incertain ou une propriété perdue
+passe en vérification sans renvoi. Un redémarrage du pont efface ses preuves
+de propriété en mémoire. Le réglage physique reste alors à vérifier, car le
+coordinateur ne peut pas attribuer une valeur relue sur sa seule égalité.
+Pour sortir du mode, vérifier d'abord la fin de tout essai, puis désactiver
+l’adaptation. Restaurer au panneau les consignes de repli si souhaité.
+La fonction est désactivée par défaut.
