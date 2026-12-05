@@ -859,6 +859,8 @@ class RESTCycleTest(unittest.TestCase):
         self.assertEqual(self.tick(240)["phase"],"attention")
         incident=self.tick(1200)["danfoss_incidents"][self.eid]
         self.assertEqual(incident["confirmation_blocker"],"service_ha_sans_contexte_attribuable")
+        self.assertEqual(incident["dispatch"],"resultat_sans_contexte")
+        self.assertEqual((incident["initial_setpoint"],incident["observed_setpoint"]),(21.5,22.))
         self.assertEqual(self.fast_reads,0)
         self.assertEqual(self.actions,[22.])
 
@@ -869,6 +871,8 @@ class RESTCycleTest(unittest.TestCase):
         self.rows[self.eid]=self.pending
         self.controller=h.Coordinator(self.path,self.backend,True)
         self.assertEqual(self.tick(240)["phase"],"attention")
+        self.assertEqual(self.tick(1200)["danfoss_incidents"][self.eid]["dispatch"],
+                         "envoi_possible_resultat_perdu")
         self.assertEqual(self.actions,[22.])
         self.assertEqual(self.fast_reads,0)
 
@@ -885,7 +889,26 @@ class RESTCycleTest(unittest.TestCase):
         self.tick(0)
         self.assertEqual(self.tick(60)["phase"],"pending")
         self.assertEqual(self.tick(240)["phase"],"attention")
+        self.assertEqual(self.controller.data["danfoss_dispatch"],"echec_avant_envoi")
         self.assertEqual(self.actions,[])
+
+    def test_unattributed_command_preserves_manual_choice_and_observes_manual_return(self):
+        self.websocket_timeout=True
+        self.tick(0)
+        self.tick(60)
+        self.rows[self.eid]=self.pending
+        self.tick(240)
+        self.tick(1260)
+        for elapsed, target in ((1320,22.5),(1380,21.5)):
+            when=T+elapsed
+            put(self.rows,h.DANFOSS[self.eid],"manual",when)
+            put(self.rows,self.eid,"heat",when,temperature=target,current_temperature=21.2)
+            incident=self.tick(elapsed)["danfoss_incidents"][self.eid]
+            self.assertEqual(self.actions,[22.])
+            if target==22.5:
+                self.assertNotIn("resolved_at",incident)
+            else:
+                self.assertEqual(incident["resolution"],"consigne_initiale_retablie_en_mode_manuel")
 
     def test_room_diagnostics_follow_the_common_dispatch_guard_and_active_session(self):
         cuisine="climate.cuisine_2"

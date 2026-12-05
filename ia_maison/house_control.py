@@ -424,6 +424,7 @@ class Decision:
 class Backend:
     def __init__(self,token,opener=None):
         self.token=token;self.open=opener or _safe_opener();self.guard=SupervisedTransport(token)
+        self.danfoss_dispatch = None
     def clear(self):return self.guard.old_regulator_stopped()
     def read_confirmation(self, eid):
         """One short read of Core's cache, immediately after a Danfoss receipt."""
@@ -514,6 +515,7 @@ class Backend:
     def _write_danfoss(self, eid, target):
         # A fresh connection carries exactly one service call. A lost result
         # leaves the persisted intent uncertain and must never trigger a retry.
+        self.danfoss_dispatch = "echec_avant_envoi"
         if not self.token:
             return None
         deadline = time.monotonic() + 8
@@ -529,6 +531,8 @@ class Backend:
                 socket.send(json.dumps({"type":"auth","access_token":self.token}))
                 if receive().get("type") != "auth_ok":
                     return None
+                # send() itself can fail after transmitting bytes.
+                self.danfoss_dispatch = "envoi_possible_resultat_perdu"
                 socket.send(json.dumps({
                     "id":1, "type":"call_service", "domain":"climate",
                     "service":"set_temperature", "target":{"entity_id":eid},
@@ -536,10 +540,15 @@ class Backend:
                 }))
                 message = receive()
                 if (message.get("type") != "result" or type(message.get("id")) is not int
-                    or message["id"] != 1 or message.get("success") is not True):
+                    or message["id"] != 1):
+                    self.danfoss_dispatch = "resultat_non_concordant"
+                    return None
+                if message.get("success") is not True:
+                    self.danfoss_dispatch = "echec_signale_par_core"
                     return None
                 result = message.get("result")
                 context = ctx(result) if isinstance(result, dict) else None
+                self.danfoss_dispatch = "contexte_recu" if context else "resultat_sans_contexte"
                 return {eid:context} if context else None
         except (OSError, ValueError, WebSocketException):
             return None
@@ -726,6 +735,15 @@ def scheduled_danfoss_return(rows, order, sent_at, now):
     if now>=origin and updated is not None and origin<=updated<=now:
         return "consigne_nouveau_creneau_confirmee"
     return None
+
+
+def danfoss_incident_resolution(rows, order, sent_at, now):
+    eid = order["eid"]
+    row = fresh(rows,eid,now,ROOM_REPORT_AGE)
+    if (row.get("state")=="heat" and state(rows,DANFOSS[eid])=="manual"
+        and not a(row).get("restored") and setpoint(row,eid)==order["before"]):
+        return "consigne_initiale_retablie_en_mode_manuel"
+    return scheduled_danfoss_return(rows,order,sent_at,now)
 
 
 def isolated_manual_report(rows, eid, before, sent_at, now):
@@ -1114,15 +1132,18 @@ class Coordinator:
         reason="intention_commande" if phase=="pending" else "intention_retour"
         self.post_return_trial=None
         self.mark(now,reason,phase=phase,order=order,sent_at=now,receipt=None,trial_outcome=trial_outcome,
-                  confirmed_update=None,confirmation_blocker=None)
+                  confirmed_update=None,confirmation_blocker=None,danfoss_dispatch=None)
         self.live_dispatch=now
         receipt=self.backend.write(order["eid"],target,order["before"])
+        dispatch_status = getattr(self.backend, "danfoss_dispatch", None) if order["eid"] in DANFOSS else None
         if receipt and all(receipt[e]!=prior[e] for e in receipt):
-            self.store(receipt=receipt)
+            self.store(receipt=receipt,danfoss_dispatch=dispatch_status)
             if order["eid"] in DANFOSS:
                 rows=self.backend.read_confirmation(order["eid"])
                 self.check_confirmation(rows,self.clock() if self.clock else now)
         else:
+            if dispatch_status is not None:
+                self.store(danfoss_dispatch=dispatch_status)
             self.blocked("service_ha_sans_contexte_attribuable")
 
     def blocked(self,reason):
@@ -1150,7 +1171,7 @@ class Coordinator:
             and self.last.get("circuit") and order.get("baseline")):
             self.trial=Trial(order,self.last,rows,now)
 
-    def quarantine_danfoss(self, now, reason):
+    def quarantine_danfoss(self, now, reason, rows):
         command = {key:self.data.get(key) for key in ("order","owned","receipt","sent_at","confirmed_update")}
         if not valid_danfoss_incident_command(command):
             return
@@ -1158,6 +1179,12 @@ class Coordinator:
         command["confirmed_at"] = confirmed_danfoss_session(self.data,now)
         incidents = dict(self.data.get("danfoss_incidents",{}))
         incidents[eid]={"reason":reason,"opened_at":now,"command":command}
+        incidents[eid].update({
+            "dispatch": self.data.get("danfoss_dispatch"),
+            "initial_setpoint": command["order"]["before"],
+            "requested_setpoint": command["order"]["want"],
+            "observed_setpoint": setpoint(fresh(rows,eid,now,ROOM_REPORT_AGE),eid),
+        })
         if self.last.get("danfoss_history_blocker"):
             incidents[eid]["recorder_reason"]=self.last["danfoss_history_blocker"]
         if self.data.get("confirmation_blocker"):
@@ -1181,7 +1208,7 @@ class Coordinator:
             command = incident["command"]
             order = command["order"]
             sent_at = command["sent_at"]
-            reason = scheduled_danfoss_return(rows,order,sent_at,now)
+            reason = danfoss_incident_resolution(rows,order,sent_at,now)
             updated = state_version(rows.get(eid,{}))[2]
             # A pre-command snapshot cannot close a write that timed out.
             if (reason and updated is not None and sent_at<=updated<=now
@@ -1190,7 +1217,7 @@ class Coordinator:
                     latest = reread()
                 read_at = self.clock() if self.clock else now
                 if (self.danfoss_snapshot_matches(rows,latest,eid)
-                    and scheduled_danfoss_return(latest,order,sent_at,read_at)==reason):
+                    and danfoss_incident_resolution(latest,order,sent_at,read_at)==reason):
                     incidents[eid]={**incident,"resolved_at":read_at,"resolution":reason}
                     cooldown[eid]=read_at
                     events.append({"at":read_at,"event":reason,"zone":eid})
@@ -1434,7 +1461,7 @@ class Coordinator:
                 self.danfoss_return(rows,now,reread,recovering=True,
                                     allow_write=reason!=DANFOSS_EXTERNAL)
             if self.data["phase"]=="attention" and valid_danfoss_incident_command(self.data):
-                self.quarantine_danfoss(now,self.last.get("dispatch_blocker") or self.data["reason"])
+                self.quarantine_danfoss(now,self.last.get("dispatch_blocker") or self.data["reason"],rows)
             return
         if phase in ("pending","returning"):
             self.check_confirmation(rows,now)
@@ -1443,7 +1470,7 @@ class Coordinator:
             if p["eid"] in DANFOSS:
                 self.danfoss_return(rows,now,reread)
                 if self.data["phase"]=="active" and now>=p["end"] and self.last.get("dispatch_blocker"):
-                    self.quarantine_danfoss(now,self.last["dispatch_blocker"])
+                    self.quarantine_danfoss(now,self.last["dispatch_blocker"],rows)
                 return
             if p["eid"]==LEAD:
                 self.eve_return(rows,now,reread)
