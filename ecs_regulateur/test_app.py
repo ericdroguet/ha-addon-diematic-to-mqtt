@@ -166,6 +166,29 @@ class MainLoopTest(unittest.TestCase):
         # Snapshot before the independent shutdown/cut path in main's finally block.
         return commands[-1], "\n".join(logs.output), persisted
 
+    def test_completed_recharge_survives_expiry_and_restart(self):
+        core = SimulatedCore()
+        start = core.now
+        active = {"started": start, "deadline": start + 7200}
+        core.now = start + 600
+        core.states.update({app.TEMP: "55", app.TIMER: "active"})
+        commands, _, budget = self.run_loop(core, budget=active)
+        self.assertIn(("/services/timer/cancel", {"entity_id": app.TIMER}), commands)
+        self.assertEqual(budget["outcome"], "complete")
+        core.now = start + 7260
+        core.states[app.TEMP] = "53"
+        core.commands.clear()
+        commands, logs, persisted = self.run_loop(core, budget=budget)
+        self.assertEqual([data["value"] for path, data in commands], [50, 50])
+        self.assertIn('"phase": "complete"', logs)
+        self.assertEqual(persisted["outcome"], "complete")
+        core.commands.clear()
+        core.states.update({app.DAY: "50", app.NIGHT: "50"})
+        commands, logs, persisted = self.run_loop(core, budget=active)
+        self.assertIn('"phase": "expired"', logs)
+        self.assertEqual(persisted["outcome"], "expired")
+        self.assertEqual([data["value"] for path, data in commands], [55, 55])
+
     def test_constant_off_and_zero_start_once_with_live_reports(self):
         core = SimulatedCore()
         commands, logs, budget = self.run_loop(core, loops=3)

@@ -50,3 +50,11 @@ Les lectures restent locales. Une seule tentative ON par complément, avec confi
 Avant d'armer la minuterie, puis avant d'envoyer l'ordre ON, le régulateur demande à Home Assistant de rendre un template fixe en lecture seule. Il obtient ensemble les états et les `last_reported` du contacteur et du capteur de puissance dans le cache Core, sans sollicitation directe de Netatmo. Les valeurs doivent être cohérentes avec la relecture des états, indiquer OFF et 0 W, et dater chacune de 180 s au plus. Une preuve invalide ou un rendu indisponible bloque le départ.
 
 Le journal indique le premier blocage dans `electric_start_blocker` et, si la lecture a été tentée, sa source et les âges dans `electric_proof`. Une validation qui échoue après armement laisse la coupure de sécurité disponible tant que l'arrêt du contacteur reste incertain. L'échéance du budget et la pause de reprise restent persistantes.
+
+### 0.2.3 — issue de recharge mémorisée
+
+Une recharge qui a atteint la cible est conservée à la cible fioul normale
+après l'échéance, même si le ballon refroidit et après redémarrage de l'add-on.
+Le budget persiste le succès ou l'expiration. Un ancien journal sans issue ne
+prouve pas une chauffe réussie. Le réarmement, la coupure de la résistance,
+les garde-fous Tempo et le secours à l'arrêt conservent leur priorité.
