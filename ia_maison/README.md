@@ -625,3 +625,18 @@ Un conflit d’attribution observé sur une tête fraîche place la session en
 redémarrage. Vérifier alors les consignes sur les deux têtes. Une intervention
 entre la dernière relecture et l’exécution du service Home Assistant peut
 encore être écrasée.
+
+### 0.2.4.9 — restitution des dérogations Danfoss au passage en nuit
+
+Si la maison passe en nuit après la confirmation d’une dérogation Danfoss,
+IA Maison peut rendre la main au programme de la pièce. Recorder doit
+confirmer l’heure du passage en nuit et la continuité des modes de
+programmation. Le moteur relit le créneau et la consigne avant l’envoi.
+Si la consigne prévue a déjà été rétablie à la main, l’incident se clôt
+sans nouvelle commande. Le mode nuit seul ne lance aucune dérogation.
+
+Deux limites ont été reproduites en simulation. Un renommage du capteur
+avant le passage en nuit peut bloquer le retour. Si la fin du créneau a
+été avancée, l’incident peut rester ouvert alors que la nouvelle consigne
+est déjà appliquée. Une intervention manuelle entre la dernière relecture
+et l’exécution du service Home Assistant reste possible.

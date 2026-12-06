@@ -904,7 +904,23 @@ class RESTCycleTest(unittest.TestCase):
                 row=recorded(self.rows[eid],{"options"})
                 row["last_updated"]=iso(T+59)
                 row["attributes"].update(self.recorder_selector_overrides.get(eid,{}))
-                data.append([row])
+                if eid==h.HOUSE_STATE and getattr(self,"recorded_sleep",False):
+                    anchor=iso(getattr(self,"recorded_house_anchor",T+59))
+                    old={**row,"state":"at_home","last_updated":anchor,"last_changed":anchor}
+                    row["last_updated"]=self.rows[eid]["last_updated"]
+                    if getattr(self,"omit_sleep_changed",False):
+                        row.pop("last_changed",None)
+                    extra=getattr(self,"post_sleep_display_update",None)
+                    if extra is not None:
+                        row["last_updated"]=row["last_changed"]
+                        earlier={k:v for k,v in row["attributes"].items()
+                                 if k not in getattr(self,"added_house_attributes",())}
+                        row["attributes"]={**earlier,"friendly_name":"Old name"}
+                        old["attributes"]=row["attributes"]
+                    data.append([old,*getattr(self,"extra_house_states",[]),row,*([extra] if extra else [])])
+                else:
+                    row.update(getattr(self,"recorded_policy_overrides",{}).get(eid,{}))
+                    data.append([row])
         elif request.get_method()=="GET":
             self.assertEqual(path,h.ROOT+"/states")
             if timeout==3:
@@ -931,8 +947,17 @@ class RESTCycleTest(unittest.TestCase):
         for eid in (h.HOUSE_MODE,h.HOUSE_STATE,h.DANFOSS[self.eid]):
             if self.rows[eid]["state"]=="manual":
                 continue
+            policy_time = getattr(self,"sleep_time",None) if eid==h.HOUSE_STATE else None
+            if policy_time is not None:
+                self.rows[eid]["state"]="asleep"
             for key in ("last_reported","last_updated","last_changed"):
-                self.rows[eid][key]=iso(T-86400)
+                self.rows[eid][key]=iso(policy_time if policy_time is not None else T-86400)
+            if policy_time is not None:
+                self.rows[eid]["last_changed"]=iso(getattr(self,"sleep_changed",policy_time))
+                extra=getattr(self,"post_sleep_display_update",None)
+                if extra:
+                    self.rows[eid]["last_updated"]=extra["last_updated"]
+                    self.rows[eid]["attributes"].update(extra["attributes"])
         raw=self.app.read_states()
         def reread():
             return {r["entity_id"]:r for r in self.app.read_states()}
@@ -1229,6 +1254,150 @@ class RESTCycleTest(unittest.TestCase):
         self.assertEqual(done["phase"],"idle")
         self.assertEqual(done["last_evaluation"]["result"],"effet_non_mesurable")
         self.assertEqual(self.actions,[22.,21.5])
+
+    def sleep_after_confirmation(self):
+        self.begin_danfoss()
+        self.sleep_time=T+373
+        self.recorded_sleep=True
+        self.ambient_report(640)
+        self.ambient_report(945)
+        self.ambient_report(1190)
+
+    def test_sleep_transition_returns_only_existing_confirmed_boost_even_after_restart(self):
+        self.rows[self.eid]["attributes"]["schedule"]={d:["00:00-08:00","10:00-24:00"] for d in h.DAYS}
+        self.sleep_after_confirmation()
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        self.assertEqual(self.tick(1200)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        done=self.tick(1260)
+        self.assertEqual(done["reason"],"retour_confirme_dans_ha")
+        self.assertEqual(self.tick(1320)["phase"],"idle")
+        self.assertEqual(self.commands,[(self.eid,22.),(self.eid,21.5)])
+
+    def test_sleep_transition_with_unchanged_owned_context_still_proves_house_policy(self):
+        self.begin_danfoss()
+        self.sleep_time=T+373
+        self.recorded_sleep=True
+        self.rows[self.eid]["last_reported"]=iso(T+1190)
+        self.assertEqual(self.tick(1200)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(1260)["reason"],"retour_confirme_dans_ha")
+        self.assertEqual(self.actions,[22.,21.5])
+
+    def test_sleep_transition_without_recorder_proof_never_writes_return(self):
+        self.sleep_after_confirmation()
+        self.recorded_sleep=False
+        self.tick(1200)
+        incident=self.tick(1260)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["recorder_reason"],"transition_nuit_danfoss_non_prouvee")
+        self.assertEqual(self.actions,[22.])
+
+    def test_sleep_attribute_refresh_is_not_the_switch_to_sleep(self):
+        self.sleep_after_confirmation()
+        self.sleep_changed=T+60  # Same instant as the boost dispatch; before confirmation.
+        self.tick(1200)
+        incident=self.tick(1260)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["recorder_reason"],"transition_nuit_danfoss_non_prouvee")
+        self.assertEqual(self.actions,[22.])
+
+    def test_sleep_row_requires_an_explicit_recorder_transition_timestamp(self):
+        self.sleep_after_confirmation()
+        self.omit_sleep_changed=True
+        self.tick(1200)
+        incident=self.tick(1260)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["recorder_reason"],"transition_nuit_danfoss_non_prouvee")
+        self.assertEqual(self.actions,[22.])
+
+    def test_sleep_return_requires_anchored_room_and_house_policy_records(self):
+        self.sleep_after_confirmation()
+        for selector in (h.DANFOSS[self.eid], h.HOUSE_MODE):
+            for attrs in ({"last_updated":None}, {"last_changed":None},
+                          {"last_updated":iso(T+1500)}, {"last_changed":iso(T+1500)}):
+                with self.subTest(selector=selector,broken=attrs):
+                    self.recorded_policy_overrides={selector:attrs}
+                    self.now=T+1200
+                    rows=copy.deepcopy(self.rows)
+                    put(rows,h.HOUSE_STATE,"asleep",self.sleep_time)
+                    self.assertEqual(h.danfoss_history_blocker(
+                        self.backend.danfoss_history(self.eid,T+59,self.now),rows,
+                        self.controller.data["order"],T+60,T+120,
+                        self.controller.data["confirmed_update"],self.now,sleep_transition=True),
+                        "continuite_selecteur_non_prouvee")
+        self.recorded_policy_overrides={h.HOUSE_MODE:{"last_updated":None}}
+        self.tick(1200)
+        self.assertIn(self.eid,self.tick(1260)["danfoss_incidents"])
+        self.assertEqual(self.actions,[22.])
+
+    def test_sleep_return_requires_anchor_inside_requested_history(self):
+        self.sleep_after_confirmation()
+        self.recorded_house_anchor=T-1
+        self.tick(1200)
+        incident=self.tick(1260)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["recorder_reason"],"transition_nuit_danfoss_non_prouvee")
+        self.assertEqual(self.actions,[22.])
+
+    def test_one_sleep_transition_with_a_later_rename_can_return(self):
+        self.sleep_after_confirmation()
+        self.post_sleep_display_update={"entity_id":h.HOUSE_STATE,"state":"asleep",
+            "attributes":{"friendly_name":"New name"},"last_updated":iso(T+500),
+            "last_changed":iso(self.sleep_time)}
+        self.assertEqual(self.tick(1200)["phase"],"returning")
+        self.rows[self.eid]=self.pending
+        self.assertEqual(self.tick(1260)["reason"],"retour_confirme_dans_ha")
+        self.assertEqual(self.actions,[22.,21.5])
+
+    def test_post_sleep_meaningful_attribute_update_does_not_authorize_return(self):
+        self.sleep_after_confirmation()
+        self.added_house_attributes=("policy_source",)
+        self.post_sleep_display_update={"entity_id":h.HOUSE_STATE,"state":"asleep",
+            "attributes":{"friendly_name":"New name","policy_source":"different"},
+            "last_updated":iso(T+500),"last_changed":iso(self.sleep_time)}
+        self.tick(1200)
+        incident=self.tick(1260)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["recorder_reason"],"transition_nuit_danfoss_non_prouvee")
+        self.assertEqual(self.actions,[22.])
+
+    def test_sleep_quarantine_closes_after_manual_return_in_auto_without_write(self):
+        self.sleep_after_confirmation()
+        self.recorded_sleep=False
+        self.tick(1200)
+        self.assertIn(self.eid,self.tick(1260)["danfoss_incidents"])
+        self.ambient_report(1300,user_id="human")
+        self.rows[self.eid]["attributes"]["temperature"]=21.5
+        self.controller=h.Coordinator(self.path,self.backend,True)
+        done=self.tick(1320)
+        self.assertEqual(done["danfoss_incidents"][self.eid]["resolution"],
+                         "consigne_initiale_deja_retablie")
+        self.assertEqual(self.actions,[22.])
+
+    def test_sleep_transition_does_not_hide_an_intervening_policy_change(self):
+        self.sleep_after_confirmation()
+        self.extra_house_states=[{"entity_id":h.HOUSE_STATE,"state":"away",
+                                  "attributes":{},"last_updated":iso(T+250)}]
+        self.tick(1200)
+        self.assertIn(self.eid,self.tick(1260)["danfoss_incidents"])
+        self.assertEqual(self.actions,[22.])
+
+    def test_sleep_transition_does_not_hide_manual_thermostat_change(self):
+        self.sleep_after_confirmation()
+        self.history[-2]["attributes"]["temperature"]=22.5
+        self.tick(1200)
+        incident=self.tick(1260)["danfoss_incidents"][self.eid]
+        self.assertEqual(incident["recorder_reason"],"changement_thermostat_non_thermique")
+        self.assertEqual(self.actions,[22.])
+
+    def test_sleep_transition_does_not_rewrite_old_target_in_new_room_slot(self):
+        self.rows[self.eid]["attributes"].update(
+            schedule={d:["06:00-12:15"] for d in h.DAYS},away_setpoint=17.)
+        self.begin_danfoss()
+        self.sleep_time=T+373
+        self.recorded_sleep=True
+        self.assertIn(self.eid,self.tick(900)["danfoss_incidents"])
+        self.ambient_report(960)
+        self.rows[self.eid]["attributes"]["temperature"]=17.
+        self.assertEqual(self.tick(960)["danfoss_incidents"][self.eid]["resolution"],
+                         "consigne_nouveau_creneau_confirmee")
+        self.assertEqual(self.actions,[22.])
 
     def test_legacy_attention_recovers_with_recorded_transition_and_preserves_events(self):
         self.begin_danfoss()

@@ -800,7 +800,12 @@ def confirmation_blocker(rows, order, receipt, target, sent_at, now):
         schedule=a(rows[eid]).get("schedule")
         original_slot=order.get("slot_end") or window(schedule,sent_at)
         selectors=(DANFOSS[eid],HOUSE_MODE,HOUSE_STATE)
-        if (a(rows[eid]).get("restored") or not same_policy(rows,order,now) or original_slot!=window(schedule,now)
+        policy_ok = same_policy(rows,order,now)
+        if target == order["before"] and state(rows,HOUSE_STATE) == "asleep":
+            # The return write has its own receipt. A sleeping house may confirm
+            # this write, never the start of a new boost.
+            policy_ok = danfoss_schedule(rows,eid,now) == (original_slot,order["before"])
+        if (a(rows[eid]).get("restored") or not policy_ok or original_slot!=window(schedule,now)
             or any((updated:=stamp(rows.get(key,{}).get("last_updated"))) is None or updated>sent_at
                    for key in selectors)):
             return "politique_relecture_danfoss_non_concordante"
@@ -833,7 +838,48 @@ def telemetry_only(previous, current):
             and bool(changed) and changed <= DANFOSS_TELEMETRY)
 
 
-def danfoss_history_blocker(history, rows, order, sent_at, confirmed_at, confirmed_update, now):
+def danfoss_policy_times(row):
+    changed = stamp(row.get("last_changed"))
+    updated = stamp(row.get("last_updated"))
+    return (changed, updated) if changed is not None and updated is not None and changed<=updated else None
+
+
+def danfoss_policy_anchor(row, sent_at):
+    # The full Recorder query includes the state at start_time (sent_at-1),
+    # with a synthetic last_updated at that boundary, at microsecond precision.
+    times = danfoss_policy_times(row)
+    return bool(times and abs(times[1]-(sent_at-1)) <= 1e-6)
+
+
+def danfoss_sleep_proven(entries, current, sent_at, confirmed_at, now):
+    live = danfoss_policy_times(current)
+    if not live or not confirmed_at < live[0] <= live[1] <= now:
+        return False
+    if len(entries)<2 or entries[0].get("state")!="at_home" or not danfoss_policy_anchor(entries[0],sent_at):
+        return False
+    # Require the actual state transition, not a later attributes-only row.
+    transition, live_update = live
+    if danfoss_policy_times(entries[1]) != (transition,transition):
+        return False
+    previous = sent_at-1
+    for entry in entries[1:]:
+        times = danfoss_policy_times(entry)
+        if (entry.get("state")!="asleep" or not times or times[0]!=transition
+            or not previous < times[1] <= live_update):
+            return False
+        previous = times[1]
+    # Permit cosmetic renames only. The final row must still agree with live.
+    def without_name(row):
+        return {"attributes": {k:v for k,v in a(row).items() if k != "friendly_name"}}
+
+    return (previous == live_update
+            and all(recorder_attributes_match(without_name(entry),without_name(current),{"options"})
+                    for entry in entries)
+            and recorder_attributes_match(entries[-1],current,{"options"}))
+
+
+def danfoss_history_blocker(history, rows, order, sent_at, confirmed_at, confirmed_update, now, *,
+                            sleep_transition=False, directly_owned=False):
     if not history:
         return "recorder_reponse_absente_ou_invalide"
     eid = order["eid"]
@@ -844,8 +890,16 @@ def danfoss_history_blocker(history, rows, order, sent_at, confirmed_at, confirm
         current = rows[selector]
         if not entries:
             return "selecteur_absent_du_recorder"
+        if selector == HOUSE_STATE and sleep_transition:
+            if not danfoss_sleep_proven(entries,current,sent_at,confirmed_at,now):
+                return "transition_nuit_danfoss_non_prouvee"
+            continue
         if len(entries)!=1 or state_version(current)[2] is None or state_version(current)[2]>sent_at:
             return "continuite_selecteur_non_prouvee"
+        if sleep_transition:
+            live_policy = danfoss_policy_times(current)
+            if not live_policy or live_policy[1]>sent_at-1+1e-6 or not danfoss_policy_anchor(entries[0],sent_at):
+                return "continuite_selecteur_non_prouvee"
         if entries[0].get("state")!=current.get("state"):
             return "etat_selecteur_non_concordant"
         if not recorder_attributes_match(entries[0],current,{"options"}):
@@ -873,7 +927,8 @@ def danfoss_history_blocker(history, rows, order, sent_at, confirmed_at, confirm
                 for key in ("room_state", "schedule", "at_home_setpoint", "away_setpoint")
             ):
                 return "programme_modifie_a_la_commande"
-        if i==len(past)-1 or versions[-1]!=state_version(live)[2] or past[-1].get("state")!=live.get("state"):
+        if ((i==len(past)-1 and not directly_owned)
+            or versions[-1]!=state_version(live)[2] or past[-1].get("state")!=live.get("state")):
             return "dernier_etat_recorder_non_concordant"
         if not recorder_attributes_match(past[-1],live,DANFOSS_CAPABILITY_ATTRS):
             return "attributs_thermostat_non_concordants"
@@ -916,7 +971,9 @@ def confirmed_danfoss_session(data, now):
 def danfoss_schedule(rows, eid, now):
     row = rows.get(eid,{})
     attrs = a(row)
-    if (home_blocker(rows) or state(rows,DANFOSS[eid])!="schedule" or row.get("state")!="auto"
+    # For reconciliation only. New boosts still require home_blocker()==None.
+    if (state(rows,HOUSE_MODE)!="schedule" or state(rows,HOUSE_STATE) not in ("at_home","asleep")
+        or state(rows,DANFOSS[eid])!="schedule" or row.get("state")!="auto"
         or attrs.get("room_state")!="Normal" or attrs.get("restored")):
         return None
     schedule = attrs.get("schedule")
@@ -1890,8 +1947,10 @@ class Coordinator:
         if not same_slot:
             self.blocked("attente_consigne_du_nouveau_creneau")
             return
+        sleeping = state(rows,HOUSE_STATE)=="asleep"
+        policy = (DANFOSS[eid],HOUSE_MODE) if sleeping else (DANFOSS[eid],HOUSE_MODE,HOUSE_STATE)
         if any(state_version(rows[e])[2] is None or state_version(rows[e])[2]>data["sent_at"]
-               for e in (DANFOSS[eid],HOUSE_MODE,HOUSE_STATE)):
+               for e in policy):
             self.blocked("politique_danfoss_modifiee_aucun_ecrasement")
             return
         if not fresh(rows,eid,now,ROOM_REPORT_AGE):
@@ -1916,10 +1975,11 @@ class Coordinator:
         if not self.legacy_clear() or not self.backend.clear():
             self.blocked("autre_regulateur_ou_journal_actif")
             return
-        if not owned:
+        if sleeping or not owned:
             history = self.backend.danfoss_history(eid,data["sent_at"]-1,now)
             blocker = danfoss_history_blocker(
-                history,rows,order,data["sent_at"],confirmed_at,data.get("confirmed_update"),now)
+                history,rows,order,data["sent_at"],confirmed_at,data.get("confirmed_update"),now,
+                sleep_transition=sleeping,directly_owned=owned)
             if blocker:
                 self.last["danfoss_history_blocker"] = blocker
                 self.blocked("historique_danfoss_non_probant")
@@ -1939,6 +1999,8 @@ class Coordinator:
             return
         if (now>=original_slot or window(schedule,now)!=original_slot
             or not fresh(latest,eid,now,ROOM_REPORT_AGE)
+            or (sleeping and stamp(latest.get(HOUSE_STATE,{}).get("last_changed")) !=
+                stamp(rows[HOUSE_STATE].get("last_changed")))
             or not self.danfoss_snapshot_matches(rows,latest,eid)):
             self.blocked("programme_ou_propriete_modifie_aucun_ecrasement")
             return
