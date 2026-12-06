@@ -60,6 +60,8 @@ DANFOSS_HISTORY_LIMIT = 24 * 3600
 DANFOSS_TELEMETRY = {"current_temperature", "hvac_action"}
 DANFOSS_EXTERNAL = "intervention_danfoss_ou_attribution_invalide_aucun_ecrasement"
 EVE_ALREADY_RESTORED = "consigne_initiale_deja_retablie"
+EVE_RECORDER_RECOVERY_S = 5 * 60  # RESTORE only; never extend a boost or replay a write.
+EVE_OWNERSHIP_LOST = "propriete_de_la_derogation_eve_perdue"
 EVE_REPORTS_MISSING = "retour_eve_etats_indisponibles_ou_perimes"
 RECORDER_EXCLUDED_ATTRS = {"attribution", "restored", "supported_features"}
 DANFOSS_CAPABILITY_ATTRS = {"hvac_modes", "min_temp", "max_temp", "target_temp_step"}
@@ -652,8 +654,15 @@ class Backend:
     def danfoss_history(self, eid, start, end):
         if eid not in DANFOSS or not 0 < end-start <= DANFOSS_HISTORY_LIMIT:
             return {}
+        return self._recorder_history((eid, DANFOSS[eid], HOUSE_MODE, HOUSE_STATE), start, end)
+
+    def eve_history(self, start, end):
+        if not 0 < end-start <= BOOST_MINUTES*60+EVE_RECORDER_RECOVERY_S+2:
+            return {}
+        return self._recorder_history((LEAD,FOLLOWER), start, end)
+
+    def _recorder_history(self, ids, start, end):
         after, before = (dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat() for t in (start, end))
-        ids = (eid, DANFOSS[eid], HOUSE_MODE, HOUSE_STATE)
         query = urlencode({"filter_entity_id": ",".join(ids), "end_time": before,
                            "significant_changes_only": "0"})
         url = ROOT + "/history/period/" + quote(after, safe="") + "?" + query
@@ -1028,8 +1037,44 @@ def eve_return_status(rows, order, owned, sent_at, now):
     if targets[0]!=order["want"]:
         return "consigne_eve_modifiee"
     if not ownership(heads,{**order,"owns":owned},"owns",order["want"]):
-        return "propriete_de_la_derogation_eve_perdue"
+        return EVE_OWNERSHIP_LOST
     return None
+
+def eve_telemetry_continuous(history, rows, order, owned, anchors, sent_at, now):
+    """Prove continuity from previously attributed updates on both Eve heads.
+
+    Recorder can omit context; the live changed context must be unlinked, and
+    every intervening recorded change must be limited to telemetry attributes.
+    Equality of the setpoint alone is never sufficient.
+    """
+    if not isinstance(history, dict) or not isinstance(anchors, dict) or set(anchors)!={LEAD,FOLLOWER}:
+        return False
+    for eid in (LEAD,FOLLOWER):
+        live = rows[eid]
+        anchor = n(anchors[eid])
+        if anchor is None or not sent_at<=anchor<=now:
+            return False
+        if ctx(live)==owned[eid]:
+            continue
+        if not unlinked_report(live):
+            return False
+        past = history.get(eid,[])
+        versions = [state_version(row)[2] for row in past]
+        if (not versions or any(t is None or t>now for t in versions)
+            or any(t>=u for t,u in zip(versions,versions[1:]))
+            or anchor not in versions or versions[-1]!=state_version(live)[2]):
+            return False
+        start = versions.index(anchor)
+        if (start==len(past)-1 or past[start].get("state")!="heat"
+            or past[-1].get("state")!=live.get("state") or setpoint(past[start],eid)!=order["want"]
+            or (ctx(past[start]) is not None and ctx(past[start])!=owned[eid])
+            or not recorder_attributes_match(past[-1],live,DANFOSS_CAPABILITY_ATTRS)):
+            return False
+        if not all(telemetry_only(prev,cur) and (cur.get("context") is None or unlinked_report(cur))
+                   for prev,cur in zip(past[start:],past[start+1:])):
+            return False
+    return True
+
 
 def validated_record(s):
     if not isinstance(s,dict) or s.get("schema")!=1 or s.get("phase") not in {"idle","pending","active","returning","attention"}:
@@ -1681,7 +1726,7 @@ class Coordinator:
         reason="intention_commande" if phase=="pending" else "intention_retour"
         self.post_return_trial=None
         self.mark(now,reason,phase=phase,order=order,sent_at=now,receipt=None,trial_outcome=trial_outcome,
-                  confirmed_update=None,confirmation_blocker=None,danfoss_dispatch=None)
+                  confirmed_update=None,eve_confirmed_updates=None,confirmation_blocker=None,danfoss_dispatch=None)
         self.live_dispatch=now
         receipt=self.backend.write(order["eid"],target,order["before"])
         dispatch_status = getattr(self.backend, "danfoss_dispatch", None) if order["eid"] in DANFOSS else None
@@ -1715,7 +1760,8 @@ class Coordinator:
             self.complete(order,now,"retour_confirme_dans_ha",rows)
             return
         self.mark(now,"commande_confirmee_dans_ha",phase="active",owned=receipt,
-                  confirmed_update=state_version(rows[order["eid"]])[2] if order["eid"] in DANFOSS else None)
+                  confirmed_update=state_version(rows[order["eid"]])[2] if order["eid"] in DANFOSS else None,
+                  eve_confirmed_updates={e:state_version(rows[e])[2] for e in receipt} if order["eid"]==LEAD else None)
         if (self.live_dispatch==sent_at and now-sent_at<=self.confirm_timeout
             and self.last.get("circuit") and order.get("baseline")):
             self.trial=Trial(order,self.last,rows,now)
@@ -1931,7 +1977,27 @@ class Coordinator:
         order = self.data["order"]
         owned = self.data["owned"]
         sent_at = n(self.data["sent_at"])
-        status = eve_return_status(rows,order,owned,sent_at,now)
+        def checked_status(sample, checked_at):
+            status = eve_return_status(sample,order,owned,sent_at,checked_at)
+            if observe_only or status == EVE_ALREADY_RESTORED:
+                return status, False
+            # One fresh head is enough to observe a conflict, even if its
+            # peer is missing. Latch it before any Recorder read or early exit.
+            for eid in (LEAD,FOLLOWER):
+                row = fresh(sample,eid,checked_at,ROOM_REPORT_AGE)
+                updated = state_version(row)[2]
+                if (row and updated is not None and sent_at<=updated<=checked_at+5
+                    and ctx(row)!=owned[eid] and not unlinked_report(row)):
+                    reason = status if status not in (None,EVE_REPORTS_MISSING) else EVE_OWNERSHIP_LOST
+                    self.blocked(reason)
+                    self.mark(checked_at,reason,phase="attention")
+                    self.trial = None
+                    return reason, True
+            return status, False
+
+        status, conflict = checked_status(rows,now)
+        if conflict:
+            return
         if status == EVE_ALREADY_RESTORED:
             latest = reread()
             read_at = self.clock() if self.clock else now
@@ -1942,7 +2008,7 @@ class Coordinator:
             return
         if observe_only:
             return
-        if status is not None:
+        if status not in (None,EVE_OWNERSHIP_LOST):
             self.blocked(status)
             if status != EVE_REPORTS_MISSING or now>=order["end"]:
                 self.mark(now,status,phase="attention")
@@ -1960,14 +2026,37 @@ class Coordinator:
             return
         latest = reread()
         now = self.clock() if self.clock else now
-        status = eve_return_status(latest,order,owned,sent_at,now)
+        status, conflict = checked_status(latest,now)
+        if conflict:
+            return
+        if status == EVE_OWNERSHIP_LOST:
+            anchors = self.data.get("eve_confirmed_updates")
+            history_reader = getattr(self.backend,"eve_history",None)
+            history = (history_reader(sent_at-1,now) if anchors and history_reader else {})
+            if eve_telemetry_continuous(history,latest,order,owned,anchors,sent_at,now):
+                # The Recorder read is not atomic with the write. Re-read all
+                # policy inputs and reject a newer head version before sending.
+                final = reread()
+                now = self.clock() if self.clock else now
+                status, conflict = checked_status(final,now)
+                if conflict:
+                    return
+                if (status==EVE_OWNERSHIP_LOST and
+                    all(state_version(final[e])==state_version(latest[e]) and
+                        ctx(final[e])==ctx(latest[e]) for e in (LEAD,FOLLOWER))):
+                    status = None
+                latest = final
         if status == EVE_ALREADY_RESTORED:
             self.complete(order,now,EVE_ALREADY_RESTORED,latest)
         elif status is not None:
             self.blocked(status)
-            self.mark(now,status,phase="attention")
+            if (status!=EVE_OWNERSHIP_LOST or now>=order["end"] or not all(
+                ctx(latest.get(e,{}))==owned[e] or unlinked_report(latest.get(e,{}))
+                for e in (LEAD,FOLLOWER))):
+                self.mark(now,status,phase="attention")
         else:
-            self.dispatch(order,"returning",now,owned,trial_outcome=outcome)
+            prior = {e:ctx(latest[e]) for e in (LEAD,FOLLOWER)}
+            self.dispatch(order,"returning",now,prior,trial_outcome=outcome)
 
     def record_circuit_comparison(self, rows, now):
         saved = self.data.get("circuit_c",{}).get("day",{})

@@ -611,3 +611,17 @@ terrain reste à vérifier sur des périodes comparables.
 | Coupure du pont, avec valeur inchangée ou modifiée par un humain | Aucun rejeu, réarmement vérifié sans attribution de l'ancien ordre |
 | Minuit et horaire HA discordant | Confort continu maintenu, aucune exploration du registre nuit |
 | Boost défavorable puis observation indéterminée | Échec comparable conservé, retour Danfoss traité indépendamment |
+
+### 0.2.4.8 — restitution des dérogations Ève après télémétrie
+
+À la confirmation du boost, le journal conserve l’horodatage de chacune des
+deux têtes. Si la télémétrie remplace le contexte d’une tête, le moteur
+vérifie dans Recorder la continuité depuis cet ancrage et relit les deux
+têtes et le programme avant le retour groupé. La fenêtre de récupération
+de cinq minutes après la durée maximale sert uniquement à vérifier un retour.
+
+Un conflit d’attribution observé sur une tête fraîche place la session en
+`attention`, même si l’autre tête est indisponible. Cet état survit au
+redémarrage. Vérifier alors les consignes sur les deux têtes. Une intervention
+entre la dernière relecture et l’exécution du service Home Assistant peut
+encore être écrasée.
