@@ -61,6 +61,7 @@ function render(s){
   const regime={day:"jour",night:"nuit"}[circuit.regime];
   const cReasons={
    arret_circuit_demande:"arrêt demandé",
+   ordre_c_incertain_arret_confirme_requis:"ordre C incertain · demander l’arrêt et attendre sa confirmation avant le réarmement",
    arret_c_attend_confirmation_du_pont:"arrêt en attente de confirmation du pont",
    arret_c_en_cours_au_pont:"arrêt en cours au pont",
    arret_c_sans_ecriture_attribuee:"arrêt confirmé, aucune écriture attribuée",
@@ -70,6 +71,7 @@ function render(s){
    palier_refuse_dans_un_contexte_comparable:"palier déjà refusé dans ces conditions"
   };
   const energyLabels={provisoire:"comparaison provisoire",defavorable:"comparaison défavorable",
+                      non_concluant:"comparaison close, données insuffisantes ou interrompues",
                       baisse_estimee:"baisse estimée",gain_non_etabli:"gain non établi"};
   houseLimits.push("Circuit C"+(regime?" "+regime+" · "+temp(circuit.current)+" · plafond "+temp(circuit.upper):"")+" · "+(cReasons[circuit.reason]||circuit.reason.replaceAll("_"," "))
     +(circuit.energy?" · énergie "+energyLabels[circuit.energy]:"")

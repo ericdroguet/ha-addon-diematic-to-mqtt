@@ -27,7 +27,7 @@ class Response:
         pass
 
 
-class AdaptiveCircuitTest(unittest.TestCase):
+class CircuitFixture:
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -105,7 +105,7 @@ class AdaptiveCircuitTest(unittest.TestCase):
             cycle_s = self.cycle_minutes*60
             self.cycles.append({
                 "start":now-cycle_s, "next_start":now, "context":self.cycle_context,
-                "electric_ecs_context":"off","peak_complete":True,"wilo_settings_changed":False,
+                "electric_ecs_context":"off","room_target_changes":0,"peak_complete":True,"wilo_settings_changed":False,
                 "observed_means":{"outdoor":self.proof["ext_temp"]},"on_s":self.on_s,"off_s":cycle_s-self.on_s,
                 "boiler_stop_c":65.,"boiler_peak_c":67.,"fuel_coverage":1.,
                 "fuel_l_observed":self.fuel_per_hour*cycle_s/3600,"duration_s":cycle_s,
@@ -121,6 +121,7 @@ class AdaptiveCircuitTest(unittest.TestCase):
         self.tick(46)
         self.assertEqual(self.house.data["phase"],"active")
 
+class AdaptiveCircuitTest(CircuitFixture, unittest.TestCase):
     def test_retains_and_uses_next_lower_step_after_restart(self):
         self.start_trial()
         self.assertEqual(self.actions[0]["target"],225)
@@ -178,6 +179,7 @@ class AdaptiveCircuitTest(unittest.TestCase):
             for eid in list(h.DANFOSS)[:3]:
                 cold(self.rows,eid)
         self.proof["boiler_target_temp"]=73.
+        self.proof.update(zone_c_target_temp=42.,zone_c_departure_temp=42.)
         set_collective_deficit()
         # Prevent local actions from affecting the fixture.
         self.house.enabled=False
@@ -382,6 +384,58 @@ class AdaptiveCircuitTest(unittest.TestCase):
         self.assertEqual(self.house.data["phase"],"attention")
         self.assertEqual(self.house.data["reason"],"coupure_pont_rearmement_circuit_requis")
         self.assertEqual(len(self.actions),1)
+
+    def test_uncertain_first_step_same_gate_requires_confirmed_stop_before_rearm(self):
+        for minute in range(46):
+            self.tick(minute)
+        self.tick(49)
+        self.assertEqual(self.house.data["phase"], "attention")
+        self.restart(rearm_c=GATE+":23")
+        self.tick(50)
+        status = self.tick(51)["decision"]["adaptive_circuit"]
+        self.assertEqual(status["reason"], "ordre_c_incertain_arret_confirme_requis")
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.proof["zone_c_day"], 23.)
+
+        self.restart(stop_c=True)
+        self.tick(52)
+        stop = self.actions[-1]
+        self.assertEqual(stop["operation"], "stop")
+        stopped_gate = "b"*32
+        self.proof["zone_c_bridge"] = {"gate":stopped_gate, "state":"stopped", "id":stop["id"],
+                                       "restoration":"no_owned_write"}
+        status = self.tick(53)["decision"]["adaptive_circuit"]
+        self.assertEqual(status["rearm_gate"], stopped_gate)
+        self.restart(rearm_c=stopped_gate+":23")
+        self.tick(54)
+        self.assertEqual(len(self.actions), 2)
+        self.tick(55)
+        rearm = self.actions[-1]
+        self.assertEqual((rearm["operation"], rearm["before"]), ("rearm", 230))
+        self.proof["zone_c_bridge"] = {"gate":"c"*32, "state":"ready", "id":rearm["id"], "value":230}
+        self.tick(56)
+        self.assertEqual(self.house.data["phase"], "idle")
+        self.assertIsNone(self.house.data["circuit_c"]["day"]["owner"])
+        self.assertEqual([action.get("operation", "step") for action in self.actions], ["step", "stop", "rearm"])
+
+    def test_uncertain_next_step_preserves_prior_owner_until_stop(self):
+        self.start_trial()
+        for minute in range(47, 183):
+            self.tick(minute)
+        self.assertEqual([action["target"] for action in self.actions], [225, 220])
+        original_owner = self.proof["zone_c_owners"]["day"]
+        self.assertEqual(original_owner, self.actions[0]["id"])
+        self.tick(185)
+        self.assertEqual(self.house.data["phase"], "attention")
+        self.restart(rearm_c=GATE+":22.5")
+        self.tick(186)
+        status = self.tick(187)["decision"]["adaptive_circuit"]
+        self.assertEqual(status["reason"], "ordre_c_incertain_arret_confirme_requis")
+        self.assertEqual(self.proof["zone_c_owners"]["day"], original_owner)
+        self.assertEqual(len(self.actions), 2)
+        self.restart(stop_c=True)
+        self.tick(188)
+        self.assertEqual(self.actions[-1]["operation"], "stop")
 
     def test_stop_with_empty_adaptive_journal_disables_legacy_day_and_waits_for_bridge(self):
         self.config = None

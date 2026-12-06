@@ -24,3 +24,6 @@ jobs:
           python -m pip install -r requirements.txt
           python -m py_compile *.py
           python -m unittest -v
+      - name: Build the Python 3.12 Alpine image
+        if: matrix.python-version == '3.12'
+        run: docker build ia_maison

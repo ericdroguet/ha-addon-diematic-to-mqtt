@@ -149,10 +149,11 @@ class CircuitCommands:
         if not isinstance(circuit, dict) or not isinstance(outputs, dict):
             return None, False
         pumps, zones = outputs.get(427), outputs.get(428)
-        safe = (permanent_day(circuit.get(38))
+        day = circuit.get(REGISTERS["day"])
+        safe = (valid_word(day) and permanent_day(circuit.get(38))
                 and type(pumps) is int and 0 <= pumps < 65535 and not pumps & 0x20
                 and type(zones) is int and 0 <= zones < 65535 and bool(zones & 0x20))
-        return circuit.get(35), safe
+        return day, safe
 
     def apply_stop(self, bus, panel, now):
         if self.baseline is None:

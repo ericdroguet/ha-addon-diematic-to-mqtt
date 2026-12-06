@@ -20,3 +20,5 @@ jobs:
           python -m pip install -r src/requirements.txt
           python -m compileall -q src tests
           python -m unittest discover -s tests -v
+      - name: Build the Python 3.12 Alpine image
+        run: docker build diematic_to_mqtt

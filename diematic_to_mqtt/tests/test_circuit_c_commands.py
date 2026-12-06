@@ -108,6 +108,34 @@ class CircuitCommandsTest(unittest.TestCase):
         self.assertEqual(state["restoration"],"confirmed")
         self.assertEqual(state["value"],230)
 
+    def test_stop_with_missing_day_read_waits_and_preserves_manual_setting(self):
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                self.bridge = CircuitCommands()
+                self.bus = Bus()
+                self.assertTrue(self.send())
+                self.enqueue(id="b"*32, before=225, target=220, owner="a"*32)
+                if manual:
+                    self.bus.registers[35] = 215
+                read = self.bus.masterReadAnalog
+
+                def partial_read(panel, address, count, timeout):
+                    values = read(panel, address, count, timeout)
+                    values.pop(35, None)
+                    return values
+
+                with patch.object(self.bus, "masterReadAnalog", side_effect=partial_read):
+                    self.assertFalse(self.send(id="c"*32, operation="stop"))
+                    self.assertIsNone(self.bridge.pending)
+                    if not manual:
+                        self.assertTrue(self.bridge.apply(self.bus, 10, self.now + 80))
+                if manual:
+                    self.assertTrue(self.bridge.apply(self.bus, 10, self.now + 1))
+                    self.assertEqual(self.bus.registers[35], 215)
+                state = self.bridge.evidence(self.bus.registers)[1]
+                self.assertEqual((state["state"], state["restoration"]), ("stopped", "unverified"))
+                self.assertEqual(self.bus.writes, [(35, 225)])
+
     def test_stop_preserves_manual_change_and_uncertain_writes(self):
         for manual in (True,False):
             with self.subTest(manual=manual):

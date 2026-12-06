@@ -1434,16 +1434,20 @@ class Coordinator:
             if history and (key!=history[-1][1] or not 0<now-history[-1][0]<=self.decision.max_gap
                             or abs(water["outside"]-history[0][2])>2):
                 history.clear()
-            history.append((now,key,water["outside"],{room:v["gap"] for room,v in rooms.items()},water["target"],water["supply"]))
-        validated = saved.get("validated")
-        if (validated and (validated.get("at",0) < saved.get("rearmed_at",0) or validated.get("value") != current
-                           or validated.get("comparison_interrupted")
-                           or not circuit_c.comparable(validated.get("context"),context))):
-            validated = None
+            history.append((now,key,water["outside"],rooms,water["stamp"],water["target"],water["supply"]))
+        last_trial = saved.get("validated")
+        attributed_trial = (last_trial if last_trial and last_trial.get("value") == current
+                            and last_trial.get("at",0) >= saved.get("rearmed_at",0)
+                            and saved.get("owner") and saved["owner"] == water["owner"] else None)
+        validated = (attributed_trial if attributed_trial and not attributed_trial.get("comparison_interrupted")
+                     and circuit_c.comparable(attributed_trial.get("context"),context) else None)
+        gaps = {room:v["gap"] for room,v in rooms.items()}
+        comfortable = bool(gaps) and not missing and all(-.5 <= gap <= .30 for gap in gaps.values())
         upper = circuit_c.upper_bound(config,water,current,validated)
         status.update(regime=regime,current=current,upper=upper,minimum=config.minimum,
                       fallback=fallback,water_headroom_c=round(circuit_c.headroom(water),2),rooms_missing=missing,
-                      comfort="confirme" if validated else "a_reevaluer",
+                      last_trial_at=last_trial.get("at") if last_trial else None,
+                      comfort="confirme" if validated and comfortable else "a_reevaluer",
                       energy=validated.get("energy") if validated else None)
         if (water["bridge"].get("state")!="ready" or current!=saved.get("value",fallback)
             or water["owner"]!=saved.get("owner") or saved.get("gate",water["bridge"]["gate"])!=water["bridge"]["gate"]
@@ -1467,36 +1471,81 @@ class Coordinator:
         if abs(water["target"]-water["supply"])>circuit_c.FOLLOW_ERROR:
             status["reason"] = "depart_c_ne_suit_pas_sa_consigne"
             return
+        if validated and validated.get("delayed_reversal"):
+            previous_value = validated.get("previous_value")
+            if (not water["owner"] or previous_value != current + .5 or previous_value > upper
+                or missing or any(room["gap"] < -.5 for room in rooms.values())):
+                status["reason"] = "repli_energie_attend_propriete_couverture_et_marge"
+                return
+            if report["order"] is not None:
+                status["reason"] = "repli_energie_differe_correction_locale_prioritaire"
+                return
+            status["reason"] = "repli_energie_defavorable_differee"
+            report.update(duty="Circuit C", reason=status["reason"],
+                          order={"adaptive_c":True,"energy_return":True,"zone":eid,"eid":eid,
+                                 "before":current,"want":previous_value,"regime":regime,
+                                 "owner":water["owner"],"topic":water["topic"],"gate":water["bridge"]["gate"],
+                                 "context":context,"fallback":fallback,"goals":goals,"votes":[],
+                                 "end":min(water["end"]-self.return_lead,now+circuit_c.MAX_TRIAL_SECONDS)})
+            return
         if not history or key!=history[-1][1]:
             return
         start = max(history[0][0],self.data.get("last_completed",0))
+        previous_result = saved.get("validated") or {}
+        new_reference = (previous_result.get("energy") == "non_concluant"
+                         and previous_result.get("value") == current)
+        if new_reference:
+            start = max(start,previous_result["comparison_ended_at"])
         reference_cycles = circuit_c.compared_cycles(self.circuit_cycles,start,now,water["outside"])
         if now-start<45*60 or (len(reference_cycles)<circuit_c.MIN_CYCLES and now-start<circuit_c.MAX_TRIAL_SECONDS):
             status["reason"] = "attente_reference_confort_eau_et_cycles"
             return
-        earlier = next((sample[3] for sample in reversed(history) if now-sample[0]>=15*60),{})
-        water_samples = [sample[4:] for sample in history
-                         if sample[0]>=start and abs(sample[2]-water["outside"])<=.5]
+        earlier = next((sample[3] for sample in reversed(history) if start <= sample[0] <= now-15*60),{})
+        water_samples = {stamp:(target,supply) for when,_,outside,_,stamp,target,supply in history
+                         if when>=start and stamp>=start and abs(outside-water["outside"])<=.5}.values()
         if len(water_samples)<3:
             status["reason"] = "reference_eau_non_comparable"
             return
-        gaps = {room:v["gap"] for room,v in rooms.items()}
+        if not validated and attributed_trial and comfortable and all(
+            room in earlier and earlier[room]["vote"] and earlier[room]["reported"] < v["reported"]
+            and -.5 <= earlier[room]["gap"] <= .30 for room,v in rooms.items()
+        ):
+            status["comfort"] = "observe_dans_le_contexte_actuel"
         votes = [room for room,v in rooms.items() if v["vote"] and v["action"]=="heating"
-                 and v["gap"]>=.45 and .45<=earlier.get(room,0)<=v["gap"]+.10
-                 and v["gap"]-earlier[room]<.35]
+                 and room in earlier and earlier[room]["vote"] and earlier[room]["action"]=="heating"
+                 and v["reported"]>earlier[room]["reported"]
+                 and v["gap"]>=.45 and .45<=earlier[room]["gap"]<=v["gap"]+.10
+                 and v["gap"]-earlier[room]["gap"]<.35]
         goal = None
-        if current != fallback and not validated and any(gap > .30 for gap in gaps.values()):
+        if current != fallback and any(gap > .30 for gap in gaps.values()):
             status["reason"] = "palier_a_reevaluer_deficit_ou_distribution"
         forecast = n(report["weather"].get("outside_30m"))
-        if len(votes)>=3 and current+.5<=upper and all(gap>=-.35 for gap in gaps.values()):
-            goal = current+.5
+        if len(votes)>=3 and all(gap>=-.35 for gap in gaps.values()):
+            if report["order"] is not None:
+                status["reason"] = "correction_locale_prioritaire_eau_disponible"
+                return
+            failed_local = sum(report["room_decisions"].get(room)=="essai_precedent_defavorable" for room in votes)
+            if water["supply"] >= 43 and failed_local < 3:
+                status["reason"] = "depart_chaud_verifier_delivrance_locale"
+                return
+            if (not validated and attributed_trial and current > fallback
+                and all(abs(target-supply)<=circuit_c.FOLLOW_ERROR for target,supply in water_samples)):
+                # The prior physical step sizes only bound one further probe. Its
+                # comfort and energy findings do not carry into this context.
+                upper = min(current+.5,circuit_c.upper_bound(config,water,current,attributed_trial))
+                status["upper"] = upper
+            if current+.5<=upper:
+                goal = current+.5
         elif (not missing and current-.5>=config.minimum
+              and (not new_reference or (len(reference_cycles)>=circuit_c.MIN_CYCLES
+                                         and circuit_c.metrics(reference_cycles)["fioul_estime_l_h"] is not None))
               and (validated is None or validated.get("energy") not in ("provisoire","defavorable"))
               and not (current != fallback and validated is None
                        and (saved.get("validated") or {}).get("energy") == "provisoire"
                        and circuit_c.comparable(saved["validated"].get("context"),context))
               and all(
-            gap<=-.2 and earlier.get(room,-2)-gap>=-.20 for room,gap in gaps.items()
+            gap<=-.2 and room in earlier and earlier[room]["reported"] < rooms[room]["reported"]
+            and earlier[room]["gap"]-gap>=-.20 for room,gap in gaps.items()
         ) and ((forecast is not None and forecast>=water["outside"]-.5)
                or water["regime"]=="night" and abs(water["outside"]-history[0][2])<=.5)):
             goal = current-.5
@@ -1923,13 +1972,15 @@ class Coordinator:
     def record_circuit_comparison(self, rows, now):
         saved = self.data.get("circuit_c",{}).get("day",{})
         validated = saved.get("validated") or {}
-        if validated.get("energy")!="provisoire" or validated.get("comparison_complete"):
-            return
-        if not self.adaptive_c or self.data["phase"]!="idle":
+        if validated.get("energy")!="provisoire" or not self.adaptive_c or self.stop_c:
             return
         observed = validated["observation_at"]
-        if now-observed >= circuit_c.ENERGY_WINDOW_SECONDS:
-            self.update_circuit_result(saved,validated,comparison_complete=True)
+        if self.data["phase"]!="idle":
+            self.end_circuit_comparison(saved,validated,now,"autre_session_de_regulation")
+            return
+        if validated.get("comparison_complete"):
+            # Journals from the previous candidate could close a still-provisional result.
+            self.end_circuit_comparison(saved,validated,now,"ancienne_comparaison_close")
             return
         water, _ = circuit_observation(rows,self.last,self.adaptive_c,now)
         rooms, missing = circuit_rooms(rows,now,self.last["salon_probe"])
@@ -1938,18 +1989,44 @@ class Coordinator:
             or not circuit_c.comparable(validated["context"],
                                         circuit_c.context(water,{eid:r["target"] for eid,r in rooms.items()},
                                                           self.adaptive_c))
-            or any(room["gap"] > .30 for room in rooms.values()) and saved["value"] < saved["fallback"]):
-            self.update_circuit_result(saved,validated,comparison_interrupted=True,comparison_complete=True)
+            or any(room["gap"] > .30 for room in rooms.values()) and validated["water_step"] < 0):
+            self.end_circuit_comparison(saved,validated,now,"conditions_de_comparaison_modifiees")
             return
-        cycles = circuit_c.compared_cycles(self.circuit_cycles,observed,now,validated["context"]["outside"])
+        deadline = observed + circuit_c.ENERGY_WINDOW_SECONDS
+        comparison_end = min(deadline,now)
+        # One changed target can span several full burner cycles. Even the cycles
+        # between the setting change and its restoration may be confounded.
+        if any(cycle.get("room_target_changes") and observed < cycle["next_start"] <= comparison_end
+               for cycle in self.circuit_cycles):
+            self.end_circuit_comparison(saved,validated,now,"consignes_locales_modifiees")
+            return
+        cycles = circuit_c.compared_cycles(self.circuit_cycles,observed,comparison_end,validated["context"]["outside"])
         after = circuit_c.metrics(cycles)
         verdict = circuit_c.energy_verdict(validated["cycles_avant"],after)
-        if verdict != "provisoire":
-            self.update_circuit_result(saved,validated,cycles_apres=after,energy=verdict,comparison_complete=True)
+        if verdict == "provisoire":
+            if now >= deadline:
+                self.end_circuit_comparison(saved,validated,now,"couverture_energie_insuffisante",after)
+            return
+        result = {**validated,"cycles_apres":after,"energy":verdict,"comparison_complete":True,
+                  "comparison_ended_at":now}
+        if verdict == "defavorable" and validated["water_step"] < 0:
+            # A confirmed downward trial is exactly one half-degree, including old journals.
+            result.setdefault("previous_value",validated["value"]+.5)
+            result["delayed_reversal"] = True
+            context = validated["context"]
+            failures = [item for item in saved.get("failures",[]) if not
+                        (item["value"]==validated["value"] and circuit_c.comparable(item["context"],context))]
+            failures.append({"value":validated["value"],"context":context,"reason":"energie_defavorable_differee","at":now})
+            saved = {**saved,"failures":failures}
+        self.store(circuit_c={**self.data["circuit_c"],"day":{**saved,"validated":result}})
 
-    def update_circuit_result(self, saved, validated, **updates):
-        records = {**self.data["circuit_c"], "day":{**saved,"validated":{**validated,**updates}}}
-        self.store(circuit_c=records)
+    def end_circuit_comparison(self, saved, validated, now, reason, after=None):
+        result = {**validated,"energy":"non_concluant","comparison_complete":True,"comparison_ended_at":now,
+                  "comparison_reason":reason,
+                  "comparison_interrupted":reason!="couverture_energie_insuffisante" or validated.get("comparison_interrupted",False)}
+        if after is not None:
+            result["cycles_apres"] = after
+        self.store(circuit_c={**self.data["circuit_c"],"day":{**saved,"validated":result}})
 
     def circuit_operator(self, rows, now):
         proof_at, proof = modbus_proof(rows,now)
@@ -1992,6 +2069,15 @@ class Coordinator:
                 status["reason"] = "arret_c_en_cours_au_pont"
             # Other local sessions can still follow their original restoration.
             return active_c
+
+        if (active_c and order.get("adaptive_c") and self.data["phase"]=="attention"
+            and bridge.get("state")=="ready" and bridge["gate"]==order.get("gate")):
+            # Stop the same bridge session first: an unconfirmed step may still
+            # be queued, or the bridge may still own the preceding setting.
+            status = self.last.setdefault("adaptive_circuit",{})
+            status.update(reason="ordre_c_incertain_arret_confirme_requis")
+            status.pop("rearm_gate",None)
+            return True
 
         if not self.rearm_c or not bridge or not self.adaptive_c:
             return False
@@ -2185,6 +2271,14 @@ class Coordinator:
             if new is None or any(new.get(key)!=p[key] for key in
                                   ("eid","before","want","owner","topic","gate","goals","votes")):
                 self.blocked("decision_circuit_modifiee_a_la_relecture")
+                return
+            if bool(p.get("energy_return")) != bool(new.get("energy_return")):
+                self.blocked("decision_circuit_modifiee_a_la_relecture")
+                return
+            if new.get("energy_return"):
+                original = {**new,"before":new["want"],"want":new["before"]}
+                self.dispatch_circuit(original,"returning",now,new["owner"],new["topic"],
+                                      reason="repli_energie_defavorable_differee")
                 return
             self.dispatch_circuit(new,"pending",now,new["owner"],new["topic"],reason="intention_palier_circuit")
             return

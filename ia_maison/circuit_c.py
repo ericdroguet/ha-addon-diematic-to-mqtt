@@ -48,6 +48,7 @@ def compared_cycles(cycles, start, end, outside):
         if start <= cycle["start"] < cycle["next_start"] <= end
         and cycle["context"] == "heating_only" and cycle["electric_ecs_context"] == "off"
         and cycle["peak_complete"] and not cycle["wilo_settings_changed"]
+        and cycle.get("room_target_changes") == 0
         and cycle["observed_means"].get("outdoor") is not None
         and abs(cycle["observed_means"]["outdoor"]-outside) <= 2
     ]
@@ -104,7 +105,8 @@ def headroom(water):
 
 def upper_bound(config, water, current, previous):
     observed = (previous or {}).get("water_step")
-    allowance = PROBE_ALLOWANCE if observed is None else max(PROBE_ALLOWANCE, abs(observed) + 1.)
+    allowance = PROBE_ALLOWANCE if observed is None else max(
+        PROBE_ALLOWANCE, abs(observed) + 1., abs(previous.get("supply_step", observed)) + 1.)
     steps = max(0, math.floor((headroom(water)-WATER_RESERVE) / allowance))
     upper = min(config.maximum, current + .5 * steps)
     # Beyond the first upward step, require a measured response from the last trial.
@@ -177,6 +179,7 @@ class Trial:
         return "palier_valide", {
             "at": now,
             "value": order["want"],
+            "previous_value": order["before"],
             "fallback": order["fallback"],
             "context": order["context"],
             "observation_at": self.started,

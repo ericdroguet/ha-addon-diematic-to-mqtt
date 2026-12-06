@@ -3,7 +3,7 @@ WORKDIR /app
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
 COPY weather_forecast.py test_weather_forecast.py /app/
-COPY circuit_c.py test_circuit_c.py /app/
+COPY circuit_c.py test_circuit_*.py /app/
 COPY house_control.py test_house_control.py active_control.py test_active_control.py app.py thermal.py inertia.py hydraulic.py test_hydraulic.py test_app.py test_thermal.py dashboard.html config.yaml decision_preview.py decision_preview.html knowledge_preview.py thermal_episode.py phase_observer.py test_thermal_episode.py test_phase_observer.py supervised_schedule.py supervised_web.py supervised.html supervised_transport.py supervised_session.py supervised_runner.py test_supervised_web.py test_supervised_transport.py test_supervised_session.py test_supervised_runner.py arbiter.py test_arbiter.py /app/
 COPY wilo_observation.py test_wilo_observation.py /app/
 RUN python -m py_compile *.py && python -m unittest -v
