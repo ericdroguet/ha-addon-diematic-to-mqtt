@@ -8,11 +8,14 @@ from http.client import HTTPException
 import json
 import math
 import os
+import re
 from pathlib import Path
+from statistics import median
 import tempfile
 import time
 from urllib import request
 from urllib.parse import quote, urlencode
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from websockets.exceptions import WebSocketException
@@ -20,12 +23,16 @@ from websockets.sync.client import connect
 
 from hydraulic import fuel_delta
 from supervised_transport import SupervisedTransport, _safe_opener
+import circuit_c
 
 PARIS = ZoneInfo("Europe/Paris")
 DAYS = ("monday","tuesday","wednesday","thursday","friday","saturday","sunday")
 DANFOSS = {f"climate.{slug}":f"select.{slug}_mode" for slug in (
     "entree","cuisine_2","sejour","salon_tv","buanderie","bureau","chambre_adaline",
     "chambre_octave","chambre_invite","chambre_monique","sdb_valeric")}
+SALON = "climate.salon_tv"
+SALON_PROBE = "sensor.salon_tv_eve_room_b9d2_temperature"
+PROBE_CONFIRM_SECONDS = 6 * 60
 DANFOSS["climate.cuisine_2"] = "select.cuisine_mode"
 EVE = "climate.chambre_radiateurs_eve"
 LEAD, FOLLOWER = "climate.eve_thermo_20ebp1701_2", "climate.eve_thermo_20ebp1701"
@@ -33,7 +40,8 @@ EVE_PLAN = "schedule.chambre_eve_plages_de_reduction"
 EVE_ABSENT = "input_boolean.chambre_absence_16_degc"
 EVE_COMFORT = "input_number.chambre_eve_temperature_presence"
 EVE_AUTOMATION = "automation.chambre_programme_eve_depuis_home_assistant_prepare_inactif"
-DAY = "number.zone_c_temp_day"
+DAY, NIGHT = circuit_c.DAY, circuit_c.NIGHT
+CIRCUIT_SETTINGS = frozenset((DAY, NIGHT))
 HOUSE_MODE, HOUSE_STATE = "select.meylan_house_mode","sensor.meylan_house_state"
 PROOF = "sensor.diematic_read_confirmation"
 DEPART = "sensor.zone_c_departure_temp"
@@ -42,7 +50,7 @@ WILO = "sensor.wilo_circuit_c_"
 FUEL_TOTAL = "sensor.fioul_suivi_fin_total"
 ROOT = "http://supervisor/core/api"
 CORE_WEBSOCKET = "ws://supervisor/core/websocket"
-KEYS = frozenset((*DANFOSS, LEAD, DAY))
+KEYS = frozenset((*DANFOSS, LEAD, *CIRCUIT_SETTINGS))
 BOOST_MINUTES, COOLDOWN_MINUTES = 20, 45
 ROOM_REPORT_AGE = 20 * 60
 MAX_REPORT = 420
@@ -143,7 +151,7 @@ def refresh_room_reports(raw, now, token, opener, *, quarantined=()):
 
 
 def setpoint(row,eid):
-    return n(row.get("state") if eid==DAY else a(row).get("temperature"))
+    return n(row.get("state") if eid in CIRCUIT_SETTINGS else a(row).get("temperature"))
 
 def wall_clock(v):
     h,m = map(int,v.split(":"))
@@ -215,6 +223,44 @@ def zone_data(rows,now):
     else:rejected[EVE]="programme_reduit_ou_synchronisation_non_confirmee"
     return result,rejected
 
+def salon_probe(rows, now, previous, history):
+    head = n(a(fresh(rows, SALON, now, ROOM_REPORT_AGE)).get("current_temperature"))
+    sensor = fresh(rows, SALON_PROBE, now, ROOM_REPORT_AGE)
+    probe = n(sensor.get("state"))
+    if not sensor or probe is None or not 10 <= probe <= 31 or a(sensor).get("restored"):
+        history.clear()
+        return {"diverged":previous.get("diverged",False),"representative":False,"seen":True} if previous or SALON_PROBE in rows else {}
+    reported = stamp(sensor.get("last_reported") or sensor.get("last_updated"))
+    points = list(history)
+    if points and (reported < points[-1][0] or reported-points[-1][0] > ROOM_REPORT_AGE
+                   or abs(probe-points[-1][1]) > .6):
+        points.clear()
+    if not points or reported > points[-1][0]:
+        points.append((reported, probe))
+    points = [(when, value) for when,value in points if reported-when <= ROOM_REPORT_AGE]
+    history.clear()
+    history.extend(points)
+    stable = (len(points) >= 2 and reported-points[0][0] >= PROBE_CONFIRM_SECONDS
+              and max(value for _,value in points)-min(value for _,value in points) <= .6)
+    divergence = head is not None and abs(head-probe) > .7
+    return {"diverged": divergence or previous.get("diverged",False) and not (stable and head is not None),
+            "representative": stable, "temperature": probe, "reported": reported, "seen":True,
+            "agrees": head is not None and not divergence}
+
+
+def salon_boost_blocker(zone, probe, earlier):
+    if not probe.get("representative"):
+        if probe.get("diverged") or probe.get("seen"):
+            return "sonde_salon_divergence_non_resolue"
+        return None
+    gap = zone["target"]-probe["temperature"]
+    if gap <= .15:
+        return "confort_salon_confirme_par_sonde"
+    if not probe.get("agrees") or gap < .45 or not earlier:
+        return "deficit_salon_non_corrobore"
+    return None
+
+
 def wilo_data(rows,now):
     flow=n(fresh(rows,FLOW,now,120).get("state"))
     # HA MQTT may suppress repeated unchanged diagnostics. The changing life
@@ -267,10 +313,124 @@ def environment(clean,now):
     return {"outside_30m":f.get("temp"),"ghi":f.get("ghi"),
             "sun":s.get("elevation"),"cloud":s.get("cloud_coverage")}
 
+
+def valid_circuit_gate(value):
+    return isinstance(value,str) and re.fullmatch(r"[a-f0-9]{32}",value) is not None
+
+
+def circuit_channel(proof):
+    bridge, topic = proof.get("zone_c_bridge"), proof.get("zone_c_command_topic")
+    if (isinstance(bridge,dict) and valid_circuit_gate(bridge.get("gate"))
+        and isinstance(topic,str) and topic.endswith("/zoneC/verified/set")):
+        return bridge, topic
+    return {}, None
+
+
+def circuit_observation(rows, report, config, now):
+    p, reason = plumbing(rows, now)
+    if p is None:
+        return None, reason
+    _, proof = modbus_proof(rows, now)
+    if proof.get("zone_c_native_regime") != "day":
+        return None, "confort_natif_continu_non_confirme"
+    schedule = rows.get(config.schedule,{})
+    regime = {"on":"day","off":"night"}.get(schedule.get("state"))
+    end = stamp(a(schedule).get("next_event"))
+    start = stamp(schedule.get("last_changed"))
+    if regime is None or start is None or end is None or not start<=now or a(schedule).get("restored"):
+        return None, "horaire_diematic_c_non_confirme"
+    if regime != "day":
+        return None, "horaire_diematic_c_discordant"
+    boundary = dt.datetime.fromtimestamp(end, PARIS)
+    midnight = boundary.time() == dt.time()
+    if not midnight and end <= now:
+        return None, "horaire_diematic_c_non_confirme"
+    if midnight:
+        # Core can split one continuous on block at midnight. Native permanent
+        # comfort and the current HA state are checked at every observation.
+        end = float("inf")
+    if state(rows,HOUSE_MODE)!="schedule" or state(rows,HOUSE_STATE) not in ("at_home","asleep"):
+        return None, "mode_maison_hors_regulation_c"
+    eid = circuit_c.REGISTERS[regime]
+    current = n(proof.get("zone_c_"+regime))
+    topic, owners = proof.get("zone_c_command_topic"), proof.get("zone_c_owners")
+    bridge, _ = circuit_channel(proof)
+    if (not circuit_c.setting(current) or setpoint(rows.get(eid,{}),eid)!=current
+        or not isinstance(topic,str) or not topic.endswith("/zoneC/verified/set")
+        or not isinstance(owners,dict) or not valid_circuit_gate(bridge.get("gate"))):
+        return None, "lecture_consigne_circuit_c_non_concordante"
+    water = {"target":n(proof.get("zone_c_target_temp")), "boiler_target":n(proof.get("boiler_target_temp")),
+             "boiler_temp":n(proof.get("boiler_temp")),
+             "circuit_limit":n(proof.get("zone_c_max_departure")), "boiler_limit":n(proof.get("boiler_max_temp"))}
+    if (None in water.values() or not 25<=water["target"]<=95 or not 25<=water["boiler_target"]<=100
+        or not 50<=water["circuit_limit"]<=95 or not 50<=water["boiler_limit"]<=95):
+        return None, "consignes_eau_ou_limites_non_confirmees"
+    hydraulic = report["hydraulic"]
+    if not hydraulic["valid"] or hydraulic["flow"]<circuit_c.MIN_FLOW:
+        return None, "distribution_circuit_c_non_confirmee"
+    sun = sunlight(report["weather"])
+    if sun=="inconnu":
+        return None, "ensoleillement_non_confirme"
+    return {**p,**water,"eid":eid,"regime":regime,"end":end,"current":current,
+            "owner":owners.get(regime),"topic":topic,"sun":sun,"bridge":bridge,
+            "signature":(state(rows,HOUSE_MODE),state(rows,HOUSE_STATE)),
+            "pump_settings":(hydraulic["mode"],hydraulic["setpoint"])}, "ok"
+
+
+def circuit_rooms(rows, now, probe):
+    rooms, missing = {}, []
+    local_day = DAYS[dt.datetime.fromtimestamp(now,PARIS).weekday()]
+    for eid, mode in DANFOSS.items():
+        row = fresh(rows,eid,now,ROOM_REPORT_AGE)
+        attrs = a(row)
+        schedule = attrs.get("schedule")
+        target = setpoint(row,eid)
+        goal = n(attrs.get("at_home_setpoint" if window(schedule,now) is not None else "away_setpoint"))
+        temp = n(attrs.get("current_temperature"))
+        if (row.get("state")!="auto" or state(rows,mode)!="schedule" or attrs.get("room_state")!="Normal"
+            or attrs.get("restored") or periods_for(schedule,local_day) is None or goal is None or goal!=target
+            or temp is None or not 10<=temp<=31):
+            missing.append(eid)
+            continue
+        vote = eid != SALON
+        reported = stamp(row.get("last_reported") or row.get("last_updated"))
+        if eid == SALON:
+            vote = probe.get("representative", False) and probe.get("agrees", False)
+            if vote:
+                # The warmer reading cannot grant extra margin to circuit C.
+                temp = min(temp, probe["temperature"])
+                reported = min(reported, probe["reported"])
+            else:
+                missing.append(eid)
+        rooms[eid] = {"target":goal,"gap":round(goal-temp,2),"vote":vote,
+                      "action":attrs.get("hvac_action"),"reported":reported}
+    if any(eid in rows for eid in (EVE,LEAD,FOLLOWER)):
+        group, lead, follower = (fresh(rows,eid,now,ROOM_REPORT_AGE) for eid in (EVE,LEAD,FOLLOWER))
+        target, temp = setpoint(group,EVE), n(a(group).get("current_temperature"))
+        schedule = rows.get(EVE_PLAN,{})
+        end = stamp(a(schedule).get("next_event"))
+        if (group.get("state")==lead.get("state")==follower.get("state")=="heat"
+            and target is not None and 16<=target<=23
+            and target==setpoint(lead,LEAD)==setpoint(follower,FOLLOWER)
+            and temp is not None and 10<=temp<=31 and end is not None and now<end
+            and schedule.get("state") in ("on","off") and state(rows,EVE_AUTOMATION)=="on"
+            and state(rows,EVE_ABSENT)=="off"
+            and (schedule["state"]=="on" or target==n(state(rows,EVE_COMFORT)))):
+            rooms[EVE] = {"target":target,"gap":round(target-temp,2),"vote":True,
+                          "action":a(group).get("hvac_action"),
+                          "reported":stamp(group.get("last_reported") or group.get("last_updated"))}
+        else:
+            missing.append(EVE)
+    return rooms, missing
+
+
 class Decision:
     def __init__(self, poll_seconds=60):
         self.history=collections.deque(maxlen=150)
         self.max_gap=max(180,poll_seconds+30)
+        self.probe_history = collections.deque()
+        self.probe = {}
+        self.salon_cold_since = None
     def seed(self,root,now):
         points={}
         for path in sorted(Path(root).glob("obs-*.jsonl.gz"))[-3:]:
@@ -301,13 +461,30 @@ class Decision:
             then = stamp
         return None
 
-    def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True, quarantined=()):
+    def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True, quarantined=(), legacy_c=True):
         zones, skipped = zone_data(rows, now)
+        probe = salon_probe(rows, now, self.probe, self.probe_history if record else self.probe_history.copy())
+        salon = zones.get(SALON)
+        cold_since = self.salon_cold_since
+        if (salon and probe.get("representative") and probe.get("agrees")
+            and min(salon["target"]-salon["t"],salon["target"]-probe["temperature"]) >= .45):
+            row = rows[SALON]
+            head_report = stamp(row.get("last_reported") or row.get("last_updated"))
+            if cold_since is None or cold_since[0]!=salon["target"]:
+                cold_since = (salon["target"],now,head_report,probe["reported"])
+        else:
+            cold_since = None
+        if record:
+            self.probe = probe
+            self.salon_cold_since = cold_since
+        sustained_cold = (cold_since is not None and now-cold_since[1]>=PROBE_CONFIRM_SECONDS
+                          and head_report>cold_since[2] and probe["reported"]>cold_since[3])
         hyd, wx = wilo_data(rows, now), environment(clean, now)
         p, reason = plumbing(rows, now)
         room_decisions = dict(skipped)
         report = {"zones":zones,"excluded":skipped,"hydraulic":hyd,"weather":wx,
-                  "duty":"aucune","reason":reason,"order":None,"room_decisions":room_decisions}
+                  "duty":"aucune","reason":reason,"order":None,"room_decisions":room_decisions,
+                  "salon_probe":probe}
         for z in zones.values():
             z["gap"]=round(z["target"]-z["t"],2)
         blocker = home_blocker(rows)
@@ -329,7 +506,11 @@ class Decision:
         deficit = []
         for e,z in cold:
             slope = z["slope_30m"]
-            if z["action"] != "heating":
+            probe_blocker = salon_boost_blocker(
+                z, probe, sustained_cold) if e == SALON else None
+            if probe_blocker:
+                room_decisions[e] = probe_blocker
+            elif z["action"] != "heating":
                 room_decisions[e] = "pas_de_demande_du_thermostat"
             elif z["end"] <= now+5*60:
                 room_decisions[e] = "fin_du_programme_proche"
@@ -348,8 +529,10 @@ class Decision:
             if now - float((cooldown or {}).get(zone, float("-inf"))) < COOLDOWN_MINUTES * 60:
                 deferred[zone] = "delai_entre_commandes"
                 return False
-            last = (learning or {}).get(trial_key(zone, target))
-            if comparable_failure(last, p, goal, wx, now):
+            last = (learning or {}).get(trial_key(zone, target), {})
+            context = boost_context(rows, zone, probe, now)
+            if any(comparable_failure(failure, p, goal, wx, now, context)
+                   for failure in last.get("failures", [last])):
                 deferred[zone] = "essai_precedent_defavorable"
                 return False
             return True
@@ -371,13 +554,17 @@ class Decision:
             report.update(duty=z["kind"],reason="deficit_local_eau_disponible",
                           order={"zone":e,"eid":z["eid"],"before":z["target"],"want":target,
                                  "refs":z["refs"],"end":min(z["end"]-60,now+BOOST_MINUTES*60),
-                                 "goal":z["target"],"start_temp":z["t"]})
+                                 "goal":z["target"],"start_temp":z["t"],
+                                 "comfort_context":boost_context(rows,e,probe,now)})
             return report
         if len(cold)>=3 and low_flow:
             report.update(duty="Wilo",reason="debit_faible_pour_plusieurs_zones_passerelle_lecture_seule")
             room_decisions.update(dict.fromkeys((e for e,_ in eligible), report["reason"]))
             return report
         room_decisions.update(dict.fromkeys((e for e,_ in eligible), "depart_trop_bas_pour_correction_locale"))
+        if not legacy_c:
+            report["reason"] = "pas_d_action_locale_justifiee"
+            return report
         daytime=8<=dt.datetime.fromtimestamp(now,PARIS).hour<20
         current=setpoint(rows.get(DAY,{}),DAY)
         actual_mode=state(rows,"select.zone_c_mode")
@@ -406,6 +593,8 @@ class Decision:
                 manual_cold = True
                 break
         if (c_mode and hyd["valid"] and hyd["flow"]>=1.3 and len(zones)>=5 and coverage and not cold and not manual_cold
+            and (not probe or probe.get("representative") and probe.get("agrees")
+                 and (salon is None or probe["temperature"] >= salon["target"] + .2))
             and all(z["end"]>now+BOOST_MINUTES*60 and z["gap"]<=-.2 and z["slope_30m"] is not None and z["gap"]-z["slope_30m"]<=0 for z in zones.values())
             and outside_fc is not None and (outside_fc>=p["outside"]-.5 or sun_likely)):
             target_c=22.5
@@ -424,7 +613,19 @@ class Decision:
 class Backend:
     def __init__(self,token,opener=None):
         self.token=token;self.open=opener or _safe_opener();self.guard=SupervisedTransport(token)
+        self.danfoss_dispatch = None
     def clear(self):return self.guard.old_regulator_stopped()
+    def write_circuit(self, topic, payload):
+        if (not isinstance(topic, str) or not topic.endswith("/zoneC/verified/set")
+            or any(char in topic for char in ("+", "#", "\x00"))):
+            raise ValueError("topic_circuit_non_autorise")
+        url = ROOT + "/services/mqtt/publish"
+        body = {"topic":topic, "payload":json.dumps(payload), "qos":1, "retain":False}
+        req = request.Request(url, data=json.dumps(body).encode(), method="POST",
+                              headers={"Authorization":"Bearer "+self.token,"Content-Type":"application/json"})
+        with self.open(req, timeout=8) as response:
+            if response.geturl()!=url or response.getcode()!=200:
+                raise OSError("envoi_circuit_incertain")
     def read_confirmation(self, eid):
         """One short read of Core's cache, immediately after a Danfoss receipt."""
         if eid not in DANFOSS:
@@ -482,7 +683,8 @@ class Backend:
     def write(self,eid,target,baseline):
         if eid not in KEYS or type(target) not in (int,float) or not math.isfinite(target):
             raise ValueError("action_non_autorisee")
-        if eid==DAY:
+        if eid in CIRCUIT_SETTINGS:
+            if eid!=DAY:raise ValueError("utiliser_commande_circuit_verifiee")
             if target not in (22.5,23.,23.5):raise ValueError("plage_circuit")
             service="number/set_value"; field="value"
         else:
@@ -514,6 +716,7 @@ class Backend:
     def _write_danfoss(self, eid, target):
         # A fresh connection carries exactly one service call. A lost result
         # leaves the persisted intent uncertain and must never trigger a retry.
+        self.danfoss_dispatch = "echec_avant_envoi"
         if not self.token:
             return None
         deadline = time.monotonic() + 8
@@ -529,6 +732,8 @@ class Backend:
                 socket.send(json.dumps({"type":"auth","access_token":self.token}))
                 if receive().get("type") != "auth_ok":
                     return None
+                # send() itself can fail after transmitting bytes.
+                self.danfoss_dispatch = "envoi_possible_resultat_perdu"
                 socket.send(json.dumps({
                     "id":1, "type":"call_service", "domain":"climate",
                     "service":"set_temperature", "target":{"entity_id":eid},
@@ -536,10 +741,15 @@ class Backend:
                 }))
                 message = receive()
                 if (message.get("type") != "result" or type(message.get("id")) is not int
-                    or message["id"] != 1 or message.get("success") is not True):
+                    or message["id"] != 1):
+                    self.danfoss_dispatch = "resultat_non_concordant"
+                    return None
+                if message.get("success") is not True:
+                    self.danfoss_dispatch = "echec_signale_par_core"
                     return None
                 result = message.get("result")
                 context = ctx(result) if isinstance(result, dict) else None
+                self.danfoss_dispatch = "contexte_recu" if context else "resultat_sans_contexte"
                 return {eid:context} if context else None
         except (OSError, ValueError, WebSocketException):
             return None
@@ -728,6 +938,15 @@ def scheduled_danfoss_return(rows, order, sent_at, now):
     return None
 
 
+def danfoss_incident_resolution(rows, order, sent_at, now):
+    eid = order["eid"]
+    row = fresh(rows,eid,now,ROOM_REPORT_AGE)
+    if (row.get("state")=="heat" and state(rows,DANFOSS[eid])=="manual"
+        and not a(row).get("restored") and setpoint(row,eid)==order["before"]):
+        return "consigne_initiale_retablie_en_mode_manuel"
+    return scheduled_danfoss_return(rows,order,sent_at,now)
+
+
 def isolated_manual_report(rows, eid, before, sent_at, now):
     row = fresh(rows,eid,now,MAX_REPORT)
     attrs = a(row)
@@ -823,6 +1042,24 @@ def validated_record(s):
     if any(not isinstance(result,dict) or n(result.get("at")) is None
            for result in s.get("learning",{}).values()):
         return False
+    c_records = s.get("circuit_c", {})
+    if not isinstance(c_records,dict) or any(
+        regime not in circuit_c.REGISTERS or not isinstance(rec,dict)
+        or not circuit_c.setting(rec.get("value")) or not circuit_c.setting(rec.get("fallback"))
+        or rec.get("owner") is not None and not valid_circuit_gate(rec["owner"])
+        or rec.get("gate") is not None and not valid_circuit_gate(rec["gate"])
+        or not isinstance(rec.get("failures", []),list)
+        or any(not isinstance(failure,dict) or not circuit_c.setting(failure.get("value"))
+               or not isinstance(failure.get("context"),dict) for failure in rec.get("failures", []))
+        or type(rec.get("retry_after")) not in (int,float) or n(rec["retry_after"]) is None
+        or rec.get("validated") is not None and (
+            not isinstance(rec["validated"],dict) or not isinstance(rec["validated"].get("context"),dict)
+            or type(rec["validated"].get("water_step")) not in (int,float)
+            or n(rec["validated"]["water_step"]) is None
+        )
+        for regime,rec in c_records.items()
+    ):
+        return False
     incidents=s.get("danfoss_incidents",{})
     if not isinstance(incidents,dict):
         return False
@@ -843,7 +1080,12 @@ def validated_record(s):
     if not isinstance(p,dict) or p.get("eid") not in KEYS:return False
     e=p["eid"]; before=n(p.get("before")); want=n(p.get("want"))
     if None in (before,want,n(p.get("end")),n(s.get("sent_at"))):return False
+    if p.get("adaptive_c"):
+        return (circuit_c.REGISTERS.get(p.get("regime"))==e and circuit_c.setting(before)
+                and circuit_c.setting(want) and abs(before-want)==.5
+                and circuit_c.setting(p.get("fallback")) and isinstance(s.get("circuit_command"),str))
     if e==DAY and (before!=23 or want not in (22.5,23.5)):return False
+    if e==NIGHT:return False
     if e!=DAY and not (16<=before<=23 and before<want<=min(24,before+1.5)):return False
     keys=refs_for(e)
     for k in ("receipt","owned"):
@@ -870,11 +1112,20 @@ def trial_key(zone, target):
     return f"{zone}:{target:.1f}"
 
 
-def comparable_failure(result, circuit, goal, weather, now):
+def boost_context(rows, zone, probe, now):
+    _, proof = modbus_proof(rows,now)
+    source = "sonde_et_tete" if zone == SALON and probe.get("representative") else "thermostat"
+    return {"source":source, "house":state(rows,HOUSE_STATE),
+            "regime":(proof or {}).get("zone_c_native_regime") or state(rows,"select.zone_c_mode")}
+
+
+def comparable_failure(result, circuit, goal, weather, now, comfort_context):
     if not isinstance(result, dict) or result.get("result") != "defavorable":
         return False
     at, outside, supply = (n(result.get(key)) for key in ("at","outside","supply"))
-    return (None not in (at,outside,supply) and 0 <= now-at < RETRY_AFTER_POOR_S
+    context = result.get("comfort_context")
+    return (None not in (at,outside,supply) and at <= now
+            and (context == comfort_context if context else now-at < RETRY_AFTER_POOR_S)
             and result.get("goal") == goal and result.get("sunlight","inconnu") == sunlight(weather)
             and abs(circuit["outside"]-outside) <= 3 and abs(circuit["supply"]-supply) <= 5)
 
@@ -896,22 +1147,31 @@ class Trial:
         circuit = report.get("circuit")
         if (circuit is None or not 0 < now-self.last <= max_gap
             or abs(circuit["outside"]-self.circuit["outside"]) > 2
-            or sunlight(report["weather"]) != self.sunlight or not same_policy(rows,order,now)):
+            or sunlight(report["weather"]) != self.sunlight or not same_policy(rows,order,now)
+            or order.get("comfort_context") is not None
+            and boost_context(rows,order["zone"],report.get("salon_probe",{}),now)!=order["comfort_context"]):
             return None, False
         elapsed = now-self.started
         local = order["eid"] != DAY
         reduction = not local and order["want"] < order["before"]
-        deficits, residuals = [], []
+        deficits, residuals, changes = [], [], []
         for eid, initial in self.baseline.items():
             row = fresh(rows,eid,now,ROOM_REPORT_AGE)
             r = a(row)
             t = n(r.get("current_temperature"))
             if t is None or not 10 <= t <= 31:
                 return None, False
+            reported = stamp(row.get("last_reported") or row.get("last_updated"))
+            if eid == SALON and (order.get("comfort_context") or {}).get("source") == "sonde_et_tete":
+                probe = report.get("salon_probe", {})
+                if not probe.get("representative") or not probe.get("agrees"):
+                    return None, False
+                t = probe["temperature"]
+                reported = probe["reported"]
+            changes.append(t-initial["temperature"])
             if not local and report["zones"].get(eid,{}).get("target") != initial["goal"]:
                 return None, False
             if order["eid"] in DANFOSS:
-                reported = stamp(row.get("last_reported") or row.get("last_updated"))
                 if self.last_room_report < reported <= now:
                     self.last_room_report = reported
                     self.room_reports += 1
@@ -932,9 +1192,10 @@ class Trial:
             else:
                 return None, True
         elif elapsed >= MIN_TRIAL_S or (local and worst <= .05 and elapsed >= 300):
-            if worst <= .05 or response is not None and response >= .15:
+            change = min(changes)
+            if worst <= .05 or change >= .10 and response is not None and response >= .15:
                 outcome = "amelioration_observee"
-            elif elapsed >= MIN_TRIAL_S and worst > .35 and response is not None and response < .10:
+            elif elapsed >= MIN_TRIAL_S and worst > .35 and (change < -.10 or response is not None and response < .10):
                 outcome = "defavorable"
             else:
                 outcome = "indetermine"
@@ -944,6 +1205,12 @@ class Trial:
                 "supply":self.circuit["supply"],"sunlight":self.sunlight,"seconds":elapsed,
                 "supply_change_c":round(circuit["supply"]-self.circuit["supply"],2),
                 "worst_gap_c":round(worst,2),
+                "comfort_context":order.get("comfort_context"),
+                "temperature_change_c":round(min(changes),2),
+                "reponse_thermique":("rechauffement_observe" if min(changes) >= .10 else
+                                     "refroidissement_ralenti" if min(changes) < 0 and response is not None and response >= .15
+                                     else "benefice_causal_non_demontre"),
+                "causalite_confirmee":False,
                 "difference_vs_trend_c":round(response,2) if response is not None else None,
                 "fuel_delta_l":fuel_delta(self.fuel,fuel_state(rows,now),elapsed)}, True
 
@@ -963,7 +1230,7 @@ def fuel_state(rows, now):
 
 class Coordinator:
     """Persist before I/O and never replay a pending write."""
-    def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None):
+    def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None,adaptive_c=None,stop_c=False,rearm_c=""):
         self.path=Path(path);self.backend=backend;self.enabled=enabled is True
         self.legacy_clear=legacy_clear or (lambda:True)
         self.decision=Decision(poll_seconds);self.last={};self.error=None;self.proof=None;self.resumed=False
@@ -976,11 +1243,20 @@ class Coordinator:
         self.wilo_life=None
         self.wilo_advanced_at=None
         self.isolation_reports={}
+        self.adaptive_c = adaptive_c
+        self.stop_c = stop_c is True
+        self.rearm_c = rearm_c
+        self.circuit_rearm_sample = None
+        self.circuit_history = collections.deque(maxlen=400)
+        self.circuit_trial = None
+        self.circuit_cycles = ()
         try:
             self.data=json.loads(self.path.read_text())
             if not validated_record(self.data):raise ValueError()
         except FileNotFoundError:self.data={"schema":1,"phase":"idle","cooldown":{},"events":[]}
         except Exception:self.data={"schema":1,"phase":"attention","reason":"journal_illisible_preserve"}
+        if self.data.get("salon_probe_diverged") is True:
+            self.decision.probe = {"diverged":True}
     def seed(self,root,now):self.decision.seed(root,now)
     def store(self,**vals):
         new={**self.data,**vals}
@@ -1010,15 +1286,18 @@ class Coordinator:
     def reply(self):
         # No HA command context IDs are exposed on the dashboard.
         status={k:v for k,v in self.data.items()
-                if k not in {"receipt","owned","order","cooldown","danfoss_incidents"}}
+                if k not in {"receipt","owned","order","cooldown","danfoss_incidents","circuit_c","circuit_command",
+                             "circuit_request"}}
+        status["circuit_c"] = {regime:{k:v for k,v in rec.items() if k not in {"owner","gate"}}
+                               for regime,rec in self.data.get("circuit_c",{}).items()}
         status["danfoss_incidents"]={eid:{k:v for k,v in incident.items() if k!="command"}
                                      for eid,incident in self.data.get("danfoss_incidents",{}).items()}
         order=self.data.get("order")
-        if order:status["order"]={k:v for k,v in order.items() if k!="refs"}
+        if order:status["order"]={k:v for k,v in order.items() if k not in {"refs","owner","topic","gate"}}
         public={k:v for k,v in self.last.items() if k not in {"zones","order"}}
         public["zones"]={key:{k:v for k,v in rec.items() if k!="refs"} for key,rec in self.last.get("zones",{}).items()}
         proposal = self.last.get("order")
-        if proposal:public["proposed"]={k:v for k,v in proposal.items() if k!="refs"}
+        if proposal:public["proposed"]={k:v for k,v in proposal.items() if k not in {"refs","owner","topic","gate"}}
         rooms = dict(self.last.get("room_decisions",{}))
         phase = self.data["phase"]
         if not self.enabled or phase != "idle":
@@ -1068,7 +1347,8 @@ class Coordinator:
                         rooms[room] = reason
         public["room_decisions"] = rooms
         return {"enabled":self.enabled,"session":status,"decision":public,"error":self.error,
-                "capabilities":{"Danfoss":"commande","Ève":"commande_zone","Circuit C":"commande_jour",
+                "capabilities":{"Danfoss":"commande","Ève":"commande_zone",
+                                "Circuit C":"arret_demande" if self.stop_c else "adaptatif_jour" if self.adaptive_c else "commande_jour",
                                 "Wilo":"mesure_et_orientation_pas_de_service_volatil","ECS":"lecture"}}
     def complete(self,p,now,reason,rows):
         cooldown=dict(self.data.get("cooldown",{}));cooldown[p["zone"]]=now
@@ -1101,28 +1381,318 @@ class Coordinator:
         learning=dict(self.data.get("learning",{}))
         if outcome and outcome["result"]!="effet_non_mesurable":
             key=trial_key(p["zone"],p["want"])
-            learning[key]={**outcome,"zone":p["zone"],"setting":p["want"]}
-            learning=dict(sorted(learning.items(),key=lambda item:n(item[1]["at"]))[-64:])
+            previous = learning.get(key,{})
+            failures = list(previous.get("failures", [previous] if previous.get("result")=="defavorable" else []))
+            if outcome["result"] == "defavorable":
+                failures = [failure for failure in failures if not comparable_failure(
+                    failure,{"supply":outcome["supply"],"outside":outcome["outside"]},
+                    outcome["goal"],self.last.get("weather",{}),outcome["at"],outcome.get("comfort_context"))]
+                failures.append(outcome)
+            if outcome["result"]!="indetermine" or not failures:
+                learning[key]={**outcome,"zone":p["zone"],"setting":p["want"],"failures":failures}
+            retained = dict(sorted(learning.items(),key=lambda item:n(item[1]["at"]))[-64:])
+            retained.update({key:result for key,result in learning.items()
+                             if result.get("failures") or result.get("result")=="defavorable"})
+            learning = retained
         return learning
 
     def plan(self,rows,clean,now,*,record=True):
-        return self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),
-                                 record=record,quarantined=self.unresolved_incidents())
+        report = self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),
+                                   record=record,quarantined=self.unresolved_incidents(),
+                                   legacy_c=(self.adaptive_c is None and not self.stop_c
+                                             and not self.data.get("circuit_c")
+                                             and not self.data.get("circuit_operator")))
+        if self.adaptive_c and not self.stop_c:
+            self.plan_circuit(rows,report,now,record)
+        if self.stop_c:
+            report["adaptive_circuit"] = {"reason":"arret_circuit_demande"}
+            if (report.get("order") or {}).get("eid") in CIRCUIT_SETTINGS:
+                report.update(order=None,duty="aucune",reason="arret_circuit_demande")
+        elif self.adaptive_c is False:
+            report["adaptive_circuit"] = {"reason":"configuration_circuit_c_adaptatif_invalide"}
+        return report
+
+    def plan_circuit(self, rows, report, now, record):
+        config = self.adaptive_c
+        water, reason = circuit_observation(rows,report,config,now)
+        report["adaptive_circuit"] = {"reason":reason}
+        status = report["adaptive_circuit"]
+        if water is None:
+            if record:
+                self.circuit_history.clear()
+            return
+        regime, current, eid = water["regime"], water["current"], water["eid"]
+        saved = self.data.get("circuit_c",{}).get(regime,{})
+        fallback = config.fallback(regime)
+        rooms, missing = circuit_rooms(rows,now,report["salon_probe"])
+        goals = {room:v["target"] for room,v in rooms.items()}
+        context = circuit_c.context(water,goals,config)
+        key = (current,water["owner"],water["bridge"]["gate"],
+               {k:v for k,v in context.items() if k != "outside"},tuple(missing))
+        history = self.circuit_history
+        if record:
+            if history and (key!=history[-1][1] or not 0<now-history[-1][0]<=self.decision.max_gap
+                            or abs(water["outside"]-history[0][2])>2):
+                history.clear()
+            history.append((now,key,water["outside"],rooms,water["stamp"],water["target"],water["supply"]))
+        last_trial = saved.get("validated")
+        attributed_trial = (last_trial if last_trial and last_trial.get("value") == current
+                            and last_trial.get("at",0) >= saved.get("rearmed_at",0)
+                            and saved.get("owner") and saved["owner"] == water["owner"] else None)
+        validated = (attributed_trial if attributed_trial and not attributed_trial.get("comparison_interrupted")
+                     and circuit_c.comparable(attributed_trial.get("context"),context) else None)
+        gaps = {room:v["gap"] for room,v in rooms.items()}
+        comfortable = bool(gaps) and not missing and all(-.5 <= gap <= .30 for gap in gaps.values())
+        upper = circuit_c.upper_bound(config,water,current,validated)
+        status.update(regime=regime,current=current,upper=upper,minimum=config.minimum,
+                      fallback=fallback,water_headroom_c=round(circuit_c.headroom(water),2),rooms_missing=missing,
+                      last_trial_at=last_trial.get("at") if last_trial else None,
+                      comfort="confirme" if validated and comfortable else "a_reevaluer",
+                      energy=validated.get("energy") if validated else None)
+        if (water["bridge"].get("state")!="ready" or current!=saved.get("value",fallback)
+            or water["owner"]!=saved.get("owner") or saved.get("gate",water["bridge"]["gate"])!=water["bridge"]["gate"]
+            or fallback!=saved.get("fallback",fallback) or not config.minimum<=current<=config.maximum):
+            status.update(reason="consigne_externe_ou_preuve_circuit_perdue",
+                          rearm_gate=water["bridge"]["gate"])
+            return
+        pending = self.data.get("order") or {}
+        if (self.data["phase"]=="attention" and pending.get("adaptive_c")
+            and pending.get("gate")!=water["bridge"]["gate"]):
+            status.update(reason="coupure_pont_rearmement_circuit_requis",
+                          rearm_gate=water["bridge"]["gate"])
+            return
+        if self.unresolved_incidents() or (now<saved.get("retry_after",0)
+            and (saved.get("retry_context") is None or circuit_c.comparable(saved["retry_context"],context))):
+            status["reason"] = "incident_ou_delai_entre_paliers"
+            return
+        if len(rooms)<circuit_c.MIN_ROOMS or now+circuit_c.PROBE_SECONDS+self.confirm_timeout+2*self.return_lead>=water["end"]:
+            status["reason"] = "couverture_pieces_ou_fin_du_regime"
+            return
+        if abs(water["target"]-water["supply"])>circuit_c.FOLLOW_ERROR:
+            status["reason"] = "depart_c_ne_suit_pas_sa_consigne"
+            return
+        if validated and validated.get("delayed_reversal"):
+            previous_value = validated.get("previous_value")
+            if (not water["owner"] or previous_value != current + .5 or previous_value > upper
+                or missing or any(room["gap"] < -.5 for room in rooms.values())):
+                status["reason"] = "repli_energie_attend_propriete_couverture_et_marge"
+                return
+            if report["order"] is not None:
+                status["reason"] = "repli_energie_differe_correction_locale_prioritaire"
+                return
+            status["reason"] = "repli_energie_defavorable_differee"
+            report.update(duty="Circuit C", reason=status["reason"],
+                          order={"adaptive_c":True,"energy_return":True,"zone":eid,"eid":eid,
+                                 "before":current,"want":previous_value,"regime":regime,
+                                 "owner":water["owner"],"topic":water["topic"],"gate":water["bridge"]["gate"],
+                                 "context":context,"fallback":fallback,"goals":goals,"votes":[],
+                                 "end":min(water["end"]-self.return_lead,now+circuit_c.MAX_TRIAL_SECONDS)})
+            return
+        if not history or key!=history[-1][1]:
+            return
+        start = max(history[0][0],self.data.get("last_completed",0))
+        previous_result = saved.get("validated") or {}
+        new_reference = (previous_result.get("energy") == "non_concluant"
+                         and previous_result.get("value") == current)
+        if new_reference:
+            start = max(start,previous_result["comparison_ended_at"])
+        reference_cycles = circuit_c.compared_cycles(self.circuit_cycles,start,now,water["outside"])
+        if now-start<45*60 or (len(reference_cycles)<circuit_c.MIN_CYCLES and now-start<circuit_c.MAX_TRIAL_SECONDS):
+            status["reason"] = "attente_reference_confort_eau_et_cycles"
+            return
+        earlier = next((sample[3] for sample in reversed(history) if start <= sample[0] <= now-15*60),{})
+        water_samples = {stamp:(target,supply) for when,_,outside,_,stamp,target,supply in history
+                         if when>=start and stamp>=start and abs(outside-water["outside"])<=.5}.values()
+        if len(water_samples)<3:
+            status["reason"] = "reference_eau_non_comparable"
+            return
+        if not validated and attributed_trial and comfortable and all(
+            room in earlier and earlier[room]["vote"] and earlier[room]["reported"] < v["reported"]
+            and -.5 <= earlier[room]["gap"] <= .30 for room,v in rooms.items()
+        ):
+            status["comfort"] = "observe_dans_le_contexte_actuel"
+        votes = [room for room,v in rooms.items() if v["vote"] and v["action"]=="heating"
+                 and room in earlier and earlier[room]["vote"] and earlier[room]["action"]=="heating"
+                 and v["reported"]>earlier[room]["reported"]
+                 and v["gap"]>=.45 and .45<=earlier[room]["gap"]<=v["gap"]+.10
+                 and v["gap"]-earlier[room]["gap"]<.35]
+        goal = None
+        if current != fallback and any(gap > .30 for gap in gaps.values()):
+            status["reason"] = "palier_a_reevaluer_deficit_ou_distribution"
+        forecast = n(report["weather"].get("outside_30m"))
+        if len(votes)>=3 and all(gap>=-.35 for gap in gaps.values()):
+            if report["order"] is not None:
+                status["reason"] = "correction_locale_prioritaire_eau_disponible"
+                return
+            failed_local = sum(report["room_decisions"].get(room)=="essai_precedent_defavorable" for room in votes)
+            if water["supply"] >= 43 and failed_local < 3:
+                status["reason"] = "depart_chaud_verifier_delivrance_locale"
+                return
+            if (not validated and attributed_trial and current > fallback
+                and all(abs(target-supply)<=circuit_c.FOLLOW_ERROR for target,supply in water_samples)):
+                # The prior physical step sizes only bound one further probe. Its
+                # comfort and energy findings do not carry into this context.
+                upper = min(current+.5,circuit_c.upper_bound(config,water,current,attributed_trial))
+                status["upper"] = upper
+            if current+.5<=upper:
+                goal = current+.5
+        elif (not missing and current-.5>=config.minimum
+              and (not new_reference or (len(reference_cycles)>=circuit_c.MIN_CYCLES
+                                         and circuit_c.metrics(reference_cycles)["fioul_estime_l_h"] is not None))
+              and (validated is None or validated.get("energy") not in ("provisoire","defavorable"))
+              and not (current != fallback and validated is None
+                       and (saved.get("validated") or {}).get("energy") == "provisoire"
+                       and circuit_c.comparable(saved["validated"].get("context"),context))
+              and all(
+            gap<=-.2 and room in earlier and earlier[room]["reported"] < rooms[room]["reported"]
+            and earlier[room]["gap"]-gap>=-.20 for room,gap in gaps.items()
+        ) and ((forecast is not None and forecast>=water["outside"]-.5)
+               or water["regime"]=="night" and abs(water["outside"]-history[0][2])<=.5)):
+            goal = current-.5
+        if goal is None or goal<current and report["order"] is not None:
+            if status["reason"] == "ok":
+                status["reason"] = "pas_de_palier_justifie_ou_correction_locale_prioritaire"
+            return
+        if any(failure["value"]==goal and circuit_c.comparable(failure["context"],context)
+               for failure in saved.get("failures", [])):
+            status["reason"] = "palier_refuse_dans_un_contexte_comparable"
+            return
+        status["reason"] = "marge_confort" if goal<current else "deficit_collectif_confirme"
+        report.update(duty="Circuit C",reason=status["reason"],
+                      order={"adaptive_c":True,"zone":eid,"eid":eid,"before":current,"want":goal,
+                             "regime":regime,"owner":water["owner"],"topic":water["topic"],
+                             "gate":water["bridge"]["gate"],"context":context,
+                             "fallback":fallback,"goals":goals,"gaps":gaps,"votes":votes,"goal":None,
+                             "reference_start":start,"water_before":median(target for target,_ in water_samples),
+                             "supply_before":median(supply for _,supply in water_samples),
+                             "outside_before":water["outside"],
+                             "sun_before":water["sun"],"wilo_before":list(water["pump_settings"]),
+                             "policy_before":list(water["signature"]),
+                             "end":min(water["end"]-self.return_lead,now+circuit_c.MAX_TRIAL_SECONDS)})
+
+    def dispatch_circuit(self, order, phase, now, owner, topic, *, reason):
+        command = uuid4().hex
+        before, target = order["before"],order["want"]
+        if phase=="returning":
+            before, target = target,before
+        expires = now+min(90,order["end"]-now) if phase=="pending" else now+90
+        payload = {"id":command,"regime":order["regime"],"before":round(before*10),
+                   "target":round(target*10),"owner":owner,"expires":expires,"gate":order["gate"]}
+        self.mark(now,reason,phase=phase,order=order,sent_at=now,circuit_command=command,
+                  receipt=None,owned=None,trial_outcome=None,
+                  circuit_failure=self.data.get("circuit_failure") if phase=="returning" else None)
+        self.live_dispatch = now
+        self.backend.write_circuit(topic,payload)
+
+    def advance_circuit(self, rows, now, reread):
+        phase, order = self.data["phase"], self.data["order"]
+        regime, eid = order["regime"],order["eid"]
+        sent = self.data["sent_at"]
+        command = self.data["circuit_command"]
+        proof_at, proof = modbus_proof(rows,now)
+        config = self.adaptive_c
+        water = circuit_observation(rows,self.last,config,now)[0] if config else None
+        rooms, _ = circuit_rooms(rows,now,self.last["salon_probe"])
+        actual = n((proof or {}).get("zone_c_"+regime))
+        owner = ((proof or {}).get("zone_c_owners") or {}).get(regime)
+        target = order["before"] if phase=="returning" else order["want"]
+        bridge, _ = circuit_channel(proof or {})
+        if proof and bridge.get("gate") != order.get("gate"):
+            self.mark(now,"coupure_pont_rearmement_circuit_requis",phase="attention")
+            return
+        if phase in ("pending","returning"):
+            if proof_at is not None and proof_at>=int(sent) and owner==command and actual==target and setpoint(rows.get(eid,{}),eid)==target:
+                if phase=="returning":
+                    self.finish_circuit(order,now,target,command,None,"repli_circuit_confirme")
+                else:
+                    self.mark(now,"palier_circuit_confirme_modbus",phase="active")
+                    if (self.live_dispatch==sent and now-sent<=self.confirm_timeout and water
+                        and water["regime"]==regime
+                        and abs(water["outside"]-order["outside_before"])<=2 and water["sun"]==order["sun_before"]
+                        and list(water["pump_settings"])==order["wilo_before"]
+                        and circuit_c.comparable(order.get("context"),
+                                                 circuit_c.context(water,{eid:room["target"] for eid,room in rooms.items()},config))):
+                        baseline = circuit_c.compared_cycles(self.circuit_cycles,order["reference_start"],sent,
+                                                             order["outside_before"])
+                        # The pre-command water target must survive confirmation latency.
+                        self.circuit_trial = circuit_c.Trial(now,order,
+                            {**water,"target":order["water_before"],"supply":order["supply_before"]},rooms,baseline)
+            elif now-sent>self.confirm_timeout:
+                self.mark(now,"commande_circuit_non_confirmee_modbus",phase="attention")
+            return
+        if proof is not None and (owner!=command or actual!=target):
+            self.mark(now,"consigne_externe_ou_preuve_circuit_perdue",phase="attention")
+            return
+        reason = "essai_circuit_interrompu" if (self.circuit_trial is None or water is None
+                  or self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240) else None
+        at_deadline = now>=order["end"]-self.return_lead
+        result = None
+        if reason is None:
+            reason, result = self.circuit_trial.observe(now,water,rooms,self.circuit_cycles,self.decision.max_gap,
+                                                        at_deadline=at_deadline)
+            if reason is None and at_deadline:
+                reason = "echeance_essai_circuit_sans_validation"
+        if reason is None:
+            return
+        if result is not None:
+            self.finish_circuit(order,now,target,command,result,"palier_circuit_conserve")
+            return
+        self.circuit_trial = None
+        if reason in ("confort_degrade","energie_defavorable"):
+            self.store(circuit_failure=reason)
+        if not self.legacy_clear() or not self.backend.clear():
+            self.blocked("autre_regulateur_ou_journal_actif")
+            return
+        latest = reread()
+        now = self.clock() if self.clock else now
+        _, proof = modbus_proof(latest,now)
+        if not proof or proof.get("hot_water_pump")!="off" or proof.get("zone_c_pump")!="on":
+            self.blocked("repli_circuit_attend_lecture_et_fin_ecs")
+            return
+        if (proof.get("zone_c_native_regime") != regime
+            or circuit_channel(proof)[0].get("gate") != order.get("gate")
+            or (proof.get("zone_c_owners") or {}).get(regime)!=command
+            or n(proof.get("zone_c_"+regime))!=target or setpoint(latest.get(eid,{}),eid)!=target):
+            self.mark(now,"programme_ou_propriete_circuit_modifie",phase="attention")
+            return
+        self.dispatch_circuit(order,"returning",now,command,proof.get("zone_c_command_topic"),reason=reason)
+
+    def finish_circuit(self,order,now,value,owner,result,reason):
+        records = dict(self.data.get("circuit_c",{}))
+        regime = order["regime"]
+        previous = records.get(regime,{})
+        failures = list(previous.get("failures",[]))
+        failure = self.data.get("circuit_failure")
+        if failure and order.get("context"):
+            failures = [item for item in failures if not
+                        (item["value"]==order["want"] and circuit_c.comparable(item["context"],order["context"]))]
+            failures.append({"value":order["want"],"context":order["context"],"reason":failure,"at":now})
+        records[regime] = {"value":value,"owner":owner,"gate":order["gate"],"fallback":order["fallback"],
+                           "validated":result or previous.get("validated"),
+                           "failures":failures,
+                           "retry_after":now if result else now+RETRY_AFTER_POOR_S,
+                           "retry_context":order.get("context") if failure else None}
+        self.circuit_trial = None
+        self.mark(now,reason,phase="idle",order=None,circuit_command=None,circuit_c=records,
+                  last_completed=now,circuit_failure=None,last_evaluation={"result":reason,"at":now})
 
     def dispatch(self, order, phase, now, prior, *, trial_outcome=None):
         target=order["want"] if phase=="pending" else order["before"]
         reason="intention_commande" if phase=="pending" else "intention_retour"
         self.post_return_trial=None
         self.mark(now,reason,phase=phase,order=order,sent_at=now,receipt=None,trial_outcome=trial_outcome,
-                  confirmed_update=None,confirmation_blocker=None)
+                  confirmed_update=None,confirmation_blocker=None,danfoss_dispatch=None)
         self.live_dispatch=now
         receipt=self.backend.write(order["eid"],target,order["before"])
+        dispatch_status = getattr(self.backend, "danfoss_dispatch", None) if order["eid"] in DANFOSS else None
         if receipt and all(receipt[e]!=prior[e] for e in receipt):
-            self.store(receipt=receipt)
+            self.store(receipt=receipt,danfoss_dispatch=dispatch_status)
             if order["eid"] in DANFOSS:
                 rows=self.backend.read_confirmation(order["eid"])
                 self.check_confirmation(rows,self.clock() if self.clock else now)
         else:
+            if dispatch_status is not None:
+                self.store(danfoss_dispatch=dispatch_status)
             self.blocked("service_ha_sans_contexte_attribuable")
 
     def blocked(self,reason):
@@ -1150,7 +1720,7 @@ class Coordinator:
             and self.last.get("circuit") and order.get("baseline")):
             self.trial=Trial(order,self.last,rows,now)
 
-    def quarantine_danfoss(self, now, reason):
+    def quarantine_danfoss(self, now, reason, rows):
         command = {key:self.data.get(key) for key in ("order","owned","receipt","sent_at","confirmed_update")}
         if not valid_danfoss_incident_command(command):
             return
@@ -1158,6 +1728,12 @@ class Coordinator:
         command["confirmed_at"] = confirmed_danfoss_session(self.data,now)
         incidents = dict(self.data.get("danfoss_incidents",{}))
         incidents[eid]={"reason":reason,"opened_at":now,"command":command}
+        incidents[eid].update({
+            "dispatch": self.data.get("danfoss_dispatch"),
+            "initial_setpoint": command["order"]["before"],
+            "requested_setpoint": command["order"]["want"],
+            "observed_setpoint": setpoint(fresh(rows,eid,now,ROOM_REPORT_AGE),eid),
+        })
         if self.last.get("danfoss_history_blocker"):
             incidents[eid]["recorder_reason"]=self.last["danfoss_history_blocker"]
         if self.data.get("confirmation_blocker"):
@@ -1181,7 +1757,7 @@ class Coordinator:
             command = incident["command"]
             order = command["order"]
             sent_at = command["sent_at"]
-            reason = scheduled_danfoss_return(rows,order,sent_at,now)
+            reason = danfoss_incident_resolution(rows,order,sent_at,now)
             updated = state_version(rows.get(eid,{}))[2]
             # A pre-command snapshot cannot close a write that timed out.
             if (reason and updated is not None and sent_at<=updated<=now
@@ -1190,7 +1766,7 @@ class Coordinator:
                     latest = reread()
                 read_at = self.clock() if self.clock else now
                 if (self.danfoss_snapshot_matches(rows,latest,eid)
-                    and scheduled_danfoss_return(latest,order,sent_at,read_at)==reason):
+                    and danfoss_incident_resolution(latest,order,sent_at,read_at)==reason):
                     incidents[eid]={**incident,"resolved_at":read_at,"resolution":reason}
                     cooldown[eid]=read_at
                     events.append({"at":read_at,"event":reason,"zone":eid})
@@ -1393,11 +1969,187 @@ class Coordinator:
         else:
             self.dispatch(order,"returning",now,owned,trial_outcome=outcome)
 
-    def step(self,rows,clean,now,reread=None):
+    def record_circuit_comparison(self, rows, now):
+        saved = self.data.get("circuit_c",{}).get("day",{})
+        validated = saved.get("validated") or {}
+        if validated.get("energy")!="provisoire" or not self.adaptive_c or self.stop_c:
+            return
+        observed = validated["observation_at"]
+        if self.data["phase"]!="idle":
+            self.end_circuit_comparison(saved,validated,now,"autre_session_de_regulation")
+            return
+        if validated.get("comparison_complete"):
+            # Journals from the previous candidate could close a still-provisional result.
+            self.end_circuit_comparison(saved,validated,now,"ancienne_comparaison_close")
+            return
+        water, _ = circuit_observation(rows,self.last,self.adaptive_c,now)
+        rooms, missing = circuit_rooms(rows,now,self.last["salon_probe"])
+        if (water is None or missing or water["owner"] != saved["owner"]
+            or water["bridge"]["gate"] != saved["gate"] or water["current"] != validated["value"]
+            or not circuit_c.comparable(validated["context"],
+                                        circuit_c.context(water,{eid:r["target"] for eid,r in rooms.items()},
+                                                          self.adaptive_c))
+            or any(room["gap"] > .30 for room in rooms.values()) and validated["water_step"] < 0):
+            self.end_circuit_comparison(saved,validated,now,"conditions_de_comparaison_modifiees")
+            return
+        deadline = observed + circuit_c.ENERGY_WINDOW_SECONDS
+        comparison_end = min(deadline,now)
+        # One changed target can span several full burner cycles. Even the cycles
+        # between the setting change and its restoration may be confounded.
+        if any(cycle.get("room_target_changes") and observed < cycle["next_start"] <= comparison_end
+               for cycle in self.circuit_cycles):
+            self.end_circuit_comparison(saved,validated,now,"consignes_locales_modifiees")
+            return
+        cycles = circuit_c.compared_cycles(self.circuit_cycles,observed,comparison_end,validated["context"]["outside"])
+        after = circuit_c.metrics(cycles)
+        verdict = circuit_c.energy_verdict(validated["cycles_avant"],after)
+        if verdict == "provisoire":
+            if now >= deadline:
+                self.end_circuit_comparison(saved,validated,now,"couverture_energie_insuffisante",after)
+            return
+        result = {**validated,"cycles_apres":after,"energy":verdict,"comparison_complete":True,
+                  "comparison_ended_at":now}
+        if verdict == "defavorable" and validated["water_step"] < 0:
+            # A confirmed downward trial is exactly one half-degree, including old journals.
+            result.setdefault("previous_value",validated["value"]+.5)
+            result["delayed_reversal"] = True
+            context = validated["context"]
+            failures = [item for item in saved.get("failures",[]) if not
+                        (item["value"]==validated["value"] and circuit_c.comparable(item["context"],context))]
+            failures.append({"value":validated["value"],"context":context,"reason":"energie_defavorable_differee","at":now})
+            saved = {**saved,"failures":failures}
+        self.store(circuit_c={**self.data["circuit_c"],"day":{**saved,"validated":result}})
+
+    def end_circuit_comparison(self, saved, validated, now, reason, after=None):
+        result = {**validated,"energy":"non_concluant","comparison_complete":True,"comparison_ended_at":now,
+                  "comparison_reason":reason,
+                  "comparison_interrupted":reason!="couverture_energie_insuffisante" or validated.get("comparison_interrupted",False)}
+        if after is not None:
+            result["cycles_apres"] = after
+        self.store(circuit_c={**self.data["circuit_c"],"day":{**saved,"validated":result}})
+
+    def circuit_operator(self, rows, now):
+        proof_at, proof = modbus_proof(rows,now)
+        status = self.last.setdefault("adaptive_circuit",{}) if self.stop_c or self.rearm_c else None
+        bridge, topic = circuit_channel(proof or {})
+        request = self.data.get("circuit_request") or {}
+        order = self.data.get("order") or {}
+        previous = self.data.get("circuit_c",{}).get("day",{})
+        active_c = order.get("eid") in CIRCUIT_SETTINGS and self.data["phase"]!="idle"
+        if self.stop_c:
+            self.circuit_trial = None
+            self.circuit_history.clear()
+            if not bridge:
+                status["reason"] = "arret_c_attend_confirmation_du_pont"
+            elif bridge.get("state")=="stopped":
+                result = bridge.get("restoration")
+                recorded = self.data.get("circuit_operator") or {}
+                known_gate = order.get("gate") if active_c else previous.get("gate")
+                if (active_c or previous.get("owner")) and result=="no_owned_write" and known_gate != request.get("gate"):
+                    result = "unverified"
+                if active_c and not order.get("adaptive_c"):
+                    result = "unverified"
+                reason = {"confirmed":"arret_c_repli_relu_confirme",
+                          "no_owned_write":"arret_c_sans_ecriture_attribuee"}.get(result,"arret_c_restitution_non_verifiee")
+                status.update(reason=reason,restored_value=n(bridge.get("value"))/10 if n(bridge.get("value")) is not None else None,
+                              rearm_gate=bridge["gate"])
+                if recorded.get("gate")!=bridge["gate"] and self.data.get("reason")!="journal_illisible_preserve":
+                    update = {"circuit_operator":{"gate":bridge["gate"],"reason":reason}}
+                    if active_c:
+                        update.update(phase="attention" if result=="unverified" else "idle",
+                                      order=order if result=="unverified" else None)
+                    if active_c or self.data["phase"]=="idle":
+                        self.mark(now,reason,**update)
+                    else:
+                        self.store(**update)
+            elif bridge.get("state")=="ready":
+                status["reason"] = "arret_c_attend_confirmation_du_pont"
+                self.request_circuit_control("stop",bridge,topic,request,now)
+            else:
+                status["reason"] = "arret_c_en_cours_au_pont"
+            # Other local sessions can still follow their original restoration.
+            return active_c
+
+        if (active_c and order.get("adaptive_c") and self.data["phase"]=="attention"
+            and bridge.get("state")=="ready" and bridge["gate"]==order.get("gate")):
+            # Stop the same bridge session first: an unconfirmed step may still
+            # be queued, or the bridge may still own the preceding setting.
+            status = self.last.setdefault("adaptive_circuit",{})
+            status.update(reason="ordre_c_incertain_arret_confirme_requis")
+            status.pop("rearm_gate",None)
+            return True
+
+        if not self.rearm_c or not bridge or not self.adaptive_c:
+            return False
+        if not isinstance(self.rearm_c,str) or not valid_circuit_gate(bridge.get("gate")):
+            return False
+        gate, separator, value = self.rearm_c.partition(":")
+        expected = n(value)
+        if not separator or not circuit_c.setting(expected):
+            return False
+        actual = n(proof.get("zone_c_day"))
+        if (request.get("operation")=="rearm" and request.get("gate")==gate
+            and bridge.get("state")=="ready" and bridge.get("id")==request.get("id")
+            and bridge.get("value")==expected*10 and actual==expected
+            and not (self.data.get("circuit_operator") or {}).get("rearmed_gate")==bridge["gate"]):
+            fallback = self.adaptive_c.fallback("day")
+            record = {**previous,"value":actual,"owner":None,"fallback":fallback,"gate":bridge["gate"],
+                      "retry_after":now+300,"retry_context":None,"rearmed_at":now}
+            failure = self.data.get("circuit_failure")
+            if failure and order.get("context"):
+                record["failures"] = (previous.get("failures",[])+[
+                    {"value":order["want"],"context":order["context"],"reason":failure,"at":now}])
+            updates = {"circuit_c":{**self.data.get("circuit_c",{}),"day":record},
+                       "circuit_operator":{"rearmed_gate":bridge["gate"]},"circuit_failure":None}
+            if active_c:
+                updates.update(phase="idle",order=None,circuit_command=None)
+            self.circuit_history.clear()
+            if active_c or self.data["phase"]=="idle":
+                self.mark(now,"rearmement_circuit_confirme_sans_attribution",**updates)
+            else:
+                self.store(**updates)
+            status["reason"] = "rearmement_circuit_confirme_sans_attribution"
+            return active_c
+
+        if gate != bridge["gate"]:
+            return False
+        status.update(reason="rearmement_circuit_attend_lectures_concordantes",rearm_gate=bridge["gate"])
+        if (self.last.get("order") or {}).get("eid") in CIRCUIT_SETTINGS:
+            self.last.update(order=None,duty="aucune",reason=status["reason"])
+        water, _ = circuit_observation(rows,self.last,self.adaptive_c,now)
+        if (water is None or actual!=expected or water["owner"] is not None
+            or not self.adaptive_c.minimum<=expected<=self.adaptive_c.maximum
+            or not self.legacy_clear() or not self.backend.clear()):
+            self.circuit_rearm_sample = None
+            return active_c
+        prior = self.circuit_rearm_sample
+        self.circuit_rearm_sample = (gate,expected,proof_at)
+        if (prior and prior[:2]==(gate,expected) and 0 < proof_at-prior[2] <= 150
+            and self.data.get("reason")!="journal_illisible_preserve"):
+            self.request_circuit_control("rearm",bridge,topic,request,now,before=round(expected*10))
+        return active_c
+
+    def request_circuit_control(self, operation, bridge, topic, previous, now, **fields):
+        if (previous.get("operation")==operation and previous.get("gate")==bridge["gate"]
+            and now < previous.get("expires",0)):
+            return
+        request = {"operation":operation,"id":uuid4().hex,"gate":bridge["gate"],"expires":now+90,**fields}
+        if self.data.get("reason")!="journal_illisible_preserve":
+            self.store(circuit_request=request)
+        self.backend.write_circuit(topic,request)
+
+    def step(self,rows,clean,now,reread=None,*,cycles=()):
+        self.circuit_cycles = cycles
         self.last=self.plan(rows,clean,now)
-        if not self.enabled:return self.reply()
         try:
             self.error=None
+            diverged = self.decision.probe.get("diverged",False)
+            if diverged != self.data.get("salon_probe_diverged",False) and self.data.get("reason")!="journal_illisible_preserve":
+                self.store(salon_probe_diverged=diverged)
+            operator_busy = self.circuit_operator(rows,now)
+            if not self.enabled or operator_busy:
+                return self.reply()
+            self.record_circuit_comparison(rows,now)
             proof,_=modbus_proof(rows,now)
             if proof is None:self.proof=None;self.resumed=False
             elif self.proof is None:self.proof=proof
@@ -1417,6 +2169,9 @@ class Coordinator:
     def _step(self,rows,clean,now,reread):
         self.observe_incidents(rows,now,reread)
         phase=self.data["phase"];p=self.data.get("order")
+        if p and p.get("adaptive_c") and phase in ("pending","returning","active"):
+            self.advance_circuit(rows,now,reread)
+            return
         if phase=="attention":
             if (isinstance(p,dict) and p.get("eid")==LEAD
                 and validated_record({**self.data,"phase":"active"})):
@@ -1434,7 +2189,7 @@ class Coordinator:
                 self.danfoss_return(rows,now,reread,recovering=True,
                                     allow_write=reason!=DANFOSS_EXTERNAL)
             if self.data["phase"]=="attention" and valid_danfoss_incident_command(self.data):
-                self.quarantine_danfoss(now,self.last.get("dispatch_blocker") or self.data["reason"])
+                self.quarantine_danfoss(now,self.last.get("dispatch_blocker") or self.data["reason"],rows)
             return
         if phase in ("pending","returning"):
             self.check_confirmation(rows,now)
@@ -1443,7 +2198,7 @@ class Coordinator:
             if p["eid"] in DANFOSS:
                 self.danfoss_return(rows,now,reread)
                 if self.data["phase"]=="active" and now>=p["end"] and self.last.get("dispatch_blocker"):
-                    self.quarantine_danfoss(now,self.last["dispatch_blocker"])
+                    self.quarantine_danfoss(now,self.last["dispatch_blocker"],rows)
                 return
             if p["eid"]==LEAD:
                 self.eve_return(rows,now,reread)
@@ -1499,7 +2254,7 @@ class Coordinator:
         if not self.legacy_clear() or not self.backend.clear():
             self.blocked("autre_regulateur_ou_journal_actif")
             return
-        if p["eid"]==DAY and (self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240):
+        if p["eid"] in CIRCUIT_SETTINGS and (self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240):
             self.blocked("attente_compteur_vie_wilo")
             return
         if p["end"]<now+max(300,self.return_lead+60) or now-self.data.get("last_completed",0)<300:
@@ -1512,6 +2267,21 @@ class Coordinator:
             return
         latest=self.plan(fresh_rows,clean,now,record=False)
         new=latest["order"]
+        if p.get("adaptive_c"):
+            if new is None or any(new.get(key)!=p[key] for key in
+                                  ("eid","before","want","owner","topic","gate","goals","votes")):
+                self.blocked("decision_circuit_modifiee_a_la_relecture")
+                return
+            if bool(p.get("energy_return")) != bool(new.get("energy_return")):
+                self.blocked("decision_circuit_modifiee_a_la_relecture")
+                return
+            if new.get("energy_return"):
+                original = {**new,"before":new["want"],"want":new["before"]}
+                self.dispatch_circuit(original,"returning",now,new["owner"],new["topic"],
+                                      reason="repli_energie_defavorable_differee")
+                return
+            self.dispatch_circuit(new,"pending",now,new["owner"],new["topic"],reason="intention_palier_circuit")
+            return
         if (new is None or (new["zone"],new["before"],new["want"],new["refs"])
             != (p["zone"],p["before"],p["want"],p["refs"]) or not same_policy(fresh_rows,p,now)):
             self.blocked("decision_modifiee_a_la_relecture")
@@ -1522,7 +2292,9 @@ class Coordinator:
         zones=latest["zones"]
         watched=zones if p["eid"]==DAY and p["want"]<p["before"] else (
             {e:z for e,z in zones.items() if z["gap"]>=.45} if p["eid"]==DAY else {p["zone"]:zones[p["zone"]]})
-        baseline={e:{"temperature": z["t"], "goal":z["target"], "trend":z["slope_30m"]}
+        baseline={e:{"temperature": (latest["salon_probe"]["temperature"]
+                                     if e == SALON and (new.get("comfort_context") or {}).get("source")=="sonde_et_tete"
+                                     else z["t"]), "goal":z["target"], "trend":z["slope_30m"]}
                   for e,z in watched.items()}
         order={**new,"baseline":baseline}
         if new["eid"]==LEAD or new["eid"] in DANFOSS:

@@ -18,6 +18,7 @@ import inertia
 import weather_forecast
 import hydraulic
 from house_control import Coordinator, Backend as HouseBackend, legacy_journals_clear, refresh_room_reports
+from circuit_c import Settings as CircuitSettings
 from supervised_transport import _safe_opener
 from active_control import Controller as ActiveController, Backend as ActiveBackend
 from phase_observer import PhaseObserver, empty_view as empty_phase_view
@@ -1963,9 +1964,23 @@ def main():
     weather_archive=weather_forecast.ArchiveForecasts()
     threading.Thread(target=forecast_cache.run,args=(stopping,),name="weather-forecast",daemon=True).start()
     house_enabled=options.get("house_control_enabled") is True
+    adaptive_c = None
+    if options.get("circuit_c_adaptive_enabled") is True:
+        try:
+            adaptive_c = CircuitSettings(
+                minimum=options.get("circuit_c_minimum",19.),
+                maximum=options.get("circuit_c_maximum",25.),
+                fallback_day=options.get("circuit_c_fallback_day",23.),
+                fallback_night=options.get("circuit_c_fallback_night",23.),
+                schedule=options.get("circuit_c_schedule",""),
+            )
+        except (ValueError,TypeError,AttributeError):
+            adaptive_c = False
+            LOG.error("Configuration du circuit C adaptatif invalide")
     house=Coordinator(DATA/"house_control.json",HouseBackend(os.environ.get("SUPERVISOR_TOKEN","")),
                        enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA),
-                       poll_seconds=interval,clock=time.time)
+                       poll_seconds=interval,clock=time.time,adaptive_c=adaptive_c,
+                       stop_c=options.get("circuit_c_stop"),rearm_c=options.get("circuit_c_rearm",""))
     house.seed(DATA,time.time())
     report_opener=_safe_opener()
     def read_house_snapshot():
@@ -1975,7 +1990,9 @@ def main():
                                  quarantined=house.unresolved_incidents())
         return raw
 
-    house_exclusive=house_enabled or house.data["phase"]!="idle" or bool(house.unresolved_incidents())
+    house_exclusive=(house_enabled or house.stop_c or adaptive_c is not None
+                     or house.data["phase"]!="idle" or bool(house.unresolved_incidents())
+                     or bool(house.data.get("circuit_c")) or bool(house.data.get("circuit_operator")))
     if options.get("supervised_pilot_enabled") is True and not house_exclusive:
         supervisor_token=os.environ.get("SUPERVISOR_TOKEN")
         if supervisor_token:
@@ -2083,7 +2100,8 @@ def main():
             forecast_cache.inject(rows,now)
             try:
                 house_view=house.step({r["entity_id"]:r for r in raw},rows,time.time(),
-                                     lambda:({r["entity_id"]:r for r in read_house_snapshot()} if not stopping.is_set() else {}))
+                                     lambda:({r["entity_id"]:r for r in read_house_snapshot()} if not stopping.is_set() else {}),
+                                     cycles=hydraulic_tracker.cycles)
                 update_status(house_control=house_view,autonomous_control=house.enabled or active.enabled,
                               control=house.enabled or active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
             except Exception as exc:

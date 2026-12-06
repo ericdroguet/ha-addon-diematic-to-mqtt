@@ -452,3 +452,162 @@ Le tableau de bord affiche le motif par pièce à partir de
 locales, les blocages communs et la priorité accordée à une autre pièce.
 Une correction proposée ou en attente reste distincte d'une dérogation
 confirmée.
+
+### 0.2.4.7 — confirmation Danfoss et consigne virtuelle C adaptative
+
+#### Danfoss et Salon TV
+
+Le journal distingue l'échec avant envoi, le résultat perdu après envoi possible,
+l'accusé sans contexte et la réponse discordante. Une écriture incertaine reste en
+quarantaine. Deux lectures concordantes de l'état Core peuvent clôturer l'incident
+si la cible initiale est de nouveau présente. Elles peuvent partager le même état
+Core et établissent la cohérence du cache, sans démontrer deux remontées physiques,
+l'auteur du retour ou la cause de l'entrée à 22 °C. La reproduction terrain de cet
+incident doit être faite séparément sur l'installation autorisée.
+
+Au Salon TV, après six minutes de rapports indépendants stables, une sonde qui
+confirme le confort peut opposer un veto à la demande isolée de la tête. Une demande
+d'essai local avec cette sonde exige un déficit corroboré par les deux mesures
+pendant six minutes supplémentaires, avec renouvellement des deux rapports.
+Une divergence reste journalisée si la sonde disparaît ou devient périmée. Le
+chauffage natif Danfoss reste autonome. Le circuit C n'obtient aucun vote de marge
+chaude de ce veto. Une lecture douteuse est signalée dans la couverture et bloque
+les baisses. Lorsque les deux mesures sont cohérentes, la réduction utilise la
+plus froide. Les valeurs de stabilité et d'accord de la sonde sont des seuils
+de décision à vérifier sur place, notamment lors de changements d'occultation.
+
+Un échec de boost reste associé à l'objectif, à la source de confort, au régime,
+à la météo et à la chaleur disponible. Un résultat indéterminé ou non mesurable
+laisse cet échec applicable. Le journal distingue la variation de température
+observée, l'écart à la tendance attendue et l'incertitude causale. Il conserve
+l'attribution et la procédure de restitution indépendamment du verdict thermique.
+
+#### Première réception du circuit C
+
+Une mise à jour conserve les options enregistrées. Pour installer en observation,
+appliquer la séquence suivante lors d'une intervention autorisée.
+
+1. Avant l'arrêt des versions en place, vérifier le journal et l'état relu de
+   chaque session Danfoss, Ève et C. Attendre la fin de la session ou la
+   restitution confirmée d'une dérogation attribuée. Une session en attention
+   demande une vérification de la consigne sur l'équipement. Conserver le
+   journal, les archives et l'apprentissage.
+2. Désarmer les pilotes disponibles dans la version en place. Vérifier les
+   valeurs effectives de `house_control_enabled`, `supervised_pilot_enabled`,
+   `active_circuit_c_enabled` et `circuit_c_adaptive_enabled` (toutes à
+   `false`). Laisser `circuit_c_rearm` vide et `circuit_c_stop` à `false`
+   pour l'installation en observation, une fois tout arrêt demandé confirmé.
+   Vérifier également l'arrêt du régulateur C externe. Si
+   `house_control_enabled` reste actif avec adaptation désactivée et journal
+   vide, le pilotage jour historique peut encore commander.
+3. Mettre à jour séparément le pont Diematic et IA Maison. Pour la première
+   mise en route du pont, garder `diematic3_verified_circuit_c` à `false`.
+   Après chaque redémarrage, vérifier les options appliquées, le statut des
+   pilotes, la stabilité des consignes relues et l'absence de nouvelle commande.
+   Les options de lecture avancée permettent d'examiner les limites d'eau et de
+   chaudière. L'ouverture du canal de commande vérifiée est une étape ultérieure.
+
+Avant une activation distincte autorisée, vérifier au panneau **PERM JOUR**
+et la valeur jour initiale. Vérifier que le `schedule.*` dédié dans
+`circuit_c_schedule` concorde et reste `on` en confort continu. Une borne de
+minuit entre deux blocs `on` ne termine pas l'essai. AUTO ou un horaire
+discordant suspend les nouveaux essais. Le pont revérifie le mode du panneau
+avant toute écriture adaptative. Cette réception couvre uniquement le registre
+jour. Sur le Salon TV, observer la cadence, la stabilité et l'accord des deux
+mesures. Une divergence persistante suspend les baisses de C ; le chauffage
+natif Danfoss reste autonome.
+
+Pour l'activation, vérifier les lectures avancées (`diematic3_advanced_read`),
+puis ouvrir `diematic3_verified_circuit_c` sur le pont pendant que les pilotes
+IA sont encore désarmés. Vérifier les lectures, le mode et l'identifiant du
+pont. N'activer `house_control_enabled` et `circuit_c_adaptive_enabled`
+qu'après concordance du registre jour avec `circuit_c_fallback_day` ou la
+valeur explicitement réarmée. Conserver la priorité ECS et les limites natives.
+L'enveloppe utilisateur de 19–25 °C est resserrable et le pas exploratoire est de
+0,5 °C. Une hausse garde 2 K de réserve sous les limites d'eau et chaudière et
+au moins 3 K d'allocation par pas. Un départ qui s'écarte de plus de 4 K de sa
+demande, le gel ou le débit insuffisant empêchent l'exploration. Ces seuils sont
+des paramètres conservateurs de réception.
+
+Le pilote acquiert une référence stable d'au moins 45 minutes, prolongée jusqu'à
+trois heures quand trois cycles comparables manquent. Il observe ensuite le palier
+pendant 90 minutes au minimum, dans une fenêtre active de trois heures bornée par
+le régime. La conservation exige des rapports distincts, le maintien du confort et
+une variation corroborée de la consigne d'eau et du départ réellement relu. Le
+journal associe une baisse refusée au régime, aux objectifs, à la météo, au soleil,
+aux réglages Wilo et aux limites. Une interruption ECS ou des données absentes
+n'établissent aucun échec thermique. En cas de déficit dans un nouveau contexte,
+le statut expose la réévaluation et maintient l'arbitrage des corrections locales
+et du déficit collectif.
+
+Trois cycles comparables avant et après sont requis pour le verdict énergie.
+Une hausse du fioul estimé au-delà de 0,05 L/h ou une marche médiane qui perd
+plus de 30 s et tombe à quatre minutes ou moins rend la comparaison défavorable.
+Un palier confortable avec énergie insuffisamment documentée reste provisoire.
+La comparaison passive se poursuit au plus six heures depuis la première lecture
+du palier. Les cycles ayant changé de consigne locale ou dépourvus de ce
+renseignement sont exclus. Une autre session de régulation ou un changement
+de consigne locale relevé dans les cycles interrompt la comparaison. À l'échéance, une couverture insuffisante clôt la comparaison avec le
+verdict `non_concluant`. Avant une nouvelle baisse, le pilote doit acquérir au
+palier actuel une référence fraîche, avec au moins trois cycles comparables et une
+estimation fioul exploitable. Ces mesures servent au prochain essai.
+
+Si la comparaison différée d'une baisse devient défavorable, le journal mémorise
+le palier refusé et son contexte. À conditions comparables, le pilote propose
+de revenir à la valeur qui précédait cette baisse. La relecture du propriétaire,
+de la consigne et du régime, l'absence de priorité ECS, la couverture du confort
+et la marge d'eau conditionnent le repli. La confirmation Modbus clôt le retour.
+Une correction locale justifiée conserve la priorité. Le statut distingue confort,
+énergie défavorable, résultat non concluant et baisse estimée. Toute économie
+terrain reste à vérifier sur des périodes comparables.
+
+#### Arrêt et reprise
+
+1. Activer `circuit_c_stop` dans les options IA Maison et appliquer la configuration.
+   L'arrêt Circuit C cible à la fois l'adaptation et le pilotage jour historique.
+   Le pont invalide les commandes adaptatives en attente, bloque les suivantes
+   et tente le retour à la valeur de départ dont il conserve l'attribution.
+   La restitution attend une lecture sûre hors ECS. La durée de validité de
+   90 secondes limite l'envoi d'un ordre, tandis que le pont confirme séparément
+   l'état réellement relu. L'arrêt invalide la file du canal adaptatif vérifié.
+   Les commandes manuelles et les anciens canaux MQTT conservent leur propre
+   traitement. Après l'arrêt de leurs producteurs, attendre le traitement des
+   anciens ordres en file et vérifier la consigne finale relue au panneau.
+2. Consulter le statut Circuit C. « Arrêt confirmé, repli relu et confirmé »
+   indique un retour vérifié. « Arrêt confirmé, restitution non vérifiée »
+   appelle une vérification au panneau. Vérifier également l'arrêt si le pont
+   est indisponible et qu'aucune confirmation n'est publiée. Une valeur modifiée
+   manuellement ou une écriture incertaine reste préservée. Un ordre en
+   attention sur la même session du pont demande explicitement cet arrêt,
+   même si la consigne initiale est toujours visible. Cela couvre aussi le
+   cas où le pont possède encore le palier précédent. Attendre le nouvel
+   identifiant de session émis à l'arrêt confirmé avant le réarmement.
+3. Après une coupure du pont ou un arrêt, vérifier physiquement le mode et la
+   consigne au panneau, ainsi que l'arrêt des anciens pilotes. Pour reprendre,
+   désactiver `circuit_c_stop` et saisir `circuit_c_rearm` sous la forme
+   `identifiant_affiché:consigne_jour_vérifiée`, par exemple avec une consigne
+   `22.5`. L'identifiant figure dans le statut Circuit C. Deux lectures Modbus
+   fraîches distinctes concordant avec HA et une vérification au pont sont
+   nécessaires. Le réarmement accepte la valeur observée sans écriture de
+   température et sans lui attribuer une commande antérieure. Il préserve
+   l'apprentissage et autorise ensuite de nouvelles décisions autonomes.
+   L'identifiant change à chaque réarmement, arrêt et redémarrage du pont.
+   Après confirmation, effacer la demande de réarmement dans les options.
+
+#### Matrice de réception hors production
+
+| Scénario | Comportement du candidat |
+| --- | --- |
+| Pic isolé 22 → 26 °C et retour | Couverture signalée, aucune marge supplémentaire, essai en cours rejeté |
+| Tête froide seule, deux sondes froides, divergence puis sonde absente | Veto, essai local admissible après confirmation, puis suspension du boost respectivement |
+| Baisse refusée, repli puis redémarrage après trois heures | Palier encore exclu à contexte comparable, nouvelle exploration après changement de réglage Wilo |
+| Fioul estimé 1,2 → 1,8 L/h et marche 270 → 180 s | Verdict défavorable et repli pendant l'essai |
+| Verdict défavorable après conservation d’une baisse | Repli d’un demi-degré confirmé, échec mémorisé et intervention externe préservée |
+| Six heures sans référence suffisante ou dérogation locale pendant la comparaison | Résultat non concluant, acquisition d’une nouvelle référence avant la prochaine baisse |
+| Cycles longs ou mixtes | Confort et réponse d'eau évalués, énergie provisoire puis comparée sur les cycles admissibles |
+| Météo plus froide et réglages Wilo modifiés | Validation existante réévaluée, correction locale préservée |
+| Arrêt d'un ordre en file, arrêt après écriture ou changement manuel | File invalidée, confirmation du repli par lecture complète ou état non vérifié |
+| Ordre non confirmé sur la même session, avec ou sans palier antérieur attribué | Arrêt préalable demandé, aucun rejeu du palier, réarmement avec le nouvel identifiant |
+| Coupure du pont, avec valeur inchangée ou modifiée par un humain | Aucun rejeu, réarmement vérifié sans attribution de l'ancien ordre |
+| Minuit et horaire HA discordant | Confort continu maintenu, aucune exploration du registre nuit |
+| Boost défavorable puis observation indéterminée | Échec comparable conservé, retour Danfoss traité indépendamment |
