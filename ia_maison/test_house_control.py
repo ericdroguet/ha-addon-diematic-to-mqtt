@@ -1312,3 +1312,92 @@ class DashboardTest(unittest.TestCase):
             with app.LOCK:app.STATUS.clear();app.STATUS.update(old)
 
 if __name__=="__main__":unittest.main()
+
+
+class SalonIndependentProbeTest(unittest.TestCase):
+    def setUp(self):
+        self.rows = snapshot()
+        self.decision = h.Decision()
+        put(self.rows,h.SALON_PROBE,21.8)
+        cold(self.rows,h.SALON,20.3)
+        self.weather = {"ghi":80,"sun":20,"outside_30m":4.5}
+        substitute = patch.object(h,"environment",return_value=self.weather)
+        substitute.start()
+        self.addCleanup(substitute.stop)
+
+    def reports(self, start, end):
+        for minute in range(start,end+1):
+            now = T+minute*60
+            advance(self.rows,now)
+            report = self.decision.run(self.rows,{},now)
+        return report
+
+    def test_representative_comfort_vetoes_isolated_head_and_never_grants_warm_margin(self):
+        report = self.reports(0,6)
+        self.assertIsNone(report["order"])
+        self.assertEqual(report["room_decisions"][h.SALON],"confort_salon_confirme_par_sonde")
+        rooms, missing = h.circuit_rooms(self.rows,T+360,report["salon_probe"])
+        self.assertIn(h.SALON,missing)
+        self.assertFalse(rooms[h.SALON]["vote"])
+        self.assertGreater(rooms[h.SALON]["gap"],0)
+
+    def test_two_consistent_cold_sources_allow_a_guarded_local_boost(self):
+        self.rows[h.SALON_PROBE]["state"]="20.4"
+        early = self.reports(0,6)
+        self.assertIsNone(early["order"])
+        later = self.reports(7,12)
+        self.assertEqual(later["order"]["eid"],h.SALON)
+        self.assertEqual(later["order"]["comfort_context"]["source"],"sonde_et_tete")
+
+    def test_stale_after_unresolved_disagreement_survives_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory)/"journal.json"
+            house = h.Coordinator(journal,None)
+            house.step(self.rows,{},T)
+            self.assertTrue(house.data["salon_probe_diverged"])
+            del self.rows[h.SALON_PROBE]
+            advance(self.rows,T+1300)
+            resumed = h.Coordinator(journal,None)
+            decision = resumed.step(self.rows,{},T+1300)["decision"]
+            self.assertEqual(decision["room_decisions"][h.SALON],"sonde_salon_divergence_non_resolue")
+            self.assertNotIn("temperature",decision["salon_probe"])
+            self.assertNotIn("proposed",decision)
+            self.assertEqual(self.rows[h.SALON]["state"],"auto")
+
+    def test_non_measurable_and_indeterminate_do_not_unlock_a_comparable_failed_boost(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory)/"journal.json"
+            house = h.Coordinator(journal,None)
+            eid = "climate.cuisine_2"
+            cold(self.rows,eid,20.3)
+            order = {"zone":eid,"want":22.}
+            previous = {"result":"defavorable","at":T-4*3600,"goal":21.5,
+                        "outside":4.5,"supply":52.,"sunlight":h.sunlight(self.weather),
+                        "comfort_context":h.boost_context(self.rows,eid,{},T)}
+            house.store(learning=house.learn(order,previous))
+            for result in ("indetermine","effet_non_mesurable"):
+                house.store(learning=house.learn(order,{"result":result,"at":T}))
+            resumed = h.Coordinator(journal,None)
+            report = resumed.plan(self.rows,{},T)
+            self.assertEqual(report["room_decisions"][eid],"essai_precedent_defavorable")
+            self.rows[h.PROOF]["attributes"]["zone_c_departure_temp"]=59
+            report = resumed.plan(self.rows,{},T)
+            self.assertEqual(report["order"]["eid"],eid)
+
+    def test_slowed_cooling_with_a_growing_deficit_remains_unfavorable(self):
+        eid = "climate.cuisine_2"
+        baseline = {eid:{"goal":21.5,"temperature":20.8,"trend":-1.}}
+        order = {"eid":eid,"zone":eid,"before":21.5,"want":22.,"goal":21.5,
+                 "baseline":baseline,"comfort_context":h.boost_context(self.rows,eid,{},T)}
+        report = {"circuit":{"supply":52.,"outside":4.5},"weather":self.weather}
+        trial = h.Trial(order,report,self.rows,T)
+        for minute in range(1,15):
+            now = T+minute*60
+            cold(self.rows,eid,20.8-.2*minute/14)
+            advance(self.rows,now)
+            outcome, continuous = trial.evaluate(self.rows,report,now,180)
+            self.assertTrue(continuous)
+        self.assertEqual(outcome["result"],"defavorable")
+        self.assertEqual(outcome["reponse_thermique"],"refroidissement_ralenti")
+        self.assertFalse(outcome["causalite_confirmee"])
+        self.assertGreater(outcome["worst_gap_c"],.7)

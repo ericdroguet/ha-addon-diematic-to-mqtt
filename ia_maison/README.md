@@ -455,57 +455,113 @@ confirmée.
 
 ### 0.2.4.7 — confirmation Danfoss et consigne virtuelle C adaptative
 
-Une commande Danfoss sans attribution reste isolée sans renvoi. Le journal
-distingue l'échec avant envoi, le résultat perdu après envoi possible,
-l'accusé reçu sans contexte et les réponses Core discordantes ou en échec.
-L'incident expose les consignes initiale, demandée et observée à l'ouverture.
-Un retour à la cible initiale confirmé par deux lectures, y compris en mode
-manuel, clôt l'incident sans comptabiliser de restitution du pilote.
+#### Danfoss et Salon TV
 
-Le circuit adaptatif s'active avec `house_control_enabled` et
-`circuit_c_adaptive_enabled`. Le pont Diematic 1.1.17 doit publier une lecture
-complète avec `diematic3_advanced_read` et `diematic3_verified_circuit_c` activés.
-Renseigner dans `circuit_c_schedule` une entité HA `schedule.*` dont les plages
-actives suivent le confort du **programme C effectivement sélectionné au
-panneau**. Vérifier la concordance dans les deux sens de transition, fuseau
-et heure d'été inclus. L'état `off` désigne le réduit. Le mode AUTO lu dans
-le registre 38 confirme l'absence de dérogation, mais ne confirme pas à lui
-seul la plage active. Une reprogrammation du panneau exige de resynchroniser
-l'horaire HA avant de reprendre l'adaptation.
+Le journal distingue l'échec avant envoi, le résultat perdu après envoi possible,
+l'accusé sans contexte et la réponse discordante. Une écriture incertaine reste en
+quarantaine. Deux lectures concordantes de l'état Core peuvent clôturer l'incident
+si la cible initiale est de nouveau présente. Elles peuvent partager le même état
+Core et établissent la cohérence du cache, sans démontrer deux remontées physiques,
+l'auteur du retour ou la cause de l'entrée à 22 °C. La reproduction terrain de cet
+incident doit être faite séparément sur l'installation autorisée.
 
-Les options `circuit_c_minimum` et `circuit_c_maximum` resserrent l'enveloppe
-19–25 °C par demi-degrés. Les références de démarrage et de repli
-`circuit_c_fallback_day` et `circuit_c_fallback_night` valent 23 °C par
-défaut et doivent correspondre aux deux réglages autorisés au départ.
-Après activation, chaque palier est de 0,5 °C. La décision compare la demande
-d'eau et le départ réel C à la limite du circuit, ainsi que la demande
-chaudière et sa température mesurée à sa propre limite. Une hausse réserve
-2 K sous les limites, plus au moins 3 K pour un palier. Ces réserves initiales
-sont des choix d'essai conservateurs, à valider sur l'installation. Le gain
-d'eau observé dans un contexte comparable peut augmenter la réserve par
-palier. Un écart de plus de 4 K entre le départ et sa consigne, un débit insuffisant,
-le gel, l'ECS primaire et les données non confirmées suspendent les nouveaux
-essais. Le seuil chaudière minimum est indépendant du départ mélangé.
+Au Salon TV, après six minutes de rapports indépendants stables, une sonde qui
+confirme le confort peut opposer un veto à la demande isolée de la tête. Une demande
+d'essai local avec cette sonde exige un déficit corroboré par les deux mesures
+pendant six minutes supplémentaires, avec renouvellement des deux rapports.
+Une divergence reste journalisée si la sonde disparaît ou devient périmée. Le
+chauffage natif Danfoss reste autonome. Le circuit C n'obtient aucun vote de marge
+chaude de ce veto. Une lecture douteuse est signalée dans la couverture et bloque
+les baisses. Lorsque les deux mesures sont cohérentes, la réduction utilise la
+plus froide. Les valeurs de stabilité et d'accord de la sonde sont des seuils
+de décision à vérifier sur place, notamment lors de changements d'occultation.
 
-La baisse exige une marge dans les pièces surveillées et une référence de
-45 minutes avec au moins trois cycles comparables. La hausse exige un déficit
-confirmé dans au moins trois pièces en demande et une distribution confirmée.
-Le salon TV ne vote à la hausse qu'avec la sonde ambiante indépendante
-disponible. Le pilote conserve un palier après 90 minutes au minimum, trois
-cycles de chauffage hors ECS, des relevés distincts par pièce et une réponse
-eau corroborée. Les degrés-heures de déficit, les durées de marche et d'arrêt,
-les coupures, les pics échantillonnés et le fioul estimé sont journalisés.
-Les essais et comparaisons sont séquentiels, dans la limite de trois heures
-et de la plage horaire. Aucun gain de consommation ne découle du seul rejeu.
+Un échec de boost reste associé à l'objectif, à la source de confort, au régime,
+à la météo et à la chaleur disponible. Un résultat indéterminé ou non mesurable
+laisse cet échec applicable. Le journal distingue la variation de température
+observée, l'écart à la tendance attendue et l'incertitude causale. Il conserve
+l'attribution et la procédure de restitution indépendamment du verdict thermique.
 
-Le journal `house_control.json` conserve par régime le repli, la dernière valeur
-appliquée avec sa preuve, la valeur validée et son contexte. Une expérimentation
-interrompue ne produit pas d'apprentissage. Au redémarrage d'IA Maison, un
-essai actif peut revenir au dernier palier prouvé avec une lecture concordante
-du pont et après la fin de l'ECS. Un ordre incertain ou une propriété perdue
-passe en vérification sans renvoi. Un redémarrage du pont efface ses preuves
-de propriété en mémoire. Le réglage physique reste alors à vérifier, car le
-coordinateur ne peut pas attribuer une valeur relue sur sa seule égalité.
-Pour sortir du mode, vérifier d'abord la fin de tout essai, puis désactiver
-l’adaptation. Restaurer au panneau les consignes de repli si souhaité.
-La fonction est désactivée par défaut.
+#### Première réception du circuit C
+
+Installer d'abord les deux add-ons avec la commande désactivée. Le pont Diematic
+1.1.17 publie les lectures physiques nécessaires avec `diematic3_advanced_read` et
+`diematic3_verified_circuit_c`. Vérifier au panneau le confort continu **PERM JOUR**
+avant d'autoriser l'adaptation. Configurer `circuit_c_schedule` sur un `schedule.*`
+cohérent qui reste `on` en confort continu. Une borne de minuit entre deux blocs
+`on` ne termine pas l'essai. Un horaire discordant ou un mode AUTO suspend les
+nouveaux essais. Le pont revérifie le mode du panneau avant toute écriture
+adaptative. Cette réception couvre le seul registre jour. L'option de référence
+nuit reste comprise par la configuration existante.
+
+L'activation s'effectue séparément avec `house_control_enabled` et
+`circuit_c_adaptive_enabled`. Vérifier d'abord que les anciens pilotes sont arrêtés
+et que la valeur jour initiale correspond à `circuit_c_fallback_day` ou à la
+valeur explicitement réarmée. Conserver la priorité ECS et les limites natives.
+L'enveloppe utilisateur de 19–25 °C est resserrable et le pas exploratoire est de
+0,5 °C. Une hausse garde 2 K de réserve sous les limites d'eau et chaudière et
+au moins 3 K d'allocation par pas. Un départ qui s'écarte de plus de 4 K de sa
+demande, le gel ou le débit insuffisant empêchent l'exploration. Ces seuils sont
+des paramètres conservateurs de réception.
+
+Le pilote acquiert une référence stable d'au moins 45 minutes, prolongée jusqu'à
+trois heures quand trois cycles comparables manquent. Il observe ensuite le palier
+pendant 90 minutes au minimum, dans une fenêtre active de trois heures bornée par
+le régime. La conservation exige des rapports distincts, le maintien du confort et
+une variation corroborée de la consigne d'eau et du départ réellement relu. Le
+journal associe une baisse refusée au régime, aux objectifs, à la météo, au soleil,
+aux réglages Wilo et aux limites. Une interruption ECS ou des données absentes
+n'établissent aucun échec thermique. En cas de déficit dans un nouveau contexte,
+le statut expose la réévaluation et maintient l'arbitrage des corrections locales
+et du déficit collectif.
+
+Trois cycles comparables avant et après sont requis pour le verdict énergie.
+Une hausse du fioul estimé au-delà de 0,05 L/h ou une marche médiane qui perd
+plus de 30 s et tombe à quatre minutes ou moins rend la comparaison défavorable.
+Un palier confortable avec énergie insuffisamment documentée reste provisoire.
+La comparaison passive se poursuit au plus six heures depuis la première lecture
+du palier et suspend les nouvelles baisses comparables tant que ce résultat reste
+provisoire. Les cycles non comparables sont écartés. Le statut distingue confort,
+énergie défavorable, gain non établi et baisse estimée. Toute économie terrain
+reste à vérifier sur des périodes comparables.
+
+#### Arrêt et reprise
+
+1. Activer `circuit_c_stop` dans les options IA Maison et appliquer la configuration.
+   L'arrêt Circuit C cible à la fois l'adaptation et le pilotage jour historique.
+   Le pont invalide les commandes adaptatives en attente, bloque les suivantes
+   et tente le retour à la valeur de départ dont il conserve l'attribution.
+   La restitution attend une lecture sûre hors ECS. La durée de validité de
+   90 secondes limite l'envoi d'un ordre, tandis que le pont confirme séparément
+   l'état réellement relu.
+2. Consulter le statut Circuit C. « Arrêt confirmé, repli relu et confirmé »
+   indique un retour vérifié. « Arrêt confirmé, restitution non vérifiée »
+   appelle une vérification au panneau. Vérifier également l'arrêt si le pont
+   est indisponible et qu'aucune confirmation n'est publiée. Une valeur modifiée
+   manuellement ou une écriture incertaine reste préservée.
+3. Après une coupure du pont ou un arrêt, vérifier physiquement le mode et la
+   consigne au panneau, ainsi que l'arrêt des anciens pilotes. Pour reprendre,
+   désactiver `circuit_c_stop` et saisir `circuit_c_rearm` sous la forme
+   `identifiant_affiché:consigne_jour_vérifiée`, par exemple avec une consigne
+   `22.5`. L'identifiant figure dans le statut Circuit C. Deux lectures Modbus
+   fraîches distinctes concordant avec HA et une vérification au pont sont
+   nécessaires. Le réarmement accepte la valeur observée sans écriture de
+   température et sans lui attribuer une commande antérieure. Il préserve
+   l'apprentissage et autorise ensuite de nouvelles décisions autonomes.
+   L'identifiant change à chaque réarmement, arrêt et redémarrage du pont.
+   Après confirmation, effacer la demande de réarmement dans les options.
+
+#### Matrice de réception hors production
+
+| Scénario | Comportement du candidat |
+| --- | --- |
+| Pic isolé 22 → 26 °C et retour | Couverture signalée, aucune marge supplémentaire, essai en cours rejeté |
+| Tête froide seule, deux sondes froides, divergence puis sonde absente | Veto, essai local admissible après confirmation, puis suspension du boost respectivement |
+| Baisse refusée, repli puis redémarrage après trois heures | Palier encore exclu à contexte comparable, nouvelle exploration après changement de réglage Wilo |
+| Fioul estimé 1,2 → 1,8 L/h et marche 270 → 180 s | Verdict défavorable et repli pendant l'essai |
+| Cycles longs ou mixtes | Confort et réponse d'eau évalués, énergie provisoire puis comparée sur les cycles admissibles |
+| Météo plus froide et réglages Wilo modifiés | Validation existante réévaluée, correction locale préservée |
+| Arrêt d'un ordre en file, arrêt après écriture ou changement manuel | File invalidée, confirmation du repli par lecture complète ou état non vérifié |
+| Coupure du pont, avec valeur inchangée ou modifiée par un humain | Aucun rejeu, réarmement vérifié sans attribution de l'ancien ordre |
+| Minuit et horaire HA discordant | Confort continu maintenu, aucune exploration du registre nuit |
+| Boost défavorable puis observation indéterminée | Échec comparable conservé, retour Danfoss traité indépendamment |

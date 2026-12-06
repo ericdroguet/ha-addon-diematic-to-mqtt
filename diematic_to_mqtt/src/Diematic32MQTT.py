@@ -9,7 +9,7 @@ import paho.mqtt.client as mqtt
 import json
 from diagnostics import OUTPUTS, diagnostic_messages, raw_snapshot
 from advanced_settings import SETTINGS, EXPERIMENTAL_SETTINGS, RETIRED_SETTINGS, decode
-from circuit_c_commands import TOPIC_SUFFIX, REGISTERS
+from circuit_c_commands import TOPIC_SUFFIX, REGISTERS, permanent_day
 import time,datetime
 
 
@@ -85,9 +85,9 @@ def read_confirmation(panel, now, command_topic=None):
 			data[key]='on' if word & (1<<bit) else 'off'
 	if command_topic:
 		data['zone_c_command_topic'] = command_topic
-		data['zone_c_owners'] = panel.circuit_commands.verify(reg)
+		data['zone_c_owners'], data['zone_c_bridge'] = panel.circuit_commands.evidence(reg)
 		mode = reg.get(38)
-		data['zone_c_auto'] = type(mode) is int and 0 <= mode < 65535 and (mode & 0x2F) == 8
+		data['zone_c_native_regime'] = 'day' if permanent_day(mode) else None
 		for regime, address in REGISTERS.items():
 			word = reg.get(address)
 			if type(word) is int and 50 <= word <= 300 and word % 5 == 0:

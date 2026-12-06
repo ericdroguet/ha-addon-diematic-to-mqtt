@@ -1979,7 +1979,8 @@ def main():
             LOG.error("Configuration du circuit C adaptatif invalide")
     house=Coordinator(DATA/"house_control.json",HouseBackend(os.environ.get("SUPERVISOR_TOKEN","")),
                        enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA),
-                       poll_seconds=interval,clock=time.time,adaptive_c=adaptive_c)
+                       poll_seconds=interval,clock=time.time,adaptive_c=adaptive_c,
+                       stop_c=options.get("circuit_c_stop"),rearm_c=options.get("circuit_c_rearm",""))
     house.seed(DATA,time.time())
     report_opener=_safe_opener()
     def read_house_snapshot():
@@ -1989,7 +1990,9 @@ def main():
                                  quarantined=house.unresolved_incidents())
         return raw
 
-    house_exclusive=house_enabled or house.data["phase"]!="idle" or bool(house.unresolved_incidents()) or bool(house.data.get("circuit_c"))
+    house_exclusive=(house_enabled or house.stop_c or adaptive_c is not None
+                     or house.data["phase"]!="idle" or bool(house.unresolved_incidents())
+                     or bool(house.data.get("circuit_c")) or bool(house.data.get("circuit_operator")))
     if options.get("supervised_pilot_enabled") is True and not house_exclusive:
         supervisor_token=os.environ.get("SUPERVISOR_TOKEN")
         if supervisor_token:

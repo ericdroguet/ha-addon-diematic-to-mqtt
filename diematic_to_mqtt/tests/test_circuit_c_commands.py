@@ -10,7 +10,7 @@ from circuit_c_commands import CircuitCommands
 
 class Bus:
     def __init__(self):
-        self.registers = {35:230,36:230,37:150,38:8,427:0,428:32}
+        self.registers = {35:230,36:230,37:150,38:4,427:0,428:32}
         self.writes = []
         self.ack = True
 
@@ -33,20 +33,22 @@ class CircuitCommandsTest(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
-    def send(self, retained=False, **changes):
+    def enqueue(self, retained=False, **changes):
         request = {"id":"a"*32,"regime":"day","before":230,"target":225,
-                   "owner":None,"expires":self.now+80,**changes}
+                   "owner":None,"gate":self.bridge.gate,"expires":self.now+80,**changes}
         self.bridge.enqueue(json.dumps(request).encode(),retained,self.now)
+    def send(self, **changes):
+        self.enqueue(**changes)
         return self.bridge.apply(self.bus,10,self.now)
 
     def test_reads_back_physical_command_and_refuses_duplicate(self):
-        self.assertTrue(self.send(regime="night"))
-        self.assertEqual(self.bridge.verify(self.bus.registers),{"night":"a"*32})
-        self.assertFalse(self.send(regime="night"))
-        self.assertEqual(self.bus.writes,[(36,225)])
+        self.assertTrue(self.send())
+        self.assertEqual(self.bridge.verify(self.bus.registers),{"day":"a"*32})
+        self.assertFalse(self.send())
+        self.assertEqual(self.bus.writes,[(35,225)])
 
     def test_compares_mode_pumps_baseline_and_owner(self):
-        for register,value in ((38,4),(427,32),(428,0),(35,235)):
+        for register,value in ((38,8),(38,2),(427,32),(428,0),(35,235)):
             with self.subTest(register=register):
                 self.bus.registers[register] = value
                 self.assertFalse(self.send(id=f"{register:032x}"))
@@ -77,4 +79,57 @@ class CircuitCommandsTest(unittest.TestCase):
         self.assertFalse(self.send(target=220))
         self.assertFalse(self.send(before=190,target=185))
         self.assertFalse(self.send(regime=["day"]))
+        self.assertEqual(self.bus.writes,[])
+
+    def test_operator_stop_cancels_pending_and_fences_old_messages(self):
+        original_gate = self.bridge.gate
+        self.enqueue()
+        self.enqueue(id="b"*32,operation="stop")
+        self.assertTrue(self.bridge.apply(self.bus,10,self.now))
+        owners, state = self.bridge.evidence(self.bus.registers)
+        self.assertEqual(owners,{})
+        self.assertEqual(state["state"],"stopped")
+        self.assertEqual(state["restoration"],"no_owned_write")
+        self.assertFalse(self.send(id="c"*32,gate=original_gate))
+        self.assertFalse(self.send(id="d"*32))
+        self.assertEqual(self.bus.writes,[])
+
+    def test_stop_after_write_waits_for_ecs_and_confirms_reloaded_baseline(self):
+        self.assertTrue(self.send())
+        self.assertTrue(self.send(id="b"*32,before=225,target=220,owner="a"*32))
+        self.bus.registers[427] = 32
+        self.assertFalse(self.send(id="c"*32,operation="stop"))
+        self.assertEqual(self.bridge.evidence(self.bus.registers)[1]["state"],"stopping")
+        self.bus.registers[427] = 0
+        self.assertTrue(self.bridge.apply(self.bus,10,self.now))
+        self.assertEqual(self.bus.writes,[(35,225),(35,220),(35,230)])
+        owners, state = self.bridge.evidence(self.bus.registers)
+        self.assertEqual(owners,{})
+        self.assertEqual(state["restoration"],"confirmed")
+        self.assertEqual(state["value"],230)
+
+    def test_stop_preserves_manual_change_and_uncertain_writes(self):
+        for manual in (True,False):
+            with self.subTest(manual=manual):
+                self.bridge = CircuitCommands()
+                self.bus = Bus()
+                self.bus.ack = manual
+                self.assertTrue(self.send())
+                if manual:
+                    self.bus.registers[35] = 215
+                self.assertTrue(self.send(id="b"*32,operation="stop"))
+                self.assertEqual(self.bridge.evidence(self.bus.registers)[1]["restoration"],"unverified")
+                self.assertEqual(self.bus.writes,[(35,225)])
+
+    def test_rearm_after_stop_verifies_observed_value_and_assigns_no_owner(self):
+        self.assertTrue(self.send(operation="stop"))
+        self.bridge.evidence(self.bus.registers)
+        stopped_gate = self.bridge.gate
+        self.assertFalse(self.send(id="b"*32,operation="rearm",before=225))
+        self.assertTrue(self.send(id="c"*32,operation="rearm",before=230))
+        owners, state = self.bridge.evidence(self.bus.registers)
+        self.assertEqual(owners,{})
+        self.assertNotEqual(state["gate"],stopped_gate)
+        self.assertEqual(state["id"],"c"*32)
+        self.assertEqual(state["state"],"ready")
         self.assertEqual(self.bus.writes,[])

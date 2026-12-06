@@ -71,20 +71,27 @@
 
 Le mode optionnel `diematic3_verified_circuit_c` ajoute au pont Diematic 3
 le topic non retenu `<préfixe>/<client>/zoneC/verified/set`. Le message
-JSON contient `id`, `regime` (`day` ou `night`), `before` et `target`
+JSON contient `id`, `gate`, `regime` (`day`), `before` et `target`
 en dixièmes de degré, `owner` (dernier identifiant confirmé ou `null`)
 et `expires` (époque UTC, au plus 120 secondes à réception).
-Le pont compare la valeur du registre, le mode AUTO, les pompes et la
-propriété avant une écriture unique. Il publie l'identifiant sur le
-capteur de confirmation après l'accusé Modbus et une lecture complète
-concordante. Une écriture manuelle MQTT du registre révoque la propriété,
-même à valeur identique. Un changement de valeur constaté au panneau ou
-le redémarrage du pont révoque également cette preuve. Une modification
-au panneau entièrement survenue entre deux lectures reste inobservable.
+Le pont compare la valeur du registre 35, le confort continu natif
+(PERM JOUR), les pompes et la propriété avant une écriture unique.
+L'identifiant de commande n'est confirmé qu'après accusé Modbus et lecture
+complète concordante. L'horaire HA et AUTO sont insuffisants pour établir
+le registre actif. Une écriture manuelle MQTT du registre révoque la propriété,
+même à valeur identique. Un changement constaté au panneau ou le redémarrage
+du pont révoque également cette preuve. Un aller-retour entre deux lectures
+reste inobservable.
 
-Les seules nouvelles commandes utilisent les registres de consigne
-existants 35 et 36. La demande chaudière et ses limites, ainsi que la
-limite de départ C, proviennent des lectures avancées déjà définies
-(620, 678 et 671). Validation de la correspondance avec le panneau
-requise sur l'installation avant activation.
+L'opération `stop` annule la file, change l'identifiant de session et bloque
+les nouvelles commandes. En cas d'écriture attribuée, le pont tente la
+restitution conditionnelle de la valeur initiale, puis publie le résultat
+de sa relecture. Une restitution incertaine reste signalée. L'opération
+`rearm` exige l'identifiant actuel, le confort continu relu et une valeur
+de départ concordante. Elle ouvre une nouvelle session sans écriture de
+température ni attribution de la valeur observée.
+
+La demande chaudière et ses limites, ainsi que la limite de départ C,
+proviennent des lectures avancées déjà définies (620, 678 et 671).
+Valider la correspondance avec le panneau avant activation.
 [Table Modbus Sofrel S500](https://community.jeedom.com/uploads/short-url/qjNF6pFIcvSXRka7EFug2vIEKZE.pdf)

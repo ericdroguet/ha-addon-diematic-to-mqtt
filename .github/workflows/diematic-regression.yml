@@ -17,5 +17,6 @@ jobs:
       - name: Compile and test
         working-directory: diematic_to_mqtt
         run: |
+          python -m pip install -r src/requirements.txt
           python -m compileall -q src tests
           python -m unittest discover -s tests -v

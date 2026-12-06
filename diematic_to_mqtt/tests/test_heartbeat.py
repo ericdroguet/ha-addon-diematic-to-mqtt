@@ -72,14 +72,15 @@ class TestReadConfirmation(unittest.TestCase):
         from circuit_c_commands import CircuitCommands
 
         commands = CircuitCommands()
-        commands.owners["day"] = ("a"*32,225)
+        commands.owner = ("a"*32,225)
         p = SimpleNamespace(availability=True,last_complete_read_at=1000,
-            registers={35:225,36:230,38:8},circuit_commands=commands,
+            registers={35:225,36:230,38:4},circuit_commands=commands,
             advanced_probe=SimpleNamespace(values={620:(603,500),671:(700,500),678:(750,350)}))
         with patch.object(bridge.time,"monotonic",return_value=501):
             proof = json.loads(bridge.read_confirmation(p,1060,"heater/boiler/zoneC/verified/set"))
         self.assertEqual(proof["zone_c_owners"],{"day":"a"*32})
-        self.assertTrue(proof["zone_c_auto"])
+        self.assertEqual(proof["zone_c_native_regime"],"day")
+        self.assertEqual(proof["zone_c_bridge"],{"gate":commands.gate,"state":"ready"})
         self.assertEqual((proof["zone_c_day"],proof["zone_c_night"]),(22.5,23.))
         self.assertEqual(proof["boiler_target_temp"],60.3)
         self.assertEqual(proof["zone_c_max_departure"],70.)

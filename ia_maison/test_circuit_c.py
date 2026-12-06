@@ -10,6 +10,7 @@ from test_house_control import T, advance, cold, iso, put, snapshot
 
 SCHEDULE = "schedule.diematic_c"
 TOPIC = "heating/boiler/zoneC/verified/set"
+GATE = "a"*32
 
 
 class Response:
@@ -37,6 +38,11 @@ class AdaptiveCircuitTest(unittest.TestCase):
         self.cycles = []
         self.regime = "day"
         self.cycle_context = "heating_only"
+        self.cycle_minutes = 10
+        self.fuel_per_hour = 1.2
+        self.on_s = 270
+        self.auto_probe = True
+        self.origin = T
         self.config = circuit_c.Settings(schedule=SCHEDULE)
         self.backend = h.Backend("synthetic-token", self.open)
         self.backend.clear = lambda: True
@@ -48,13 +54,17 @@ class AdaptiveCircuitTest(unittest.TestCase):
         put(self.rows,h.NIGHT,23.)
         put(self.rows,SCHEDULE,"on",next_event=iso(T+9*3600))
         self.rows[SCHEDULE]["last_changed"] = iso(T-3600)
+        put(self.rows,h.SALON_PROBE,21.8)
         self.proof = self.rows[h.PROOF]["attributes"]
-        self.proof.update(zone_c_day=23.,zone_c_night=23.,zone_c_auto=True,zone_c_owners={},
+        self.proof.update(zone_c_day=23.,zone_c_night=23.,zone_c_native_regime="day",zone_c_owners={},
+                          zone_c_bridge={"gate":GATE,"state":"ready"},
                           zone_c_command_topic=TOPIC,zone_c_target_temp=52.,boiler_target_temp=56.,boiler_temp=60.,
                           zone_c_max_departure=70.,boiler_max_temp=75.)
 
-    def restart(self):
-        self.house = h.Coordinator(self.path,self.backend,True,adaptive_c=self.config)
+    def restart(self, **operator):
+        self.house = h.Coordinator(self.path,self.backend,True,adaptive_c=self.config,**operator)
+        previous = getattr(self,"last_tick",self.origin)
+        self.house.decision.probe_history.extend([(previous-360,21.8),(previous-60,21.8)])
 
     def open(self, request, timeout):
         self.assertEqual(request.full_url,h.ROOT+"/services/mqtt/publish")
@@ -62,9 +72,13 @@ class AdaptiveCircuitTest(unittest.TestCase):
         self.assertEqual((data["topic"],data["qos"],data["retain"]),(TOPIC,1,False))
         command = json.loads(data["payload"])
         record = json.loads(self.path.read_text())
-        self.assertIn(record["phase"],("pending","returning"))
-        self.assertEqual(command["id"],record["circuit_command"])
-        self.assertEqual(abs(command["before"]-command["target"]),5)
+        if command.get("operation"):
+            self.assertEqual(command,record["circuit_request"])
+        else:
+            self.assertIn(record["phase"],("pending","returning"))
+            self.assertEqual(command["id"],record["circuit_command"])
+            self.assertEqual(abs(command["before"]-command["target"]),5)
+        self.assertEqual(command["gate"],self.proof["zone_c_bridge"]["gate"])
         self.actions.append(command)
         self.pending = command
         return Response()
@@ -81,16 +95,20 @@ class AdaptiveCircuitTest(unittest.TestCase):
         self.proof.update(zone_c_target_temp=target,zone_c_departure_temp=target)
 
     def tick(self, minute):
-        now = T+minute*60
+        now = self.origin+minute*60
+        self.last_tick = now
         advance(self.rows,now)
         self.rows[h.WILO+"compteur_vie_module"]["state"] = str(22000+minute)
-        if minute and minute%10==0:
+        if self.auto_probe:
+            self.rows[h.SALON_PROBE]["state"] = str(self.rows[h.SALON]["attributes"]["current_temperature"])
+        if minute and minute%self.cycle_minutes==0:
+            cycle_s = self.cycle_minutes*60
             self.cycles.append({
-                "start":now-600, "next_start":now, "context":self.cycle_context,
+                "start":now-cycle_s, "next_start":now, "context":self.cycle_context,
                 "electric_ecs_context":"off","peak_complete":True,"wilo_settings_changed":False,
-                "observed_means":{"outdoor":4.5},"on_s":240,"off_s":360,
+                "observed_means":{"outdoor":self.proof["ext_temp"]},"on_s":self.on_s,"off_s":cycle_s-self.on_s,
                 "boiler_stop_c":65.,"boiler_peak_c":67.,"fuel_coverage":1.,
-                "fuel_l_observed":.2,"duration_s":600,
+                "fuel_l_observed":self.fuel_per_hour*cycle_s/3600,"duration_s":cycle_s,
             })
         return self.house.step(self.rows,{},now,cycles=self.cycles)
 
@@ -177,21 +195,15 @@ class AdaptiveCircuitTest(unittest.TestCase):
             single = self.tick(minute)["decision"]
         self.assertNotEqual(single["duty"],"Circuit C")
 
-    def test_night_selects_separate_register_and_configurable_floor(self):
+    def test_schedule_disagreement_and_auto_refuse_any_register_write(self):
         self.rows[SCHEDULE]["state"]="off"
-        self.rows[h.HOUSE_STATE]["state"]="asleep"
-        self.weather.update(sun=-30,ghi=0)
-        self.start_trial()
-        self.assertEqual(self.actions[0]["regime"],"night")
-        self.assertEqual(self.rows[h.DAY]["state"],"23.0")
-        for minute in range(47,137):
-            self.tick(minute)
-        self.assertEqual(self.house.data["circuit_c"]["night"]["value"],22.5)
-        self.config = circuit_c.Settings(minimum=22.5,maximum=24,schedule=SCHEDULE)
-        self.restart()
-        for minute in range(137,184):
-            self.tick(minute)
-        self.assertEqual(len(self.actions),1)
+        decision = self.tick(0)["decision"]
+        self.assertEqual(decision["adaptive_circuit"]["reason"],"horaire_diematic_c_discordant")
+        self.proof["zone_c_native_regime"] = None
+        self.rows[SCHEDULE]["state"]="on"
+        decision = self.tick(1)["decision"]
+        self.assertEqual(decision["adaptive_circuit"]["reason"],"confort_natif_continu_non_confirme")
+        self.assertEqual(self.actions,[])
 
     def test_raise_retained_only_after_collective_improvement(self):
         voters = list(h.DANFOSS)[:3]
@@ -212,16 +224,15 @@ class AdaptiveCircuitTest(unittest.TestCase):
         self.assertEqual(self.house.data["circuit_c"]["day"]["value"],23.5)
         self.assertEqual(len(self.actions),1)
 
-    def test_cycles_with_ecs_do_not_validate_trial(self):
+    def test_mixed_cycles_do_not_prove_energy_savings(self):
         self.start_trial()
         self.cycle_context = "mixed"
-        for minute in range(47,137):
+        for minute in range(47,226):
             self.tick(minute)
-        self.assertEqual(self.house.data["phase"],"active")
-        self.assertNotIn("circuit_c",self.house.data)
-        for minute in range(137,226):
-            self.tick(minute)
-        self.assertEqual([command["target"] for command in self.actions],[225,230])
+        record = self.house.data["circuit_c"]["day"]
+        self.assertEqual(record["validated"]["energy"],"provisoire")
+        self.assertEqual(record["validated"]["cycles_apres"]["cycles"],0)
+        self.assertEqual(len(self.actions),1)
 
     def test_schedule_and_departure_following_are_required(self):
         del self.rows[SCHEDULE]
@@ -233,3 +244,175 @@ class AdaptiveCircuitTest(unittest.TestCase):
         decision=self.tick(1)["decision"]
         self.assertEqual(decision["adaptive_circuit"]["reason"],"depart_c_ne_suit_pas_sa_consigne")
         self.assertEqual(self.actions,[])
+
+    def test_isolated_warm_probe_cannot_shrink_coverage_or_validate_trial(self):
+        self.start_trial()
+        self.auto_probe = False
+        self.rows[h.SALON_PROBE]["state"] = "26"
+        view = self.tick(47)
+        self.assertIn(h.SALON,view["decision"]["adaptive_circuit"]["rooms_missing"])
+        self.assertEqual(self.house.data["phase"],"returning")
+        self.assertEqual(self.house.data["reason"],"mesure_confort_non_confirmee")
+        self.assertIsNone(self.house.data.get("circuit_failure"))
+        self.rows[h.SALON_PROBE]["state"] = "21.8"
+        self.apply_command()
+        self.tick(48)
+        self.assertIsNone(self.house.data["circuit_c"]["day"]["validated"])
+
+    def test_refused_reduction_survives_restart_and_delay_until_context_changes(self):
+        self.start_trial()
+        cold(self.rows,"climate.entree",20.8)
+        self.tick(47)
+        self.apply_command()
+        self.tick(48)
+        self.assertEqual(self.house.data["circuit_c"]["day"]["failures"][0]["reason"],"confort_degrade")
+        self.rows["climate.entree"]["attributes"].update(current_temperature=21.8,hvac_action="idle")
+        self.restart()
+        for minute in range(49,280):
+            view = self.tick(minute)
+        self.assertEqual(view["decision"]["adaptive_circuit"]["reason"],"palier_refuse_dans_un_contexte_comparable")
+        self.assertEqual(len(self.actions),2)
+        self.rows[h.WILO+"consigne_bus_relative"]["state"]="65"
+        for minute in range(280,326):
+            self.tick(minute)
+        self.assertEqual([action["target"] for action in self.actions],[225,230,225])
+
+    def test_worse_fuel_and_shorter_cycles_trigger_reversal(self):
+        self.start_trial()
+        self.fuel_per_hour = 1.8
+        self.on_s = 180
+        for minute in range(47,137):
+            self.tick(minute)
+        self.assertEqual(self.house.data["reason"],"energie_defavorable")
+        self.assertEqual([action["target"] for action in self.actions],[225,230])
+        self.apply_command()
+        self.tick(137)
+        self.assertIsNone(self.house.data["circuit_c"]["day"]["validated"])
+
+    def test_long_cycles_keep_comfort_separate_and_continue_comparison(self):
+        self.cycle_minutes = 60
+        for minute in range(181):
+            self.tick(minute)
+        self.assertEqual(len(self.actions),1)
+        self.apply_command()
+        self.tick(181)
+        self.cycle_minutes = 75
+        for minute in range(182,361):
+            self.tick(minute)
+        result = self.house.data["circuit_c"]["day"]["validated"]
+        self.assertEqual(result["energy"],"provisoire")
+        self.assertEqual(len(self.actions),1)
+        for minute in range(361,451):
+            self.tick(minute)
+        result = self.house.data["circuit_c"]["day"]["validated"]
+        self.assertEqual(result["energy"],"gain_non_etabli")
+        self.assertTrue(result["comparison_complete"])
+        self.assertEqual(result["cycles_apres"]["cycles"],3)
+
+    def test_midnight_does_not_end_continuous_native_comfort_trial(self):
+        self.origin = h.dt.datetime(2026,12,3,23,0,tzinfo=h.PARIS).timestamp()
+        midnight = self.origin+3600
+        self.rows[SCHEDULE]["attributes"]["next_event"] = iso(midnight)
+        for eid in h.DANFOSS:
+            self.rows[eid]["attributes"]["away_setpoint"]=21.5
+        self.restart()
+        self.start_trial()
+        for minute in range(47,60):
+            self.tick(minute)
+        self.rows[SCHEDULE]["last_changed"] = iso(midnight)
+        self.rows[SCHEDULE]["attributes"]["next_event"] = iso(midnight+86400)
+        for minute in range(60,137):
+            self.tick(minute)
+        self.assertEqual(self.house.data["circuit_c"]["day"]["value"],22.5)
+        self.assertEqual([action["regime"] for action in self.actions],["day"])
+
+    def test_retained_lower_setting_loses_comfort_validation_in_new_context(self):
+        self.start_trial()
+        for minute in range(47,137):
+            self.tick(minute)
+        self.proof["ext_temp"] = 1.
+        self.rows[h.WILO+"consigne_bus_relative"]["state"]="67"
+        cold(self.rows,"climate.entree",20.6)
+        self.house.enabled = False
+        view = self.tick(137)["decision"]
+        self.assertEqual(view["adaptive_circuit"]["comfort"],"a_reevaluer")
+        self.assertEqual(view["proposed"]["zone"],"climate.entree")
+        self.assertEqual(len(self.actions),1)
+
+    def test_bridge_restart_requires_explicit_rearm_and_preserves_learning(self):
+        self.start_trial()
+        for minute in range(47,137):
+            self.tick(minute)
+        validation = self.house.data["circuit_c"]["day"]["validated"]
+        restarted_gate = "b"*32
+        self.proof.update(zone_c_owners={},zone_c_bridge={"gate":restarted_gate,"state":"ready"})
+        self.proof["zone_c_day"] = 23.5
+        self.rows[h.DAY]["state"] = "23.5"
+        self.restart()
+        view = self.tick(137)["decision"]
+        self.assertEqual(view["adaptive_circuit"]["rearm_gate"],restarted_gate)
+        self.assertEqual(len(self.actions),1)
+        self.restart(rearm_c=restarted_gate+":22.5")
+        self.tick(138)
+        self.tick(139)
+        self.assertEqual(len(self.actions),1)
+        self.restart(rearm_c=restarted_gate+":23.5")
+        self.tick(140)
+        self.tick(141)
+        request=self.actions[-1]
+        self.assertEqual(request["operation"],"rearm")
+        self.proof["zone_c_bridge"]={"gate":"c"*32,"state":"ready","id":request["id"],"value":235}
+        self.tick(142)
+        record=self.house.data["circuit_c"]["day"]
+        self.assertEqual(record["value"],23.5)
+        self.assertIsNone(record["owner"])
+        self.assertEqual(record["validated"],validation)
+        for minute in range(143,190):
+            self.tick(minute)
+        self.assertEqual(self.actions[-1]["target"],230)
+        self.assertIsNone(self.actions[-1]["owner"])
+
+    def test_bridge_restart_after_unconfirmed_write_never_replays_even_when_value_matches(self):
+        for minute in range(46):
+            self.tick(minute)
+        self.apply_command()
+        self.proof.update(zone_c_owners={},zone_c_bridge={"gate":"b"*32,"state":"ready"})
+        self.restart()
+        self.tick(46)
+        self.assertEqual(self.house.data["phase"],"attention")
+        self.assertEqual(self.house.data["reason"],"coupure_pont_rearmement_circuit_requis")
+        self.assertEqual(len(self.actions),1)
+
+    def test_stop_with_empty_adaptive_journal_disables_legacy_day_and_waits_for_bridge(self):
+        self.config = None
+        self.restart(stop_c=True)
+        for minute in range(7):
+            view = self.tick(minute)
+        self.assertTrue(all(action["operation"]=="stop" for action in self.actions))
+        self.assertNotIn("proposed",view["decision"])
+        stop=self.actions[-1]
+        self.proof["zone_c_bridge"]={"gate":"b"*32,"state":"stopped","id":stop["id"],
+                                     "restoration":"no_owned_write"}
+        view = self.tick(7)
+        self.assertEqual(view["decision"]["adaptive_circuit"]["reason"],"arret_c_sans_ecriture_attribuee")
+
+    def test_stop_reports_confirmed_readback_or_unverified_restoration(self):
+        self.start_trial()
+        self.restart(stop_c=True)
+        self.tick(47)
+        stop=self.actions[-1]
+        self.assertEqual(stop["operation"],"stop")
+        self.proof["zone_c_bridge"]={"gate":"b"*32,"state":"stopped","id":stop["id"],
+                                     "restoration":"unverified"}
+        view = self.tick(48)
+        self.assertEqual(view["decision"]["adaptive_circuit"]["reason"],"arret_c_restitution_non_verifiee")
+        self.assertEqual(self.house.data["phase"],"attention")
+        self.assertEqual(len(self.actions),2)
+
+    def test_requested_water_change_without_measured_response_is_rejected(self):
+        self.start_trial()
+        self.proof["zone_c_departure_temp"] = 52.
+        for minute in range(47,137):
+            self.tick(minute)
+        self.assertEqual(self.house.data["reason"],"effet_eau_non_confirme")
+        self.assertEqual([action["target"] for action in self.actions],[225,230])

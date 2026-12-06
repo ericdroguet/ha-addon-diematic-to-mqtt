@@ -59,7 +59,22 @@ function render(s){
  const circuit=hd.adaptive_circuit;
  if(circuit){
   const regime={day:"jour",night:"nuit"}[circuit.regime];
-  houseLimits.push("Circuit C"+(regime?" "+regime+" · "+temp(circuit.current)+" · plafond "+temp(circuit.upper):"")+" · "+circuit.reason.replaceAll("_"," "));
+  const cReasons={
+   arret_circuit_demande:"arrêt demandé",
+   arret_c_attend_confirmation_du_pont:"arrêt en attente de confirmation du pont",
+   arret_c_en_cours_au_pont:"arrêt en cours au pont",
+   arret_c_sans_ecriture_attribuee:"arrêt confirmé, aucune écriture attribuée",
+   arret_c_repli_relu_confirme:"arrêt confirmé, repli relu et confirmé",
+   arret_c_restitution_non_verifiee:"arrêt confirmé, restitution non vérifiée",
+   rearmement_circuit_confirme_sans_attribution:"réarmement confirmé",
+   palier_refuse_dans_un_contexte_comparable:"palier déjà refusé dans ces conditions"
+  };
+  const energyLabels={provisoire:"comparaison provisoire",defavorable:"comparaison défavorable",
+                      baisse_estimee:"baisse estimée",gain_non_etabli:"gain non établi"};
+  houseLimits.push("Circuit C"+(regime?" "+regime+" · "+temp(circuit.current)+" · plafond "+temp(circuit.upper):"")+" · "+(cReasons[circuit.reason]||circuit.reason.replaceAll("_"," "))
+    +(circuit.energy?" · énergie "+energyLabels[circuit.energy]:"")
+    +(circuit.restored_value!=null?" · consigne relue "+temp(circuit.restored_value):"")
+    +(circuit.rearm_gate?" · identifiant de réarmement "+circuit.rearm_gate:""));
  }
  put("houseLimits",houseLimits.join(" · ")||"Wilo : analyse du débit et du ΔT, sans écriture. ECS : protection de la priorité, sans écriture.");
  const evaluation={defavorable:"réponse défavorable",marge_preservee:"marge de confort préservée",amelioration_observee:"amélioration observée",indetermine:"effet indéterminé"};
@@ -79,6 +94,9 @@ function render(s){
   interaction_avec_incident_danfoss:"Interaction possible avec un incident Danfoss",
   delai_entre_commandes:"Délai entre deux commandes",
   essai_precedent_defavorable:"Essai précédent défavorable dans des conditions comparables",
+  confort_salon_confirme_par_sonde:"Confort du Salon TV confirmé par la sonde indépendante",
+  deficit_salon_non_corrobore:"Déficit du Salon TV en attente de confirmation par les deux mesures",
+  sonde_salon_divergence_non_resolue:"Sonde du Salon TV indisponible ou divergence en cours de vérification",
   manuel_preserve:"Réglage manuel préservé",
   consigne_manuelle_ou_derogation:"Consigne manuelle ou dérogation déjà en place",
   pilotage_desactive:"Pilotage désactivé",
