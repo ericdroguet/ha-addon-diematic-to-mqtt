@@ -258,11 +258,15 @@ def load_budget(now, settings):
     path = DATA / "heat_budget.json"
     try:
         b = HeatBudget(**json.loads(path.read_text()))
-        if ((b.started is None) != (b.deadline is None)
+        if (type(b.finished) is not bool
+                or b.outcome not in (None, "complete", "expired")
+                or (b.outcome is not None and not b.finished)
+                or (b.outcome == "expired" and b.deadline is None)
+                or (b.started is None) != (b.deadline is None)
                 or (b.started is not None and not 0 <= b.started <= now
                     < b.started + 86400 * 365
                     and not b.finished)
-                or (b.deadline is not None and not b.started < b.deadline <= b.started + 7200)):
+                or (b.deadline is not None and not 0 <= b.started < b.deadline <= b.started + 7200)):
             raise ValueError("budget invalide")
         return b
     except FileNotFoundError:
@@ -302,7 +306,7 @@ def main():
     owned = False
     last = None
     last_log = 0
-    LOG.info("ECS 0.2.2 : thermostat 50/55, échéance persistante, reprise sur conditions réelles")
+    LOG.info("ECS 0.2.3 : thermostat 50/55, échéance et issue de recharge persistantes")
     try:
         while not STOP:
             try:
