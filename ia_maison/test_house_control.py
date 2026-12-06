@@ -556,6 +556,133 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(session["reason"], "propriete_de_la_derogation_eve_perdue")
         self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5)])
 
+    def eve_recorder_refresh(self, now):
+        history = {}
+        for eid in (h.LEAD, h.FOLLOWER):
+            attributed = copy.deepcopy(self.r[eid])
+            # Core history omits context; the anchor was stored on confirmation.
+            attributed.pop("context")
+            row = self.r[eid]
+            row["attributes"]["current_temperature"] = 20.5
+            row["last_updated"] = iso(now)
+            row["context"] = {"id":"ambient-"+eid, "user_id":None, "parent_id":None}
+            historical = copy.deepcopy(row)
+            historical.pop("context")
+            history[eid] = [attributed, historical]
+        self.f.eve_history = lambda start, end: history
+        return history
+
+    def test_eve_two_ambient_reports_then_confirmed_return_after_restart(self):
+        self.start_eve()
+        self.c = h.Coordinator(self.path, self.f, True)
+        self.eve_recorder_refresh(T+840)
+        self.assertEqual(self.tick(T+840), "active")
+        self.r[h.EVE]["attributes"]["current_temperature"] = 21.5
+        self.assertEqual(self.tick(T+900), "returning")
+        self.f.apply(self.r, T+900)
+        self.assertEqual(self.tick(T+960), "idle")
+        self.assertEqual(self.c.data["reason"], "retour_confirme_dans_ha")
+        self.assertEqual(self.f.actions, [(h.LEAD,22.,21.5),(h.LEAD,21.5,21.5)])
+
+    def test_eve_manual_change_and_back_to_boost_not_erased_by_ambient_update(self):
+        self.start_eve()
+        history = self.eve_recorder_refresh(T+840)
+        # Even if the latest live report looks like telemetry, the temporary
+        # manual change and return to 22 in Recorder break continuity.
+        middle = copy.deepcopy(history[h.LEAD][0])
+        middle["last_updated"] = iso(T+600)
+        middle["attributes"]["temperature"] = 23
+        history[h.LEAD].insert(1,middle)
+        self.assertEqual(self.tick(T+1260), "attention")
+        self.assertEqual(self.f.actions, [(h.LEAD,22.,21.5)])
+
+    def test_eve_refuses_explicit_manual_context_at_same_temperature(self):
+        self.start_eve()
+        self.eve_recorder_refresh(T+840)
+        self.r[h.FOLLOWER]["context"]["user_id"] = "local-user"
+        self.assertEqual(self.tick(T+1260), "attention")
+        self.assertEqual(self.f.actions, [(h.LEAD,22.,21.5)])
+
+    def test_eve_remembers_manual_context_seen_before_deadline_after_restart(self):
+        self.start_eve()
+        self.r[h.FOLLOWER]["context"] = {"id":"manual", "user_id":"user", "parent_id":None}
+        self.r[h.FOLLOWER]["last_updated"] = iso(T+300)
+        self.r[h.FOLLOWER]["attributes"]["current_temperature"] = 20.25
+        self.assertEqual(self.tick(T+300), "attention")
+        self.c = h.Coordinator(self.path, self.f, True)
+        self.eve_recorder_refresh(T+840)
+        self.r[h.EVE]["attributes"]["current_temperature"] = 21.5
+        self.assertEqual(self.tick(T+900), "attention")
+        self.assertEqual(self.f.actions, [(h.LEAD,22.,21.5)])
+
+    def test_eve_latches_manual_on_reread_before_unreliable_recorder(self):
+        self.start_eve()
+        self.eve_recorder_refresh(T+840)
+        now = T+900
+        self.r[h.EVE]["attributes"]["current_temperature"] = 21.5
+        advance(self.r,now)
+        manual = copy.deepcopy(self.r)
+        manual[h.FOLLOWER]["context"]["user_id"] = "local-user"
+        with patch.object(self.f,"eve_history",return_value={}) as recorder:
+            self.c.step(self.r,{},now,lambda:manual)
+            recorder.assert_not_called()
+        self.assertEqual(self.c.data["phase"],"attention")
+        self.c = h.Coordinator(self.path,self.f,True)
+        self.assertEqual(self.tick(T+1260),"attention")
+        self.assertEqual(self.f.actions,[(h.LEAD,22.,21.5)])
+
+    def test_eve_latches_manual_even_while_the_other_head_is_unavailable(self):
+        self.start_eve()
+        self.eve_recorder_refresh(T+840)
+        valid = copy.deepcopy(self.r)
+        self.r[h.FOLLOWER]["context"]["user_id"] = "local-user"
+        self.r[h.LEAD]["state"] = "unavailable"
+        self.assertEqual(self.tick(T+900),"attention")
+        self.c = h.Coordinator(self.path,self.f,True)
+        self.r = valid
+        self.assertEqual(self.tick(T+1260),"attention")
+        self.assertEqual(self.f.actions,[(h.LEAD,22.,21.5)])
+
+    def test_eve_refuses_history_heat_mode_mismatch_even_with_matching_attributes(self):
+        self.start_eve()
+        history = self.eve_recorder_refresh(T+840)
+        for row in history[h.LEAD]:
+            row["state"] = "off"
+        self.assertEqual(self.tick(T+1260), "attention")
+        self.assertEqual(self.f.actions, [(h.LEAD,22.,21.5)])
+
+    def test_eve_can_restore_just_after_deadline_with_real_backend_window(self):
+        self.start_eve()
+        history = self.eve_recorder_refresh(T+840)
+        backend = h.Backend("synthetic-token")
+        with patch.object(backend,"_recorder_history",return_value=history) as read:
+            self.f.eve_history = backend.eve_history
+            self.assertEqual(self.tick(T+1263), "returning")
+            read.assert_called_once_with((h.LEAD,h.FOLLOWER),T+59,T+1263)
+            backend.eve_history(T+59,T+1563)
+            read.assert_called_once()
+        self.assertEqual(self.f.actions, [(h.LEAD,22.,21.5),(h.LEAD,21.5,21.5)])
+
+    def test_eve_refuses_recorder_missing_latest_update(self):
+        self.start_eve()
+        history = self.eve_recorder_refresh(T+840)
+        history[h.FOLLOWER].pop()
+        self.assertEqual(self.tick(T+1260), "attention")
+        self.assertEqual(self.f.actions, [(h.LEAD,22.,21.5)])
+
+    def test_eve_preserves_manual_change_while_reading_recorder(self):
+        self.start_eve()
+        now = T+900
+        self.eve_recorder_refresh(T+840)
+        self.r[h.EVE]["attributes"]["current_temperature"] = 21.5
+        advance(self.r,now)
+        changed = copy.deepcopy(self.r)
+        changed[h.LEAD]["attributes"]["temperature"] = 23
+        reads = iter((self.r,changed))
+        session = self.c.step(self.r,{},now,lambda:next(reads))["session"]
+        self.assertEqual(session["reason"],"consignes_des_tetes_eve_divergentes")
+        self.assertEqual(self.f.actions, [(h.LEAD,22.,21.5)])
+
     def test_eve_does_not_confirm_or_repeat_a_return_with_one_unattributed_head(self):
         self.start_eve()
         put(self.r, h.HOUSE_STATE, "asleep", T+180)
