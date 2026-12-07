@@ -1984,7 +1984,14 @@ def main():
     house.seed(DATA,time.time())
     report_opener=_safe_opener()
     def read_house_snapshot():
-        raw=read_states()
+        try:
+            raw=read_states()
+        except Exception:
+            failed_at=time.time()
+            active.flow_tracker.interrupt(failed_at)
+            house.circuit_history.clear()
+            house.observe_wilo_recovery({},failed_at)
+            raise
         if house.enabled and not stopping.is_set():
             refresh_room_reports(raw,time.time(),os.environ["SUPERVISOR_TOKEN"],report_opener,
                                  quarantined=house.unresolved_incidents())
@@ -2010,7 +2017,7 @@ def main():
             threading.Thread(target=watch_pilot,daemon=True,name="supervised-pilot").start()
     def active_read():
         raw=read_states();return raw,clean(raw,time.time())
-    active=ActiveController(DATA/"active_control.json",ActiveBackend(os.environ.get("SUPERVISOR_TOKEN",""),active_read),enabled=options.get("active_circuit_c_enabled") is True and not house_exclusive)
+    active=ActiveController(DATA/"active_control.json",ActiveBackend(os.environ.get("SUPERVISOR_TOKEN",""),active_read),enabled=options.get("active_circuit_c_enabled") is True and not house_exclusive,clock=time.time)
     # Do not run two independent command authorities simultaneously.
     if active.enabled and options.get("supervised_pilot_enabled") is True:
         active.enabled=False
@@ -2098,8 +2105,9 @@ def main():
             if not rows:
                 raise ValueError("no usable entity records")
             forecast_cache.inject(rows,now)
+            raw_rows={r["entity_id"]:r for r in raw if r.get("entity_id")}
             try:
-                house_view=house.step({r["entity_id"]:r for r in raw},rows,time.time(),
+                house_view=house.step(raw_rows,rows,time.time(),
                                      lambda:({r["entity_id"]:r for r in read_house_snapshot()} if not stopping.is_set() else {}),
                                      cycles=hydraulic_tracker.cycles)
                 update_status(house_control=house_view,autonomous_control=house.enabled or active.enabled,
@@ -2317,7 +2325,7 @@ def main():
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
                               "predictions":solar_preds,"error":solar_error,"control":False})
             try:
-                active_view=active.step(rows,now) if not stopping.is_set() else active.view()
+                active_view=active.step(rows,now,raw_rows=raw_rows) if not stopping.is_set() else active.view()
                 update_status(active_circuit_c=active_view)
             except Exception as exc:
                 LOG.warning("Controle circuit C: %s",type(exc).__name__)

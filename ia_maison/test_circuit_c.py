@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import circuit_c
 import house_control as h
-from test_house_control import T, advance, cold, iso, put, snapshot
+from test_house_control import T, advance, cold, iso, put, put_flow_proof, snapshot
 
 SCHEDULE = "schedule.diematic_c"
 TOPIC = "heating/boiler/zoneC/verified/set"
@@ -98,6 +98,7 @@ class CircuitFixture:
         now = self.origin+minute*60
         self.last_tick = now
         advance(self.rows,now)
+        self.deliver_flow(now)
         self.rows[h.WILO+"compteur_vie_module"]["state"] = str(22000+minute)
         if self.auto_probe:
             self.rows[h.SALON_PROBE]["state"] = str(self.rows[h.SALON]["attributes"]["current_temperature"])
@@ -111,6 +112,11 @@ class CircuitFixture:
                 "fuel_l_observed":self.fuel_per_hour*cycle_s/3600,"duration_s":cycle_s,
             })
         return self.house.step(self.rows,{},now,cycles=self.cycles)
+
+    def deliver_flow(self, acquired_at, *, reported_at=None):
+        # A simulated acquisition each second gives older packets their original sequence.
+        sequence = 1 + int(acquired_at - self.origin)
+        put_flow_proof(self.rows, acquired_at, sequence, reported_at=reported_at)
 
     def start_trial(self):
         for minute in range(46):

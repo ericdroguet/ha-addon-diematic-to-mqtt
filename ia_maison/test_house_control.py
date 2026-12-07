@@ -13,10 +13,18 @@ import house_control as h
 
 T=dt.datetime(2026,12,3,12,tzinfo=h.PARIS).timestamp()
 F=dt.timezone.utc
+FLOW_SESSION = "aaaaaaaa000040008000000000000001"
 def iso(t):return dt.datetime.fromtimestamp(t,F).isoformat()
 def put(rows,e,state,t=T,context=None,**attrs):
     rows[e]={"entity_id":e,"state":str(state),"attributes":attrs,"last_reported":iso(t),
              "last_updated":iso(t),"context":{"id":context or "initial-"+e}}
+
+def put_flow_proof(rows, acquired_at, sequence, *, session=FLOW_SESSION, value=2.4, reported_at=None):
+    """Deliver one synthetic producer payload; leave the numeric HA sensor and heartbeat alone."""
+    payload = {"value": value, "acquired_at": iso(acquired_at).replace("+00:00", "Z"),
+               "session": session, "sequence": sequence}
+    put(rows, h.FLOW_PROOF, json.dumps(payload), acquired_at if reported_at is None else reported_at)
+
 def snapshot(t=T):
     out={}
     for e,s in [(h.HOUSE_MODE,"schedule"),(h.HOUSE_STATE,"at_home"),("select.zone_c_mode","AUTO"),(h.DAY,23.)]:put(out,e,s,t)
@@ -268,6 +276,8 @@ class CoordinatorTest(unittest.TestCase):
         self.c=h.Coordinator(self.path,self.f,True);self.r=snapshot();cold(self.r,"climate.cuisine_2")
     def tick(self,t,update=True):
         advance(self.r,t,update)
+        if h.FLOW_PROOF in self.r:
+            put_flow_proof(self.r, t, 1 + int(t-T))
         return self.c.step(self.r,{},t)["session"]["phase"]
     def start(self):
         self.assertEqual(self.tick(T),"idle")
@@ -276,6 +286,7 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(self.tick(T+120),"active")
     def collective_deficit(self):
         self.r=snapshot()
+        put_flow_proof(self.r, T, 1)
         for eid in h.DANFOSS:self.r[eid]["attributes"]["current_temperature"]=21.5
         rooms=("climate.cuisine_2","climate.salon_tv","climate.sejour",h.EVE)
         eve(self.r,temp=20.3)
@@ -703,6 +714,7 @@ class CoordinatorTest(unittest.TestCase):
         self.assertFalse(h.legacy_journals_clear(base))
     def begin_reduction(self):
         self.r=snapshot()
+        put_flow_proof(self.r, T, 1)
         self.c.decision.history.extend(
             (T-offset,{e:(21.8,21.5) for e in h.DANFOSS}) for offset in (480,360,240,120))
         weather=patch.object(h,"environment",return_value={

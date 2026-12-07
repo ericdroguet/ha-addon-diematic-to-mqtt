@@ -1,7 +1,11 @@
 """Deferred energy decisions using the real coordinator and a simulated bridge."""
+from copy import deepcopy
+from functools import partial
 import unittest
+from unittest.mock import Mock, patch
 
 import circuit_c
+import house_control as h
 from test_circuit_c import CircuitFixture, SCHEDULE, iso
 
 
@@ -37,6 +41,54 @@ class DeferredEnergyTest(CircuitFixture, unittest.TestCase):
         self.assertEqual(len(self.actions), 2)
         self.assertEqual(self.house.data["circuit_c"]["day"]["failures"][0]["reason"],
                          "energie_defavorable_differee")
+
+    def record_adverse_verdict(self):
+        self.retain_without_after_cycles()
+        self.fuel_per_hour = 1.8
+        for minute in range(226, 251):
+            self.tick(minute)
+        self.assertTrue(self.result()["delayed_reversal"])
+        self.assertEqual(self.result()["energy"], "defavorable")
+        self.assertEqual([cmd["target"] for cmd in self.actions], [225])
+
+    def test_delayed_owned_return_and_confirmation_survive_missing_acquisition_proof(self):
+        self.record_adverse_verdict()
+        self.rows.pop(h.FLOW_PROOF)
+        with patch.object(self, "deliver_flow", return_value=None):
+            self.tick(251)
+            self.assertEqual(self.house.data["phase"], "returning")
+            self.assertEqual(self.actions[-1]["owner"], self.actions[0]["id"])
+            self.apply_command()
+            self.tick(252)
+        self.assertEqual([cmd["target"] for cmd in self.actions], [225, 230])
+        self.assertEqual(self.house.data["reason"], "repli_circuit_confirme")
+
+    def test_delayed_return_final_read_without_proof_preserves_manual_choice(self):
+        self.record_adverse_verdict()
+
+        def reread():
+            latest = deepcopy(self.rows)
+            latest.pop(h.FLOW_PROOF)
+            latest[h.PROOF]["attributes"]["zone_c_owners"] = {}
+            return latest
+
+        final_read = Mock(side_effect=reread)
+        with patch.object(self.house, "step", partial(self.house.step, reread=final_read)):
+            self.tick(251)
+        final_read.assert_called_once_with()
+        self.assertEqual([cmd["target"] for cmd in self.actions], [225])
+
+    def test_delayed_return_still_requires_numeric_flow_and_ecs_clear(self):
+        self.record_adverse_verdict()
+        self.rows.pop(h.FLOW_PROOF)
+        with patch.object(self, "deliver_flow", return_value=None):
+            self.rows[h.FLOW]["state"] = "0"
+            self.tick(251)
+            self.assertEqual(len(self.actions), 1)
+            self.rows[h.FLOW]["state"] = "2.4"
+            self.proof["hot_water_pump"] = "on"
+            self.tick(252)
+            self.assertEqual(len(self.actions), 1)
 
     def test_external_change_between_verdict_and_correction_is_preserved(self):
         self.retain_without_after_cycles()

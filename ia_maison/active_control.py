@@ -5,6 +5,8 @@ import collections, datetime, gzip, json, math, os, time
 from pathlib import Path
 from urllib import request
 from zoneinfo import ZoneInfo
+from circuit_c import MIN_FLOW
+from wilo_flow_proof import FLOW, FlowProofTracker
 from supervised_transport import SupervisedTransport, _safe_opener
 
 DAY='number.zone_c_temp_day'
@@ -79,7 +81,7 @@ class Backend:
     def snapshot(self):
         raw,rows=self.read();by={r['entity_id']:r for r in raw};r=by.get(DAY,{})
         return {'target':num(r.get('state')),'rev':r.get('last_changed'),
-                'mode':by.get(MODE,{}).get('state'),'rows':rows}
+                'mode':by.get(MODE,{}).get('state'),'rows':rows,'raw_rows':by}
     def clear(self):return self.guard.old_regulator_stopped()
     def write(self,target):
         if target not in (BASE,LOW):raise ValueError('target outside whitelist')
@@ -91,8 +93,11 @@ class Backend:
         # HTTP acknowledgement alone never counts as confirmed.
 
 class Controller:
-    def __init__(self,path,backend,enabled=False):
+    def __init__(self,path,backend,enabled=False,clock=None):
         self.path=Path(path);self.backend=backend;self.enabled=enabled is True
+        self.flow_tracker=FlowProofTracker()
+        self.flow_started=False
+        self.clock=clock
         self.history=collections.deque(maxlen=150);self.last=None;self.error=None;self.last_result={}
         try:
             self.state=json.loads(self.path.read_text())
@@ -126,17 +131,44 @@ class Controller:
                 tail.append((stamp,point))
             self.history.extend(tail);self.last=max(points)
     def view(self):return {'enabled':self.enabled,'state':self.state,'decision':self.last_result,'error':self.error,'scope':DAY,'wilo_write':False,'ecs_write':False,'room_write':False}
-    def step(self,rows,now):
-        if self.last is not None and (now<=self.last or now-self.last>150):self.history.clear()
+    def flow_ready(self,rows,raw_rows,now,*,qualify):
+        # Qualify acquisitions only on the ordinary observation loop. Cached
+        # service prechecks may veto a step, never manufacture its recovery.
+        reading = num(raw_rows.get(FLOW,{}).get('state'))
+        interrupted = (reading is None or reading<MIN_FLOW
+                       or current(rows,'sensor.diematic_read_confirmation',120).get('proof_status')!='live'
+                       or current(rows,'binary_sensor.zone_c_pump',120).get('s')!='on'
+                       or current(rows,'binary_sensor.hot_water_pump',120).get('s')!='off')
+        acquisition = self.flow_tracker.observe(raw_rows,now,interrupted=interrupted,qualify=qualify)
+        return acquisition is not None and acquisition.value>=MIN_FLOW
+
+    def step(self,rows,now,*,raw_rows=None):
+        gap = self.last is not None and (now<=self.last or now-self.last>150)
+        if gap:self.history.clear()
         self.last=now;self.history.append((now,metrics(rows)))
         d=decision(rows,list(self.history),now);self.last_result=d
         if not self.enabled:return self.view()
-        try:self._step(d,now)
+        try:
+            if self.state['phase']!='idle':
+                # Confirm or restore an existing command independently of the
+                # producer, then acquire fresh evidence before any next trial.
+                self.flow_started=False
+                self._step(d,now,False)
+                return self.view()
+            observed_at=self.clock() if self.clock else now
+            if not self.flow_started or gap:
+                # Archives and retained MQTT state cannot establish that the
+                # circuit recovered since a restart or missed observation.
+                self.flow_tracker.interrupt(observed_at)
+                self.flow_started=True
+            ready=self.flow_ready(rows,raw_rows or {},observed_at,qualify=True)
+            self._step(d,now,ready)
         except Exception as e:
+            self.flow_tracker.interrupt(self.clock() if self.clock else now)
             self.error=type(e).__name__
             # A pending record is written before every POST. Never replay it blindly.
         return self.view()
-    def _step(self,d,now):
+    def _step(self,d,now,flow_ready):
         phase=self.state['phase']
         if phase=='blocked':return
         s=self.backend.snapshot();target=s['target'];rev=s['rev']
@@ -148,6 +180,10 @@ class Controller:
             return
         if phase=='active' and (target!=LOW or rev!=self.state.get('owned_rev')):
             self.persist(phase='blocked',reason='intervention_externe_ne_pas_ecraser');return
+        read_at=self.clock() if self.clock else now
+        if phase=='idle':
+            snapshot_ready=self.flow_ready(s['rows'],s.get('raw_rows',{}),read_at,qualify=False)
+            flow_ready=flow_ready and snapshot_ready
         if not self.backend.clear():self.last_result['blocked']='ancien_regulateur_non_confirme_arrete';return
         if s['mode']!='AUTO' or not rev:self.last_result['blocked']='mode_circuit_non_confirme';return
         if phase=='active':
@@ -156,14 +192,21 @@ class Controller:
         else:
             if target!=BASE:self.last_result['blocked']='consigne_manuelle_preservee';return
             if now-self.state.get('last_attempt',0)<DWELL or d['target']!=LOW:return
+            if not flow_ready:
+                self.last_result['blocked']='debit_c_non_confirme'
+                return
             # Re-evaluate the freshly read snapshot before reducing heat.
-            if decision(s['rows'],list(self.history),now)['target']!=LOW:return
+            if decision(s['rows'],list(self.history),read_at)['target']!=LOW:return
             wanted=LOW
         # Two independent cached reads; never write over a user change.
         verify=self.backend.snapshot()
         if (verify['target'],verify['rev'],verify['mode'])!=(target,rev,'AUTO'):return
         if wanted==LOW and decision(verify['rows'],list(self.history),now)['target']!=LOW:return
         if not self.backend.clear():return
+        if wanted==LOW and not self.flow_ready(verify['rows'],verify.get('raw_rows',{}),
+                                               self.clock() if self.clock else now,qualify=False):
+            self.last_result['blocked']='debit_c_non_confirme'
+            return
         self.persist(phase='pending',wanted=wanted,before_rev=rev,last_attempt=now,
                      deadline=now+MAX_TRIAL if wanted==LOW else self.state.get('deadline'),reason=d['reason'],dispatch_ack=False)
         self.backend.write(wanted)

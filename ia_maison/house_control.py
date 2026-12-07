@@ -24,6 +24,7 @@ from websockets.sync.client import connect
 from hydraulic import fuel_delta
 from supervised_transport import SupervisedTransport, _safe_opener
 import circuit_c
+from wilo_flow_proof import FLOW, FLOW_PROOF, FlowProofTracker, read_proof
 
 PARIS = ZoneInfo("Europe/Paris")
 DAYS = ("monday","tuesday","wednesday","thursday","friday","saturday","sunday")
@@ -45,7 +46,6 @@ CIRCUIT_SETTINGS = frozenset((DAY, NIGHT))
 HOUSE_MODE, HOUSE_STATE = "select.meylan_house_mode","sensor.meylan_house_state"
 PROOF = "sensor.diematic_read_confirmation"
 DEPART = "sensor.zone_c_departure_temp"
-FLOW = "sensor.wilo_circuit_c_debit_estime"
 WILO = "sensor.wilo_circuit_c_"
 FUEL_TOTAL = "sensor.fioul_suivi_fin_total"
 ROOT = "http://supervisor/core/api"
@@ -94,6 +94,8 @@ def ctx(row):
 
 def fresh(rows,eid,now,age=MAX_REPORT):
     row=rows.get(eid,{})
+    if not isinstance(row,dict):
+        return {}
     t=stamp(row.get("last_reported") or row.get("last_updated"))
     return row if t is not None and -5 <= now-t <= age and row.get("state") not in (None,"unknown","unavailable") else {}
 
@@ -264,7 +266,11 @@ def salon_boost_blocker(zone, probe, earlier):
 
 
 def wilo_data(rows,now):
-    flow=n(fresh(rows,FLOW,now,120).get("state"))
+    acquisition = read_proof(rows,now)
+    # A constant scalar can retain an old HA update time. An FC4 acquisition
+    # confirms its value independently. Keep the existing scalar-only status
+    # for diagnostics and pre-existing return guards.
+    flow = acquisition.value if acquisition else n(fresh(rows,FLOW,now,120).get("state"))
     # HA MQTT may suppress repeated unchanged diagnostics. The changing life
     # counter and flow are independently required; stale static diagnostics
     # must still be available and are explicitly marked as last known.
@@ -278,7 +284,7 @@ def wilo_data(rows,now):
     ret=n(fresh(rows,"sensor.shellyplusuni_c88a7beb1558_temperature",now,180).get("state"))
     delta=None if None in (supply,ret) else supply-ret
     valid = None not in (flow,mode,cons,life,delta) and fault==errors==0 and 0<=flow<=9.5 and -20<=delta<=35
-    return {"flow":flow,"watts":watt,"mode":mode,"setpoint":cons,"life":life,"delta":delta,
+    return {"flow":flow,"watts":watt,"mode":mode,"setpoint":cons,"life":life,"delta":delta,"fault":fault,
             "kw":round(1.163*flow*delta,2) if valid else None,"valid":valid,
             "static_diagnostics":"derniers_etats_disponibles_avec_heartbeat" if valid else "non_confirmes"}
 
@@ -293,6 +299,7 @@ def plumbing(rows,now):
     ts,p=modbus_proof(rows,now)
     if ts is None:return None,"lecture_diematic_non_confirmee"
     if p.get("hot_water_pump")!="off":return None,"priorite_ecs_ou_etat_inconnu"
+    if p.get("zone_c_pump")=="off":return None,"circulation_c_arretee_par_diematic"
     if p.get("zone_c_pump")!="on":return None,"circulation_non_confirmee"
     supply=n(p.get("zone_c_departure_temp"));outside=n(p.get("ext_temp"))
     if supply is None or not 25<=supply<72:return None,"depart_hors_plage_essai"
@@ -368,8 +375,12 @@ def circuit_observation(rows, report, config, now):
         or not 50<=water["circuit_limit"]<=95 or not 50<=water["boiler_limit"]<=95):
         return None, "consignes_eau_ou_limites_non_confirmees"
     hydraulic = report["hydraulic"]
-    if not hydraulic["valid"] or hydraulic["flow"]<circuit_c.MIN_FLOW:
+    if (hydraulic.get("fault") or 0)>0:
+        return None, "defaut_wilo_signale"
+    if not hydraulic["valid"]:
         return None, "distribution_circuit_c_non_confirmee"
+    if hydraulic["flow"]<circuit_c.MIN_FLOW:
+        return None, "debit_wilo_insuffisant"
     sun = sunlight(report["weather"])
     if sun=="inconnu":
         return None, "ensoleillement_non_confirme"
@@ -379,7 +390,11 @@ def circuit_observation(rows, report, config, now):
             "pump_settings":(hydraulic["mode"],hydraulic["setpoint"])}, "ok"
 
 
-def circuit_rooms(rows, now, probe):
+def circuit_eve_present(rows):
+    return any(eid in rows for eid in (EVE,LEAD,FOLLOWER,EVE_PLAN,EVE_AUTOMATION))
+
+
+def circuit_rooms(rows, now, probe, *, expect_eve=False):
     rooms, missing = {}, []
     local_day = DAYS[dt.datetime.fromtimestamp(now,PARIS).weekday()]
     for eid, mode in DANFOSS.items():
@@ -396,17 +411,22 @@ def circuit_rooms(rows, now, probe):
             continue
         vote = eid != SALON
         reported = stamp(row.get("last_reported") or row.get("last_updated"))
+        reports = {eid: reported}
+        thermal_gaps = {eid:round(goal-temp,2)}
         if eid == SALON:
             vote = probe.get("representative", False) and probe.get("agrees", False)
             if vote:
                 # The warmer reading cannot grant extra margin to circuit C.
                 temp = min(temp, probe["temperature"])
+                reports[SALON_PROBE] = probe["reported"]
+                thermal_gaps[SALON_PROBE] = round(goal-probe["temperature"],2)
                 reported = min(reported, probe["reported"])
             else:
                 missing.append(eid)
         rooms[eid] = {"target":goal,"gap":round(goal-temp,2),"vote":vote,
-                      "action":attrs.get("hvac_action"),"reported":reported}
-    if any(eid in rows for eid in (EVE,LEAD,FOLLOWER)):
+                      "action":attrs.get("hvac_action"),"reported":reported,"reports":reports,
+                      "thermal_gaps":thermal_gaps}
+    if expect_eve or circuit_eve_present(rows):
         group, lead, follower = (fresh(rows,eid,now,ROOM_REPORT_AGE) for eid in (EVE,LEAD,FOLLOWER))
         target, temp = setpoint(group,EVE), n(a(group).get("current_temperature"))
         schedule = rows.get(EVE_PLAN,{})
@@ -420,7 +440,10 @@ def circuit_rooms(rows, now, probe):
             and (schedule["state"]=="on" or target==n(state(rows,EVE_COMFORT)))):
             rooms[EVE] = {"target":target,"gap":round(target-temp,2),"vote":True,
                           "action":a(group).get("hvac_action"),
-                          "reported":stamp(group.get("last_reported") or group.get("last_updated"))}
+                          "reported":stamp(group.get("last_reported") or group.get("last_updated")),
+                          "thermal_gaps":{EVE:round(target-temp,2)},
+                          "reports":{eid:stamp(row.get("last_reported") or row.get("last_updated"))
+                                     for eid,row in ((EVE,group),(LEAD,lead),(FOLLOWER,follower))}}
         else:
             missing.append(EVE)
     return rooms, missing
@@ -1139,6 +1162,13 @@ def validated_record(s):
     for key in ("cooldown","learning"):
         if key in s and not isinstance(s[key],dict):
             return False
+    if any(key in s and type(s[key]) is not bool
+           for key in ("wilo_recovery_pending","circuit_eve_expected")):
+        return False
+    for key in ("wilo_interrupted_at","wilo_flow_interrupted_at"):
+        floor = s.get(key)
+        if floor is not None and (type(floor) not in (float,int) or n(floor) is None or floor < 0):
+            return False
     if any(n(t) is None for t in s.get("cooldown",{}).values()):
         return False
     if any(not isinstance(result,dict) or n(result.get("at")) is None
@@ -1344,6 +1374,8 @@ class Coordinator:
         self.live_dispatch=None
         self.wilo_life=None
         self.wilo_advanced_at=None
+        self.wilo_life_changed_at=None
+        self.wilo_recovery_sample=None
         self.isolation_reports={}
         self.adaptive_c = adaptive_c
         self.stop_c = stop_c is True
@@ -1357,6 +1389,12 @@ class Coordinator:
             if not validated_record(self.data):raise ValueError()
         except FileNotFoundError:self.data={"schema":1,"phase":"idle","cooldown":{},"events":[]}
         except Exception:self.data={"schema":1,"phase":"attention","reason":"journal_illisible_preserve"}
+        self.wilo_hydraulic_pending=self.data.get("wilo_recovery_pending") is True
+        self.wilo_interrupted_at=self.data.get("wilo_interrupted_at")
+        self.wilo_pending_at_restart=self.wilo_hydraulic_pending
+        self.flow_tracker = FlowProofTracker(self.data.get("wilo_flow_interrupted_at"))
+        self.flow_pending_at_restart = self.flow_tracker.interrupted_at is not None
+        self.flow_ready = None
         if self.data.get("salon_probe_diverged") is True:
             self.decision.probe = {"diverged":True}
     def seed(self,root,now):self.decision.seed(root,now)
@@ -1504,6 +1542,8 @@ class Coordinator:
                                    legacy_c=(self.adaptive_c is None and not self.stop_c
                                              and not self.data.get("circuit_c")
                                              and not self.data.get("circuit_operator")))
+        if ((report.get("order") or {}).get("eid") in CIRCUIT_SETTINGS and self.flow_ready is None):
+            report.update(order=None, duty="aucune", reason="preuve_debit_wilo_non_confirmee")
         if self.adaptive_c and not self.stop_c:
             self.plan_circuit(rows,report,now,record)
         if self.stop_c:
@@ -1514,25 +1554,105 @@ class Coordinator:
             report["adaptive_circuit"] = {"reason":"configuration_circuit_c_adaptatif_invalide"}
         return report
 
+    @property
+    def wilo_recovery_pending(self):
+        return self.wilo_hydraulic_pending or self.flow_tracker.interrupted_at is not None
+
+    def set_wilo_recovery(self, interrupted_at):
+        pending = interrupted_at is not None
+        self.wilo_hydraulic_pending = pending
+        self.wilo_interrupted_at = interrupted_at
+        # Persist entry and exit, even in observation mode. A sustained outage
+        # advances the in-memory cutoff without an fsync on every poll.
+        if (self.data.get("reason") != "journal_illisible_preserve"
+            and (pending != self.data.get("wilo_recovery_pending",False)
+                 or pending and self.data.get("wilo_interrupted_at") is None)):
+            self.store(wilo_recovery_pending=pending, wilo_interrupted_at=interrupted_at)
+
+    def observe_wilo_counter(self, life, reported_at, now):
+        # A fresh HA report of an unchanged counter does not restart its clock.
+        stalled = self.wilo_life_changed_at is not None and now-self.wilo_life_changed_at > 240
+        reset = life is not None and self.wilo_life is not None and life < self.wilo_life
+        if life is None or self.wilo_life is None or reset:
+            self.wilo_advanced_at = None
+            self.wilo_life_changed_at = reported_at
+        elif life > self.wilo_life:
+            self.wilo_life_changed_at = reported_at
+            self.wilo_advanced_at = reported_at
+        self.wilo_life = life
+        return reset or stalled
+
+    def rooms_for_circuit(self, rows, now, probe):
+        return circuit_rooms(rows,now,probe,expect_eve=self.data.get("circuit_eve_expected") is True)
+
+    def observe_wilo_recovery(self, rows, now, *, qualify=True):
+        """Requalify circulation via two distinct readings after an observed gap."""
+        if self.wilo_pending_at_restart:
+            # The disk marker is the first interruption (or just a boolean in
+            # older journals). Later stop observations could have been in RAM.
+            self.set_wilo_recovery(max(now,self.wilo_interrupted_at or now))
+            self.wilo_pending_at_restart = False
+        if self.flow_pending_at_restart or self.wilo_hydraulic_pending and self.flow_tracker.interrupted_at is None:
+            self.flow_tracker.interrupt(max(now,self.wilo_interrupted_at or now))
+            self.flow_pending_at_restart = False
+        proof_at, proof = modbus_proof(rows,now)
+        hyd=wilo_data(rows,now)
+        life=hyd["life"]
+        life_row = fresh(rows,WILO+"compteur_vie_module",now,240)
+        life_at = stamp(life_row.get("last_reported") or life_row.get("last_updated"))
+        flow_row = fresh(rows,FLOW,now,120)
+        raw_proof = read_proof(rows,now)
+        flow_at = (raw_proof.acquired_at if raw_proof else
+                   stamp(flow_row.get("last_reported") or flow_row.get("last_updated")))
+        counter_interrupted = self.observe_wilo_counter(life,life_at,now)
+        interrupted = (not proof or proof.get("hot_water_pump")!="off" or proof.get("zone_c_pump")!="on"
+                       or not hyd["valid"] or hyd["flow"]<circuit_c.MIN_FLOW or counter_interrupted
+                       or a(life_row).get("restored") or a(flow_row).get("restored"))
+        self.flow_ready = self.flow_tracker.observe(rows,now,interrupted=interrupted,qualify=qualify,
+                                                    timestamps=(proof_at,life_at),evidence=(life,))
+        cutoff = self.flow_tracker.interrupted_at
+        if ((cutoff is None) != (self.data.get("wilo_flow_interrupted_at") is None)
+            and self.data.get("reason")!="journal_illisible_preserve"):
+            self.store(wilo_flow_interrupted_at=cutoff)
+        if interrupted:
+            self.set_wilo_recovery(max(now, proof_at or now, self.wilo_interrupted_at or now))
+            self.wilo_recovery_sample = None
+            return
+        if not self.wilo_hydraulic_pending or not qualify:
+            return
+        if min(proof_at,life_at,flow_at) <= self.wilo_interrupted_at:
+            return
+        sample = (proof_at, life, life_at, flow_at)
+        prior = self.wilo_recovery_sample
+        if prior is None or proof_at-prior[0] > 150:
+            self.wilo_recovery_sample = sample
+        elif all(value > earlier for value, earlier in zip(sample,prior)):
+            self.set_wilo_recovery(None)
+            self.wilo_recovery_sample = None
+
     def plan_circuit(self, rows, report, now, record):
         config = self.adaptive_c
         water, reason = circuit_observation(rows,report,config,now)
         report["adaptive_circuit"] = {"reason":reason}
         status = report["adaptive_circuit"]
-        if water is None:
+        if water is None or self.wilo_hydraulic_pending:
+            if water is not None:
+                status["reason"]="reprise_wilo_en_attente"
             if record:
                 self.circuit_history.clear()
             return
         regime, current, eid = water["regime"], water["current"], water["eid"]
         saved = self.data.get("circuit_c",{}).get(regime,{})
         fallback = config.fallback(regime)
-        rooms, missing = circuit_rooms(rows,now,report["salon_probe"])
+        rooms, missing = self.rooms_for_circuit(rows,now,report["salon_probe"])
         goals = {room:v["target"] for room,v in rooms.items()}
         context = circuit_c.context(water,goals,config)
         key = (current,water["owner"],water["bridge"]["gate"],
                {k:v for k,v in context.items() if k != "outside"},tuple(missing))
         history = self.circuit_history
-        if record:
+        if record and self.flow_ready is None:
+            history.clear()
+        elif record:
             if history and (key!=history[-1][1] or not 0<now-history[-1][0]<=self.decision.max_gap
                             or abs(water["outside"]-history[0][2])>2):
                 history.clear()
@@ -1590,6 +1710,9 @@ class Coordinator:
                                  "context":context,"fallback":fallback,"goals":goals,"votes":[],
                                  "end":min(water["end"]-self.return_lead,now+circuit_c.MAX_TRIAL_SECONDS)})
             return
+        if self.flow_ready is None:
+            status["reason"] = "preuve_debit_wilo_non_confirmee"
+            return
         if not history or key!=history[-1][1]:
             return
         start = max(history[0][0],self.data.get("last_completed",0))
@@ -1622,6 +1745,8 @@ class Coordinator:
         if current != fallback and any(gap > .30 for gap in gaps.values()):
             status["reason"] = "palier_a_reevaluer_deficit_ou_distribution"
         forecast = n(report["weather"].get("outside_30m"))
+        recent=[sample[3] for sample in history if start<=sample[0] and 0<=now-sample[0]<=15*60]
+        stable_lowering = circuit_c.stable_at_target(rooms,recent,now)
         if len(votes)>=3 and all(gap>=-.35 for gap in gaps.values()):
             if report["order"] is not None:
                 status["reason"] = "correction_locale_prioritaire_eau_disponible"
@@ -1645,10 +1770,12 @@ class Coordinator:
               and not (current != fallback and validated is None
                        and (saved.get("validated") or {}).get("energy") == "provisoire"
                        and circuit_c.comparable(saved["validated"].get("context"),context))
-              and all(
+              and circuit_c.independent_room_reports(rooms,recent,now)
+              and (all(
             gap<=-.2 and room in earlier and earlier[room]["reported"] < rooms[room]["reported"]
             and earlier[room]["gap"]-gap>=-.20 for room,gap in gaps.items()
-        ) and ((forecast is not None and forecast>=water["outside"]-.5)
+        ) or (stable_lowering and (current == fallback or validated is not None)))
+              and ((forecast is not None and forecast>=water["outside"]-.5)
                or water["regime"]=="night" and abs(water["outside"]-history[0][2])<=.5)):
             goal = current-.5
         if goal is None or goal<current and report["order"] is not None:
@@ -1659,12 +1786,15 @@ class Coordinator:
                for failure in saved.get("failures", [])):
             status["reason"] = "palier_refuse_dans_un_contexte_comparable"
             return
-        status["reason"] = "marge_confort" if goal<current else "deficit_collectif_confirme"
+        low_margin = goal<current and any(gap>-.2 for gap in gaps.values())
+        status["reason"] = ("confort_stable_a_la_cible" if low_margin else
+                            "marge_confort" if goal<current else "deficit_collectif_confirme")
         report.update(duty="Circuit C",reason=status["reason"],
                       order={"adaptive_c":True,"zone":eid,"eid":eid,"before":current,"want":goal,
                              "regime":regime,"owner":water["owner"],"topic":water["topic"],
                              "gate":water["bridge"]["gate"],"context":context,
                              "fallback":fallback,"goals":goals,"gaps":gaps,"votes":votes,"goal":None,
+                             "stable_at_target":low_margin,
                              "reference_start":start,"water_before":median(target for target,_ in water_samples),
                              "supply_before":median(supply for _,supply in water_samples),
                              "outside_before":water["outside"],
@@ -1694,7 +1824,7 @@ class Coordinator:
         proof_at, proof = modbus_proof(rows,now)
         config = self.adaptive_c
         water = circuit_observation(rows,self.last,config,now)[0] if config else None
-        rooms, _ = circuit_rooms(rows,now,self.last["salon_probe"])
+        rooms, _ = self.rooms_for_circuit(rows,now,self.last["salon_probe"])
         actual = n((proof or {}).get("zone_c_"+regime))
         owner = ((proof or {}).get("zone_c_owners") or {}).get(regime)
         target = order["before"] if phase=="returning" else order["want"]
@@ -1709,6 +1839,7 @@ class Coordinator:
                 else:
                     self.mark(now,"palier_circuit_confirme_modbus",phase="active")
                     if (self.live_dispatch==sent and now-sent<=self.confirm_timeout and water
+                        and not self.wilo_recovery_pending and self.flow_ready is not None
                         and water["regime"]==regime
                         and abs(water["outside"]-order["outside_before"])<=2 and water["sun"]==order["sun_before"]
                         and list(water["pump_settings"])==order["wilo_before"]
@@ -1718,7 +1849,8 @@ class Coordinator:
                                                              order["outside_before"])
                         # The pre-command water target must survive confirmation latency.
                         self.circuit_trial = circuit_c.Trial(now,order,
-                            {**water,"target":order["water_before"],"supply":order["supply_before"]},rooms,baseline)
+                            {**water,"target":order["water_before"],"supply":order["supply_before"]},rooms,baseline,
+                            command_at=sent)
             elif now-sent>self.confirm_timeout:
                 self.mark(now,"commande_circuit_non_confirmee_modbus",phase="attention")
             return
@@ -1726,6 +1858,7 @@ class Coordinator:
             self.mark(now,"consigne_externe_ou_preuve_circuit_perdue",phase="attention")
             return
         reason = "essai_circuit_interrompu" if (self.circuit_trial is None or water is None
+                  or self.wilo_recovery_pending or self.flow_ready is None
                   or self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240) else None
         at_deadline = now>=order["end"]-self.return_lead
         result = None
@@ -2134,8 +2267,8 @@ class Coordinator:
             self.end_circuit_comparison(saved,validated,now,"ancienne_comparaison_close")
             return
         water, _ = circuit_observation(rows,self.last,self.adaptive_c,now)
-        rooms, missing = circuit_rooms(rows,now,self.last["salon_probe"])
-        if (water is None or missing or water["owner"] != saved["owner"]
+        rooms, missing = self.rooms_for_circuit(rows,now,self.last["salon_probe"])
+        if (water is None or self.wilo_recovery_pending or missing or water["owner"] != saved["owner"]
             or water["bridge"]["gate"] != saved["gate"] or water["current"] != validated["value"]
             or not circuit_c.comparable(validated["context"],
                                         circuit_c.context(water,{eid:r["target"] for eid,r in rooms.items()},
@@ -2289,11 +2422,25 @@ class Coordinator:
             self.store(circuit_request=request)
         self.backend.write_circuit(topic,request)
 
+    def remember_eve(self, rows):
+        if (not self.data.get("circuit_eve_expected") and self.data.get("reason")!="journal_illisible_preserve"
+            and circuit_eve_present(rows)):
+            self.store(circuit_eve_expected=True)
+
     def step(self,rows,clean,now,reread=None,*,cycles=()):
+        def reread_rooms():
+            if reread is None:
+                return rows
+            latest = reread()
+            self.remember_eve(latest)
+            return latest
+
         self.circuit_cycles = cycles
-        self.last=self.plan(rows,clean,now)
         try:
             self.error=None
+            self.remember_eve(rows)
+            self.observe_wilo_recovery(rows,now)
+            self.last=self.plan(rows,clean,now)
             diverged = self.decision.probe.get("diverged",False)
             if diverged != self.data.get("salon_probe_diverged",False) and self.data.get("reason")!="journal_illisible_preserve":
                 self.store(salon_probe_diverged=diverged)
@@ -2306,13 +2453,7 @@ class Coordinator:
             elif self.proof is None:self.proof=proof
             elif proof>self.proof:self.resumed=True;self.proof=proof
             elif proof<self.proof:self.resumed=False;self.proof=proof
-            life=self.last["hydraulic"]["life"]
-            if life is None or self.wilo_life is None or life < self.wilo_life:
-                self.wilo_advanced_at=None
-            elif life > self.wilo_life:
-                self.wilo_advanced_at=now
-            self.wilo_life=life
-            self._step(rows,clean,now,reread or (lambda:rows))
+            self._step(rows,clean,now,reread_rooms)
         except Exception as e:
             self.error=type(e).__name__
         return self.reply()
@@ -2416,11 +2557,17 @@ class Coordinator:
         if not self.independent_local_allowed(fresh_rows,p["eid"],now):
             self.blocked("independance_essai_local_non_confirmee")
             return
+        if p["eid"] in CIRCUIT_SETTINGS:
+            self.observe_wilo_recovery(fresh_rows,now,qualify=False)
+            if self.wilo_recovery_pending or self.flow_ready is None:
+                self.circuit_history.clear()
         latest=self.plan(fresh_rows,clean,now,record=False)
         new=latest["order"]
         if p.get("adaptive_c"):
-            if new is None or any(new.get(key)!=p[key] for key in
-                                  ("eid","before","want","owner","topic","gate","goals","votes")):
+            latest_life = latest["hydraulic"]["life"]
+            if (latest_life is None or self.wilo_life is None or latest_life<self.wilo_life
+                or new is None or any(new.get(key)!=p.get(key) for key in
+                                  ("eid","before","want","owner","topic","gate","goals","votes","stable_at_target"))):
                 self.blocked("decision_circuit_modifiee_a_la_relecture")
                 return
             if bool(p.get("energy_return")) != bool(new.get("energy_return")):
