@@ -11,6 +11,7 @@ MAX_TRIAL_SECONDS = 3 * 3600
 ENERGY_WINDOW_SECONDS = 6 * 3600
 MIN_CYCLES = 3
 MIN_ROOMS = 5
+COMFORT_WINDOW = 15 * 60
 # Reserve 3 K per exploratory half-degree, plus 2 K of standing headroom.
 # The exploratory allowance exceeds the scenario estimate of 1.4 K per step.
 WATER_RESERVE = 2.
@@ -117,8 +118,71 @@ def upper_bound(config, water, current, previous):
     return upper
 
 
+def independent_room_reports(rooms, snapshots, now):
+    """Count reports for each source itself, not changes to an aggregate timestamp."""
+    if not rooms:
+        return False
+    for eid, room in rooms.items():
+        reports=room.get("reports",{})
+        if not room["vote"] or not reports:
+            return False
+        for source,current in reports.items():
+            previous = {sample.get(eid,{}).get("reports",{}).get(source) for sample in snapshots}
+            if (current is None or not 0<=now-current<=COMFORT_WINDOW
+                or not any(t is not None and now-COMFORT_WINDOW<=t<current for t in previous)):
+                return False
+    return True
+
+
+def stable_at_target(rooms, snapshots, now):
+    if not independent_room_reports(rooms,snapshots,now) or not snapshots:
+        return False
+    for eid,room in rooms.items():
+        gaps=[sample[eid]["gap"] for sample in snapshots if eid in sample]
+        if (not gaps or max(gaps)>0 or room["gap"]>0
+            or room["gap"]-min(gaps)>.100001):
+            return False
+    return True
+
+
+@dataclass
+class ComfortSource:
+    """Evidence from one reporting source during a downward trial."""
+    command_at: float
+    latest: float | None = None
+    previous: float | None = None
+    gap: float | None = None
+    deficit_since: float | None = None
+    coherent: bool = False
+
+    def observe(self, reported, gap, now, started):
+        if (reported is None or not self.command_at < reported <= now or
+            (self.latest is not None and (reported < self.latest or
+             (reported == self.latest and gap != self.gap)))):
+            self.coherent = False
+            self.deficit_since = None
+            return
+        if reported == self.latest:
+            return
+
+        # A conflicting or reordered report stays unresolved until the clock
+        # of this source advances beyond its last accepted observation.
+        if self.coherent:
+            self.previous = self.latest
+        if self.latest is None or reported - self.latest > COMFORT_WINDOW:
+            self.deficit_since = None
+        self.latest, self.gap, self.coherent = reported, gap, True
+        if gap is None or gap < .20 or reported < started:
+            self.deficit_since = None
+        elif self.deficit_since is None:
+            self.deficit_since = reported
+
+    def recent_pair(self, now):
+        return self.coherent and self.previous is not None and now - self.previous <= COMFORT_WINDOW
+
+
 class Trial:
-    def __init__(self, now, order, water, rooms, baseline_cycles):
+    def __init__(self, now, order, water, rooms, baseline_cycles, *, command_at):
         self.started = self.last = now
         self.order = order
         self.water = water
@@ -127,6 +191,15 @@ class Trial:
         self.room_deficits = dict.fromkeys(rooms, 0.)
         self.last_water_read = water["stamp"]
         self.water_samples = []
+        self.comfort_sources = {}
+        if order["want"] < order["before"]:
+            for eid, room in rooms.items():
+                if not room["vote"]:
+                    continue
+                sources = {entity: ComfortSource(command_at) for entity in room["reports"]}
+                for entity, source in sources.items():
+                    source.observe(room["reports"][entity], room["thermal_gaps"].get(entity), now, now)
+                self.comfort_sources[eid] = sources
 
     def observe(self, now, water, rooms, cycles, max_gap, *, at_deadline=False):
         order = self.order
@@ -138,10 +211,32 @@ class Trial:
             or {eid: room["target"] for eid, room in rooms.items()} != order["goals"]):
             return "contexte_modifie", None
         reduction = order["want"] < order["before"]
-        if (reduction and any(not room["vote"] for room in rooms.values())
-            or not reduction and any(not rooms[eid]["vote"] for eid in order["votes"])):
+        if reduction:
+            # Confirmation and observation must cover the same rooms and sources.
+            if rooms.keys() != self.comfort_sources.keys() or any(
+                not room["vote"] or room["reports"].keys() != self.comfort_sources[eid].keys()
+                for eid, room in rooms.items()
+            ):
+                return "mesure_confort_non_confirmee", None
+        elif any(not rooms[eid]["vote"] for eid in order["votes"]):
             return "mesure_confort_non_confirmee", None
         for eid, room in rooms.items():
+            if reduction:
+                sources = self.comfort_sources[eid]
+                for entity, source in sources.items():
+                    source.observe(room["reports"].get(entity), room["thermal_gaps"].get(entity),
+                                   now, self.started)
+                    if not source.coherent or source.gap is None:
+                        continue
+                    if source.gap > .30:
+                        if source.latest < self.started:
+                            return "deficit_present_avant_confirmation", None
+                        return "confort_degrade", None
+                    if (order.get("stable_at_target") is True and source.deficit_since is not None
+                        and source.latest - source.deficit_since >= 10 * 60):
+                        return "confort_degrade", None
+                if not all(source.coherent for source in sources.values()):
+                    continue
             if room["reported"] >= self.started:
                 self.reports[eid].add(room["reported"])
             self.room_deficits[eid] += max(0., room["gap"]) * (now-self.last) / 3600
@@ -151,8 +246,6 @@ class Trial:
             if (abs(water["outside"]-order["outside_before"])<=.5
                 and abs(water["target"]-water["supply"])<=FOLLOW_ERROR):
                 self.water_samples.append((water["target"],water["supply"]))
-        if reduction and any(room["gap"] > .30 for room in rooms.values()):
-            return "confort_degrade", None
         if not reduction and (headroom(water) < WATER_RESERVE or water["boiler_temp"]>=water["boiler_limit"]
                               or any(room["gap"] < -.5 for room in rooms.values())):
             return "marge_eau_ou_surchauffe", None
@@ -160,6 +253,14 @@ class Trial:
         if (now-self.started < PROBE_SECONDS
             or len(self.water_samples) < 3 or any(len(reports) < 3 for reports in self.reports.values())):
             return None, None
+        if reduction:
+            sources = [source for room_sources in self.comfort_sources.values()
+                       for source in room_sources.values()]
+            unconfirmed = any(not source.recent_pair(now) for source in sources)
+            cooling = order.get("stable_at_target") is True and any(
+                source.deficit_since is not None for source in sources)
+            if unconfirmed or cooling:
+                return ("confort_non_confirme_fin_essai", None) if at_deadline else (None,None)
         water_step = round(median(target for target,_ in self.water_samples)-self.water["target"],2)
         supply_step = round(median(supply for _,supply in self.water_samples)-self.water["supply"],2)
         direction = -1 if reduction else 1

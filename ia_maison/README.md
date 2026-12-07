@@ -561,6 +561,45 @@ Une correction locale justifiée conserve la priorité. Le statut distingue conf
 énergie défavorable, résultat non concluant et baisse estimée. Toute économie
 terrain reste à vérifier sur des périodes comparables.
 
+#### Requalification Wilo et admission à la cible (candidat R&D)
+
+Le pilote distingue l'arrêt de la pompe C confirmé par Diematic, le défaut
+Wilo, le débit insuffisant et la perte de preuve de circulation. Si la dernière
+relecture révèle l'arrêt, le journal en conserve la date pour le redémarrage.
+Un compteur de vie qui cesse de progresser invalide aussi la référence de
+circulation. La reprise requiert deux relevés distincts et postérieurs à
+l'interruption : lecture Diematic avec pompe C en marche et ECS inactive,
+débit Wilo suffisant et progression du compteur de vie. Le pilote reconstitue
+ensuite sa référence avant toute nouvelle baisse. Le pont Wilo transmet le
+débit sans date d'acquisition du capteur : sa fraîcheur est celle du rapport
+reçu par Home Assistant.
+
+Un essai interrompu garde son échéance. Le repli à la consigne précédente
+peut être envoyé avec un débit Wilo indisponible si la relecture Diematic
+confirme le régime, les pompes, la valeur et l'attribution de l'ordre. Seule
+la confirmation de la valeur et de l'identifiant de retour clôt le repli.
+
+Une zone Ève observée devient une pièce attendue, y compris si elle apparaît
+uniquement à la dernière relecture ou lorsque le pilotage est désarmé. Si
+elle disparaît ensuite, son absence bloque une nouvelle baisse.
+
+Pour une baisse, deux mesures distinctes par source de confort sont requises
+dans les 15 dernières minutes. Au Salon TV, cette condition s'applique à
+la tête et à la sonde indépendante. Une baisse d'un demi-degré peut partir
+à la cible si toutes les pièces y sont ou la dépassent sur cette fenêtre et
+si aucune n'a refroidi de plus de 0,1 K depuis sa mesure la plus chaude.
+Hors consigne de repli, cette voie requiert un palier déjà qualifié dans le
+même contexte.
+
+Pendant cet essai, un déficit de 0,2 K confirmé pendant 10 minutes par la
+même source déclenche le repli. Une perte de plus de 0,3 K sur une mesure
+fiable le déclenche immédiatement. Le pilote suit le dernier horodatage de
+chaque source, y compris après un retour au confort. Une mesure reçue hors
+ordre, ou deux valeurs contradictoires pour un même horodatage, suspendent
+la validation jusqu'à une nouvelle mesure de cette source. Si une preuve
+manque encore à l'échéance, le pilote demande le repli sans enregistrer
+d'échec thermique. Ces critères ont été évalués en simulation.
+
 #### Arrêt et reprise
 
 1. Activer `circuit_c_stop` dans les options IA Maison et appliquer la configuration.
