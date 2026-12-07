@@ -694,3 +694,10 @@ avant le passage en nuit peut bloquer le retour. Si la fin du créneau a
 été avancée, l’incident peut rester ouvert alors que la nouvelle consigne
 est déjà appliquée. Une intervention manuelle entre la dernière relecture
 et l’exécution du service Home Assistant reste possible.
+
+### 0.2.4.10 — preuve de débit Wilo pour les nouveaux paliers du circuit C
+
+Avant un nouveau palier, IA Maison vérifie l’acquisition de débit horodatée
+publiée par le pont Wilo 0.1.9 et sa concordance avec le débit affiché.
+Si cette preuve manque, le repli d’un palier déjà attribué reste possible
+après vérification de la consigne au registre et des protections Diematic.
