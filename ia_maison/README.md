@@ -570,9 +570,24 @@ Un compteur de vie qui cesse de progresser invalide aussi la référence de
 circulation. La reprise requiert deux relevés distincts et postérieurs à
 l'interruption : lecture Diematic avec pompe C en marche et ECS inactive,
 débit Wilo suffisant et progression du compteur de vie. Le pilote reconstitue
-ensuite sa référence avant toute nouvelle baisse. Le pont Wilo transmet le
-débit sans date d'acquisition du capteur : sa fraîcheur est celle du rapport
-reçu par Home Assistant.
+ensuite sa référence avant toute nouvelle baisse.
+
+Le débit numérique sert toujours à l’observation. Pour autoriser un nouveau
+palier C, IA Maison lit aussi l’état JSON de
+`sensor.wilo_circuit_c_preuve_debit`, découvert sur le topic MQTT
+`wilo/circuit_c/flow_proof`. Il vérifie la concordance avec le débit numérique
+et la date UTC prise par le pont à la fin de la lecture Modbus. Une acquisition
+future ou vieille de plus de 120 secondes ne permet pas de lancer l’essai.
+Les horloges du pont et d’IA Maison doivent donc être à l’heure.
+
+Après interruption, deux acquisitions doivent appartenir à la même session du
+producteur, être postérieures à l’arrêt et progresser en date et en séquence.
+Des valeurs numériques identiques peuvent constituer deux acquisitions. La
+réémission MQTT d’un paquet déjà reçu conserve son identité et ne fait pas
+avancer la reprise. En fonctionnement normal, plusieurs lectures du même
+rapport restent utilisables pendant sa fenêtre de validité.
+Avec le producteur 0.1.8 d’origine, les observations restent disponibles et
+l’absence de la nouvelle preuve bloque l’ouverture d’un palier.
 
 Un essai interrompu garde son échéance. Le repli à la consigne précédente
 peut être envoyé avec un débit Wilo indisponible si la relecture Diematic

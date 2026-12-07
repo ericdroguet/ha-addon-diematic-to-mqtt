@@ -24,6 +24,7 @@ from websockets.sync.client import connect
 from hydraulic import fuel_delta
 from supervised_transport import SupervisedTransport, _safe_opener
 import circuit_c
+from wilo_flow_proof import FLOW, FLOW_PROOF, FlowProofTracker, read_proof
 
 PARIS = ZoneInfo("Europe/Paris")
 DAYS = ("monday","tuesday","wednesday","thursday","friday","saturday","sunday")
@@ -45,7 +46,6 @@ CIRCUIT_SETTINGS = frozenset((DAY, NIGHT))
 HOUSE_MODE, HOUSE_STATE = "select.meylan_house_mode","sensor.meylan_house_state"
 PROOF = "sensor.diematic_read_confirmation"
 DEPART = "sensor.zone_c_departure_temp"
-FLOW = "sensor.wilo_circuit_c_debit_estime"
 WILO = "sensor.wilo_circuit_c_"
 FUEL_TOTAL = "sensor.fioul_suivi_fin_total"
 ROOT = "http://supervisor/core/api"
@@ -94,6 +94,8 @@ def ctx(row):
 
 def fresh(rows,eid,now,age=MAX_REPORT):
     row=rows.get(eid,{})
+    if not isinstance(row,dict):
+        return {}
     t=stamp(row.get("last_reported") or row.get("last_updated"))
     return row if t is not None and -5 <= now-t <= age and row.get("state") not in (None,"unknown","unavailable") else {}
 
@@ -264,7 +266,11 @@ def salon_boost_blocker(zone, probe, earlier):
 
 
 def wilo_data(rows,now):
-    flow=n(fresh(rows,FLOW,now,120).get("state"))
+    acquisition = read_proof(rows,now)
+    # A constant scalar can retain an old HA update time. An FC4 acquisition
+    # confirms its value independently. Keep the existing scalar-only status
+    # for diagnostics and pre-existing return guards.
+    flow = acquisition.value if acquisition else n(fresh(rows,FLOW,now,120).get("state"))
     # HA MQTT may suppress repeated unchanged diagnostics. The changing life
     # counter and flow are independently required; stale static diagnostics
     # must still be available and are explicitly marked as last known.
@@ -1159,9 +1165,10 @@ def validated_record(s):
     if any(key in s and type(s[key]) is not bool
            for key in ("wilo_recovery_pending","circuit_eve_expected")):
         return False
-    floor = s.get("wilo_interrupted_at")
-    if floor is not None and (type(floor) not in (float,int) or n(floor) is None or floor < 0):
-        return False
+    for key in ("wilo_interrupted_at","wilo_flow_interrupted_at"):
+        floor = s.get(key)
+        if floor is not None and (type(floor) not in (float,int) or n(floor) is None or floor < 0):
+            return False
     if any(n(t) is None for t in s.get("cooldown",{}).values()):
         return False
     if any(not isinstance(result,dict) or n(result.get("at")) is None
@@ -1382,9 +1389,12 @@ class Coordinator:
             if not validated_record(self.data):raise ValueError()
         except FileNotFoundError:self.data={"schema":1,"phase":"idle","cooldown":{},"events":[]}
         except Exception:self.data={"schema":1,"phase":"attention","reason":"journal_illisible_preserve"}
-        self.wilo_recovery_pending=self.data.get("wilo_recovery_pending") is True
+        self.wilo_hydraulic_pending=self.data.get("wilo_recovery_pending") is True
         self.wilo_interrupted_at=self.data.get("wilo_interrupted_at")
-        self.wilo_pending_at_restart=self.wilo_recovery_pending
+        self.wilo_pending_at_restart=self.wilo_hydraulic_pending
+        self.flow_tracker = FlowProofTracker(self.data.get("wilo_flow_interrupted_at"))
+        self.flow_pending_at_restart = self.flow_tracker.interrupted_at is not None
+        self.flow_ready = None
         if self.data.get("salon_probe_diverged") is True:
             self.decision.probe = {"diverged":True}
     def seed(self,root,now):self.decision.seed(root,now)
@@ -1532,6 +1542,8 @@ class Coordinator:
                                    legacy_c=(self.adaptive_c is None and not self.stop_c
                                              and not self.data.get("circuit_c")
                                              and not self.data.get("circuit_operator")))
+        if ((report.get("order") or {}).get("eid") in CIRCUIT_SETTINGS and self.flow_ready is None):
+            report.update(order=None, duty="aucune", reason="preuve_debit_wilo_non_confirmee")
         if self.adaptive_c and not self.stop_c:
             self.plan_circuit(rows,report,now,record)
         if self.stop_c:
@@ -1542,9 +1554,13 @@ class Coordinator:
             report["adaptive_circuit"] = {"reason":"configuration_circuit_c_adaptatif_invalide"}
         return report
 
+    @property
+    def wilo_recovery_pending(self):
+        return self.wilo_hydraulic_pending or self.flow_tracker.interrupted_at is not None
+
     def set_wilo_recovery(self, interrupted_at):
         pending = interrupted_at is not None
-        self.wilo_recovery_pending = pending
+        self.wilo_hydraulic_pending = pending
         self.wilo_interrupted_at = interrupted_at
         # Persist entry and exit, even in observation mode. A sustained outage
         # advances the in-memory cutoff without an fsync on every poll.
@@ -1576,21 +1592,33 @@ class Coordinator:
             # older journals). Later stop observations could have been in RAM.
             self.set_wilo_recovery(max(now,self.wilo_interrupted_at or now))
             self.wilo_pending_at_restart = False
+        if self.flow_pending_at_restart or self.wilo_hydraulic_pending and self.flow_tracker.interrupted_at is None:
+            self.flow_tracker.interrupt(max(now,self.wilo_interrupted_at or now))
+            self.flow_pending_at_restart = False
         proof_at, proof = modbus_proof(rows,now)
         hyd=wilo_data(rows,now)
         life=hyd["life"]
         life_row = fresh(rows,WILO+"compteur_vie_module",now,240)
         life_at = stamp(life_row.get("last_reported") or life_row.get("last_updated"))
         flow_row = fresh(rows,FLOW,now,120)
-        flow_at = stamp(flow_row.get("last_reported") or flow_row.get("last_updated"))
+        raw_proof = read_proof(rows,now)
+        flow_at = (raw_proof.acquired_at if raw_proof else
+                   stamp(flow_row.get("last_reported") or flow_row.get("last_updated")))
         counter_interrupted = self.observe_wilo_counter(life,life_at,now)
-        if (not proof or proof.get("hot_water_pump")!="off" or proof.get("zone_c_pump")!="on"
-            or not hyd["valid"] or hyd["flow"]<circuit_c.MIN_FLOW or counter_interrupted
-            or a(life_row).get("restored") or a(flow_row).get("restored")):
+        interrupted = (not proof or proof.get("hot_water_pump")!="off" or proof.get("zone_c_pump")!="on"
+                       or not hyd["valid"] or hyd["flow"]<circuit_c.MIN_FLOW or counter_interrupted
+                       or a(life_row).get("restored") or a(flow_row).get("restored"))
+        self.flow_ready = self.flow_tracker.observe(rows,now,interrupted=interrupted,qualify=qualify,
+                                                    timestamps=(proof_at,life_at),evidence=(life,))
+        cutoff = self.flow_tracker.interrupted_at
+        if ((cutoff is None) != (self.data.get("wilo_flow_interrupted_at") is None)
+            and self.data.get("reason")!="journal_illisible_preserve"):
+            self.store(wilo_flow_interrupted_at=cutoff)
+        if interrupted:
             self.set_wilo_recovery(max(now, proof_at or now, self.wilo_interrupted_at or now))
             self.wilo_recovery_sample = None
             return
-        if not self.wilo_recovery_pending or not qualify:
+        if not self.wilo_hydraulic_pending or not qualify:
             return
         if min(proof_at,life_at,flow_at) <= self.wilo_interrupted_at:
             return
@@ -1607,7 +1635,7 @@ class Coordinator:
         water, reason = circuit_observation(rows,report,config,now)
         report["adaptive_circuit"] = {"reason":reason}
         status = report["adaptive_circuit"]
-        if water is None or self.wilo_recovery_pending:
+        if water is None or self.wilo_hydraulic_pending:
             if water is not None:
                 status["reason"]="reprise_wilo_en_attente"
             if record:
@@ -1622,7 +1650,9 @@ class Coordinator:
         key = (current,water["owner"],water["bridge"]["gate"],
                {k:v for k,v in context.items() if k != "outside"},tuple(missing))
         history = self.circuit_history
-        if record:
+        if record and self.flow_ready is None:
+            history.clear()
+        elif record:
             if history and (key!=history[-1][1] or not 0<now-history[-1][0]<=self.decision.max_gap
                             or abs(water["outside"]-history[0][2])>2):
                 history.clear()
@@ -1679,6 +1709,9 @@ class Coordinator:
                                  "owner":water["owner"],"topic":water["topic"],"gate":water["bridge"]["gate"],
                                  "context":context,"fallback":fallback,"goals":goals,"votes":[],
                                  "end":min(water["end"]-self.return_lead,now+circuit_c.MAX_TRIAL_SECONDS)})
+            return
+        if self.flow_ready is None:
+            status["reason"] = "preuve_debit_wilo_non_confirmee"
             return
         if not history or key!=history[-1][1]:
             return
@@ -1806,7 +1839,7 @@ class Coordinator:
                 else:
                     self.mark(now,"palier_circuit_confirme_modbus",phase="active")
                     if (self.live_dispatch==sent and now-sent<=self.confirm_timeout and water
-                        and not self.wilo_recovery_pending
+                        and not self.wilo_recovery_pending and self.flow_ready is not None
                         and water["regime"]==regime
                         and abs(water["outside"]-order["outside_before"])<=2 and water["sun"]==order["sun_before"]
                         and list(water["pump_settings"])==order["wilo_before"]
@@ -1825,7 +1858,8 @@ class Coordinator:
             self.mark(now,"consigne_externe_ou_preuve_circuit_perdue",phase="attention")
             return
         reason = "essai_circuit_interrompu" if (self.circuit_trial is None or water is None
-                  or self.wilo_recovery_pending or self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240) else None
+                  or self.wilo_recovery_pending or self.flow_ready is None
+                  or self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240) else None
         at_deadline = now>=order["end"]-self.return_lead
         result = None
         if reason is None:
@@ -2405,8 +2439,7 @@ class Coordinator:
         try:
             self.error=None
             self.remember_eve(rows)
-            if self.adaptive_c:
-                self.observe_wilo_recovery(rows,now)
+            self.observe_wilo_recovery(rows,now)
             self.last=self.plan(rows,clean,now)
             diverged = self.decision.probe.get("diverged",False)
             if diverged != self.data.get("salon_probe_diverged",False) and self.data.get("reason")!="journal_illisible_preserve":
@@ -2420,9 +2453,6 @@ class Coordinator:
             elif self.proof is None:self.proof=proof
             elif proof>self.proof:self.resumed=True;self.proof=proof
             elif proof<self.proof:self.resumed=False;self.proof=proof
-            if not self.adaptive_c:
-                life = self.last["hydraulic"]["life"]
-                self.observe_wilo_counter(life, now if life is not None else None, now)
             self._step(rows,clean,now,reread_rooms)
         except Exception as e:
             self.error=type(e).__name__
@@ -2527,9 +2557,9 @@ class Coordinator:
         if not self.independent_local_allowed(fresh_rows,p["eid"],now):
             self.blocked("independance_essai_local_non_confirmee")
             return
-        if p.get("adaptive_c"):
+        if p["eid"] in CIRCUIT_SETTINGS:
             self.observe_wilo_recovery(fresh_rows,now,qualify=False)
-            if self.wilo_recovery_pending:
+            if self.wilo_recovery_pending or self.flow_ready is None:
                 self.circuit_history.clear()
         latest=self.plan(fresh_rows,clean,now,record=False)
         new=latest["order"]

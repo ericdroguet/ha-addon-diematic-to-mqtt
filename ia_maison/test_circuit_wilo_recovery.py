@@ -10,6 +10,7 @@ from test_circuit_c import CircuitFixture, advance, iso
 class WiloRecoveryTest(CircuitFixture, unittest.TestCase):
     def sample(self, now, *, proof, flow, life_report, counter, reread=None):
         advance(self.rows, now)
+        self.deliver_flow(flow, reported_at=now)
         self.rows[h.PROOF]["state"] = str(proof)
         self.proof["read_at"] = proof
         for eid, when in ((h.FLOW, flow), (h.WILO+"compteur_vie_module", life_report)):

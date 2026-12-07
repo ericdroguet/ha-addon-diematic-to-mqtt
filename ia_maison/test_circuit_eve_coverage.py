@@ -19,6 +19,7 @@ class EveCoverageTest(CircuitFixture, unittest.TestCase):
             self.tick(minute)
         now = self.origin + 45 * 60
         advance(self.rows, now)
+        self.deliver_flow(now)
         self.rows[h.WILO + "compteur_vie_module"]["state"] = "22045"
         latest = copy.deepcopy(self.rows)
         eve(latest, t=now, temp=21.8)
