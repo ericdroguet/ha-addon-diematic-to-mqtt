@@ -10,6 +10,8 @@ import json
 from diagnostics import OUTPUTS, diagnostic_messages, raw_snapshot
 from advanced_settings import SETTINGS, EXPERIMENTAL_SETTINGS, RETIRED_SETTINGS, decode
 from circuit_c_commands import TOPIC_SUFFIX, REGISTERS, permanent_day
+from ecs_priority import (ADDRESS as ECS_PRIORITY_ADDRESS, TOPIC as ECS_PRIORITY_TOPIC,
+    COMMAND as ECS_PRIORITY_COMMAND, WRITE_AVAILABILITY as ECS_PRIORITY_AVAILABILITY)
 import time,datetime
 
 
@@ -171,6 +173,10 @@ def diematicPublish(self):
 			buffer.update(topic, value)
 		for topic, value in self.advanced_probe.messages(self.availability).items():
 			buffer.update(topic, value)
+		if self.ecs_priority.enabled:
+			actual = self.registers.get(ECS_PRIORITY_ADDRESS) if self.availability else None
+			buffer.update(ECS_PRIORITY_TOPIC + "/confirmed", str(actual) if type(actual) is int and actual in (0, 1) else "")
+		buffer.update(ECS_PRIORITY_AVAILABILITY, ONLINE if self.availability and self.ecs_priority.ready() else OFFLINE)
 	if publishRawRegisters:
 		buffer.update('raw/registers', raw_snapshot(self.registers, self.availability, True))
 
@@ -228,6 +234,9 @@ def sendDiscoveryMessages():
 		for address, object_id, label, _, _, _, unit in SETTINGS + EXPERIMENTAL_SETTINGS:
 			hassio.addSensor(object_id, label, 'temperature' if unit == '°C' else None,
 				f'advanced/{address}', None, unit, shortAvailabilityTopic=f'advanced/{address}/availability')
+
+		if panel.ecs_priority.enabled:
+			hassio.addNumber("ecs_priority_set", "Priorité ECS (0 totale / 1 relative)", ECS_PRIORITY_TOPIC + "/confirmed", ECS_PRIORITY_COMMAND, 0, 1, 1, None, shortAvailabilityTopic=ECS_PRIORITY_AVAILABILITY)
 
 		if self_advanced_write_enabled():
 			hassio.addNumber('trial_valve_band_set', "Bande V3V - réglage manuel", 'advanced/266', 'advanced/266/set', 4, 16, 1, "K", shortAvailabilityTopic='advanced/266/availability')
@@ -291,6 +300,7 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 	buffer.send();
 	# Invalidate retained diagnostics until the next successful refresh.
 	if regulatorType == 'Diematic3':
+		client.publish(f'{mqttTopicPrefix}/{ECS_PRIORITY_AVAILABILITY}', OFFLINE, 1, True)
 		for address in (427, 428):
 			client.publish(f'{mqttTopicPrefix}/diagnostic/{address}/availability', OFFLINE, 1, True)
 		for address, *_ in SETTINGS + EXPERIMENTAL_SETTINGS + RETIRED_SETTINGS:
@@ -305,6 +315,8 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 def on_disconnect(client, userdata, flags, reason_code, properties=None):
 	client.brokerConnected=False;
 	logger.error('Disconnected from MQTT broker');
+	if regulatorType == 'Diematic3':
+		panel.ecs_priority.invalidate()
 	
 def modeSet(client, userdata, message):
 	#table for topic to attribute bind
@@ -377,6 +389,9 @@ def paramSet(client, userdata, message):
 		if message.topic == mqttTopicPrefix + TOPIC_SUFFIX:
 			if regulatorType == 'Diematic3' and panel.verified_circuit_c:
 				panel.circuit_commands.enqueue(message.payload, message.retain, time.time())
+		elif message.topic == mqttTopicPrefix + '/' + ECS_PRIORITY_COMMAND:
+			if regulatorType != 'Diematic3' or not panel.availability or not panel.ecs_priority.enqueue(message.payload, message.retain):
+				logger.info('ECS priority command not queued (not needed or unavailable)')
 		elif message.topic == mqttTopicPrefix + '/advanced/678/set':
 			if self_advanced_write_enabled() and not message.retain:
 				panel.request_boiler_max_temp(message.payload)
@@ -470,6 +485,7 @@ if __name__ == '__main__':
 		if regulatorType == 'Diematic3':
 			panel.advanced_probe.enabled = config.getboolean('Boiler','advancedRead',fallback=False)
 			panel.verified_circuit_c = config.getboolean('Boiler','verifiedCircuitC',fallback=False)
+			panel.ecs_priority.enabled = config.getboolean('Boiler','ecsPriorityWrite',fallback=False)
 
 		#set refresh period, with a minimum of 10s
 		panel.refreshPeriod=max(period,10);

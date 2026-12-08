@@ -49,3 +49,25 @@ Les identifiants historiques, topics MQTT, unités et échelles sont inchangés.
 - https://community.jeedom.com/uploads/short-url/qjNF6pFIcvSXRka7EFug2vIEKZE.pdf
 - Notice GT120/220 Diematic 3 réf. 300001509.
 - Journaux locaux 1.1.11 et photos du panneau du 27 novembre 2026.
+
+## 1.1.18 — commande manuelle expérimentale de priorité ECS
+
+Le code 0 a été observé en lecture après sélection de « ECS TOTALE » au
+panneau, et le code 1 correspond à « ECS RELATIVE ». La commande à distance
+du registre 60 n'a pas encore été essayée sur la chaudière.
+
+L'option `diematic3_ecs_priority_write` est désactivée par défaut. Si elle est
+activée sur Diematic 3, HA découvre `number.ecs_priority_set` : seulement 0
+(totale) et 1 (relative), sans changement de la consigne ECS, des protections,
+du Wilo ni du mode AUTO. Le code 2 reste en lecture seule. La commande exige
+une lecture valide récente, puis une relecture concordante dans la fenêtre
+Modbus avant d'écrire. L'état affiché vient d'une lecture, jamais de la simple
+réception de la commande. Pas d'ordre conservé ni rejoué. En cas d'écriture
+non confirmée, la commande se bloque : vérifier au panneau avant de réarmer
+par redémarrage de la passerelle. Comparaison non atomique avec une action
+manuelle entre la relecture et l'écriture.
+
+Le changement est persistant côté chaudière. Pour un essai, noter la valeur
+initiale, fixer une échéance, puis rétablir la valeur à la fin ou au panneau
+si la liaison est indisponible. Cette version ne crée aucune programmation
+ni retour automatique, et ne modifie pas les autres applications.

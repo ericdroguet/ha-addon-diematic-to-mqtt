@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.18
+
+- Commande manuelle opt-in de la priorité ECS sur Diematic 3 (0/1), avec relecture avant et après écriture.
+- Aucun changement automatique ; validation physique à réaliser avant mise en service.
+
 ## 1.1.15
 
 - Republish unchanged temperatures and pump states after 60 seconds on successful live Modbus refreshes only. No extra Modbus requests, no writes, no change to topics or entity IDs.

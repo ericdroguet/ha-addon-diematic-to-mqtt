@@ -8,6 +8,7 @@ import time,datetime,pytz
 from enum import IntEnum
 from Diematic import Diematic,DDREGISTER
 from advanced_settings import AdvancedProbe
+from ecs_priority import ADDRESS as ECS_PRIORITY_ADDRESS, EcsPriority
 
 #definition for state machine used for modBus data exchange
 from circuit_c_commands import CircuitCommands, REGISTERS
@@ -27,6 +28,7 @@ class Diematic3Panel(Diematic):
 		#state machine initialisation
 		self.busStatus=DDModBusStatus.INIT;
 		self.advanced_probe = AdvancedProbe()
+		self.ecs_priority = EcsPriority()
 		self.last_complete_read_at = None
 		self.circuit_commands = CircuitCommands()
 		self.verified_circuit_c = False
@@ -320,7 +322,13 @@ class Diematic3Panel(Diematic):
 							self.refreshRequest=True;
 							
 						
-						if (self.verified_circuit_c and self.availability and self.regUpdateRequest.empty()
+						ecs_priority_cycle = False
+						if self.availability and self.regUpdateRequest.empty():
+							ecs_priority_cycle = self.ecs_priority.apply(self.modBusInterface, self.regulatorAddress, self.masterTime)
+							if ecs_priority_cycle:
+								self.refreshRequest = True
+
+						if (not ecs_priority_cycle and self.verified_circuit_c and self.availability and self.regUpdateRequest.empty()
 							and self.zoneCModeUpdateRequest.empty() and time.time()-self.masterTime < 1):
 							if self.circuit_commands.apply(self.modBusInterface, self.regulatorAddress, time.time()):
 								self.refreshRequest = True
@@ -331,6 +339,7 @@ class Diematic3Panel(Diematic):
 								self.lastSynchroTimestamp=time.time();
 							
 								#refresh regulator attribute
+								self.ecs_priority.observe(self.registers.get(ECS_PRIORITY_ADDRESS))
 								self.advanced_probe.poll(self.modBusInterface, self.regulatorAddress, self.registers, self.logger, self.masterTime)
 								self.refreshAttributes();
 								
@@ -365,6 +374,7 @@ class Diematic3Panel(Diematic):
 				if ((time.time()-self.lastSynchroTimestamp) > self.refreshPeriod + VALIDITY_TIME):
 					#log
 					self.logger.warning('Synchro timeout');
+					self.ecs_priority.invalidate()
 					#init regulator register
 					self.initAttributes();
 					#publish values

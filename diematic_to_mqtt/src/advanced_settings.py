@@ -1,5 +1,5 @@
 """Optional Sofrel S500 p.4 probe for Diematic 3.
-Only explicitly allowed installer registers 678 and 266 can be written; published values come from reads.
+Installer settings in this module expose guarded writes only for registers 678 and 266; published values come from reads.
 Reject invalid words; isolate failures and retry with bounded backoff.
 """
 import time
