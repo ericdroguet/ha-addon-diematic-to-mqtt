@@ -1,0 +1,71 @@
+name: ECS aarch64 builds
+
+on:
+  push:
+    branches:
+      - codex/ci-ecs-arm64-0aa1382
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: 0aa138284e6960879737862827fa04f3e5efb15c
+
+jobs:
+  build:
+    name: ${{ matrix.image }} ${{ matrix.version }} aarch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: diematic-to-mqtt
+            version: 1.1.19
+            context: diematic_to_mqtt
+          - image: ecs-regulateur
+            version: 0.2.4
+            context: ecs_regulateur
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify source and defaults
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ matrix.version }}
+          BUILD_CONTEXT: ${{ matrix.context }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = aarch64
+          grep -Fx "version: \"$EXPECTED_VERSION\"" "$BUILD_CONTEXT/config.yaml"
+          grep -Fx '  diematic3_ecs_priority_write: false' diematic_to_mqtt/config.yaml
+          grep -Fx '  diematic3_ecs_priority_temporary: false' diematic_to_mqtt/config.yaml
+          grep -Fx '  red_peak_priority: false' ecs_regulateur/config.yaml
+      - name: Build and verify arm64 image
+        shell: bash
+        env:
+          BUILD_CONTEXT: ${{ matrix.context }}
+          IMAGE_NAME: ${{ matrix.image }}
+          IMAGE_VERSION: ${{ matrix.version }}
+        run: |
+          tag="$IMAGE_NAME:$IMAGE_VERSION-0aa1382-aarch64"
+          docker build --platform linux/arm64 --progress plain \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" -t "$tag" "$BUILD_CONTEXT"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$tag")" = linux/arm64
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag")" = "$SOURCE_SHA"
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$tag" | tee image-id.txt
+          archive="$IMAGE_NAME-$IMAGE_VERSION-0aa1382-aarch64.tar.gz"
+          docker save "$tag" | gzip -n > "$archive"
+          sha256sum "$archive" | tee "$archive.sha256"
+      - name: Save build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.image }}-${{ matrix.version }}-0aa1382-aarch64
+          path: |
+            *.tar.gz
+            *.tar.gz.sha256
+            image-id.txt
+          if-no-files-found: error
+          compression-level: 0
