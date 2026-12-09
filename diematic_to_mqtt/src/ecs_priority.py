@@ -7,6 +7,7 @@ from ecs_override import ADDRESS, EcsOverride
 TOPIC = "advanced/60"
 WRITE_AVAILABILITY = TOPIC + "/write_availability"
 COMMAND = TOPIC + "/set"
+ATTENTION = TOPIC + "/attention"
 FRESH_SECONDS = 150
 COMMAND_SECONDS = 30
 WRITABLE = (0, 1)
@@ -52,15 +53,23 @@ class EcsPriority:
         with self.lock:
             return self.override is not None and self.override.return_due()
 
+    def exposes_number(self):
+        return (self.enabled or self.override is not None
+                and (self.override.enabled or self.override.record is not None))
+
     def _ready(self, now):
         return (self.enabled and not self.blocked and self.expected is None
                 and self.pending is None and self.sample is not None
-                and (self.override is None or not self.override.busy())
+                and (self.override is None or not (self.override.enabled or self.override.busy()))
                 and 0 <= now - self.sample[1] < FRESH_SECONDS)
 
     def ready(self):
         with self.lock:
-            return self._ready(time.monotonic())
+            return self._ready(time.monotonic()) or self._manual_return_ready()
+
+    def _manual_return_ready(self):
+        return (not self.blocked and self.pending is None and self.expected is None
+                and self.override is not None and self.override.manual_ready())
 
     def observe(self, actual):
         with self.lock:
@@ -107,10 +116,12 @@ class EcsPriority:
             return False
         with self.lock:
             now = time.monotonic()
+            target = int(payload[:1])
+            if target == 1 and self._manual_return_ready():
+                return self.override.enqueue_manual_return()
             if not self._ready(now):
                 return False
             before = self.sample[0]
-            target = int(payload[:1])
             if before == target:
                 return False
             self.pending = (before, target, now + COMMAND_SECONDS)

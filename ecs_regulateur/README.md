@@ -68,11 +68,13 @@ pendant une charge confirmée, le régulateur enregistre puis transmet
 une seule demande de priorité totale par charge. Le pont gère l'échéance
 et le retour à la priorité relative dans sa propre boucle Modbus.
 
-Au passage en HC, une charge rouge déjà engagée conserve 55 °C jusqu'à
-l'OFF confirmé de la pompe ECS et à une priorité compatible relue. Le
-régulateur retrouve ensuite la cible fioul normale de 50 °C. Un nouveau
-soutirage froid ou un nouveau cycle de pompe permet de reprendre le
-mixte habituel sans démarrer un complément pour la charge rouge terminée.
+Au passage en HC, l'OFF confirmé de la pompe ECS ou l'échéance locale
+met fin au maintien à 55 °C. Le repli fioul utilise 50 °C et suspend la
+résistance si la priorité relative ou la fin de charge n'est pas confirmée.
+La reprise du mixte exige une lecture fraîche de 1 et un nouveau soutirage
+froid ou un nouveau cycle de pompe. La charge rouge terminée ne déclenche
+donc pas une nouvelle chauffe électrique. La priorité relative et l'arrêt
+de la pompe sont revérifiés avant la minuterie puis avant l'ordre ON.
 
 Le candidat a été vérifié sur bus et transport HA simulés. Le registre
 60 et le signal de fin de post-circulation restent à confirmer sur matériel

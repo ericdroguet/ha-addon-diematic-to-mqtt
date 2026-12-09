@@ -93,10 +93,23 @@ prioritaire dans le prochain créneau maître disponible. Seule une relecture
 dont l'écriture n'a pas été attribuée. Une modification manuelle détectée
 n'est pas écrasée.
 
-Une liaison absente ou un pont arrêté empêche le retour tant que la lecture
-et le créneau maître ne sont pas disponibles. Le journal permet la reprise
-d'une dérogation attribuée, même si les nouvelles demandes sont désactivées.
-Une interruption entre écriture et accusé durable peut laisser le registre
-à 0 sans attribution certaine. Le pont signale alors l'incertitude et ne
-réémet pas l'écriture. Le protocole Modbus ne fournit ni compare-and-swap ni
-identité de l'auteur d'une écriture locale de même valeur.
+Le journal conserve l'attribution initiale. Un retour interrompu avant
+l'accusé peut être repris une seule fois après une nouvelle lecture à 0
+et une prélecture concordante, si le départ était attribué. Un 1 déjà relu
+clôt le retour sans nouvel envoi. Un accusé de retour contredit par la
+relecture, un 0 sans journal ou un départ non attribué ouvre une alerte.
+Le pont publie cette alerte sur `advanced/60/attention`, avec une action
+à effectuer. L'état MQTT est retenu et l'incident est conservé sur disque.
+
+En mode temporaire, la commande HA `number.ecs_priority_set` permet le
+retour explicite à 1 après une lecture fraîche à 0, même pendant la
+dérogation. La demande manuelle est journalisée, prérelue et confirmée par
+lecture. Le passage à 0 sous ce mode passe par la dérogation bornée.
+
+Le pont peut reprendre une restitution attribuée après rétablissement de
+la liaison, même si les nouvelles demandes sont désactivées. Un pont arrêté
+ou une liaison absente ne permet aucune garantie de restauration autonome.
+Le tableau reste disponible pour la reprise en main hors liaison. Modbus
+ne fournit ni écriture conditionnelle atomique ni identité de l'auteur
+d'un geste au tableau. Un geste de même valeur ou un aller-retour entre
+deux acquisitions peut donc passer inaperçu.

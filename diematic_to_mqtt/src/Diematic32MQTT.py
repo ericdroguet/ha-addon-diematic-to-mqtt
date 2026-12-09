@@ -12,7 +12,8 @@ from advanced_settings import SETTINGS, EXPERIMENTAL_SETTINGS, RETIRED_SETTINGS,
 from circuit_c_commands import TOPIC_SUFFIX, REGISTERS, permanent_day
 from ecs_override import COMMAND as ECS_OVERRIDE_COMMAND
 from ecs_priority import (ADDRESS as ECS_PRIORITY_ADDRESS, TOPIC as ECS_PRIORITY_TOPIC,
-    COMMAND as ECS_PRIORITY_COMMAND, WRITE_AVAILABILITY as ECS_PRIORITY_AVAILABILITY)
+    ATTENTION as ECS_PRIORITY_ATTENTION, COMMAND as ECS_PRIORITY_COMMAND,
+    WRITE_AVAILABILITY as ECS_PRIORITY_AVAILABILITY)
 import time,datetime
 
 
@@ -112,6 +113,15 @@ def read_confirmation(panel, now, command_topic=None):
 					data[key] = float(value)
 	return json.dumps(data,separators=(',',':'))
 
+def publish_ecs_attention(priority):
+	status = priority.override_status()
+	if status is not None:
+		alert = status["alert"]
+		action = "Vérifier la priorité ECS. Demander le retour à 1 ou le rétablir au tableau hors liaison." if alert else None
+		buffer.update(ECS_PRIORITY_ATTENTION, json.dumps({"status": alert or "ok", "action": action}))
+	return status
+
+
 def diematicPublish(self):
 	def floatValue(parameter):
 		return (f"{parameter:.1f}" if parameter is not None else '');
@@ -183,10 +193,11 @@ def diematicPublish(self):
 			buffer.update(topic, value)
 		for topic, value in self.advanced_probe.messages(self.availability).items():
 			buffer.update(topic, value)
-		if self.ecs_priority.enabled:
+		if self.ecs_priority.exposes_number():
 			actual = self.registers.get(ECS_PRIORITY_ADDRESS) if self.availability else None
 			buffer.update(ECS_PRIORITY_TOPIC + "/confirmed", str(actual) if type(actual) is int and actual in (0, 1) else "")
 		buffer.update(ECS_PRIORITY_AVAILABILITY, ONLINE if self.availability and self.ecs_priority.ready() else OFFLINE)
+		priority_status = publish_ecs_attention(self.ecs_priority)
 	if publishRawRegisters:
 		buffer.update('raw/registers', raw_snapshot(self.registers, self.availability, True))
 
@@ -195,7 +206,7 @@ def diematicPublish(self):
 		topic = mqttTopicPrefix + TOPIC_SUFFIX if self.verified_circuit_c else None
 		proof = read_confirmation(self, time.time(), topic)
 		previous=buffer.buffer.get('diagnostic/readConfirmation')
-		if (self.verified_circuit_c or self.ecs_priority.override_status() is not None
+		if (self.verified_circuit_c or priority_status is not None
 			or not self.availability or previous is None
 			or previous['last_sent'] is None or time.monotonic()-previous['last_sent']>=TELEMETRY_HEARTBEAT_SECONDS):
 			buffer.update('diagnostic/readConfirmation', proof)
@@ -246,8 +257,11 @@ def sendDiscoveryMessages():
 			hassio.addSensor(object_id, label, 'temperature' if unit == '°C' else None,
 				f'advanced/{address}', None, unit, shortAvailabilityTopic=f'advanced/{address}/availability')
 
-		if panel.ecs_priority.enabled:
+		if panel.ecs_priority.exposes_number():
 			hassio.addNumber("ecs_priority_set", "Priorité ECS (0 totale / 1 relative)", ECS_PRIORITY_TOPIC + "/confirmed", ECS_PRIORITY_COMMAND, 0, 1, 1, None, shortAvailabilityTopic=ECS_PRIORITY_AVAILABILITY)
+		if panel.ecs_priority.override_status() is not None:
+			hassio.addSensor('ecs_priority_attention', 'Priorité ECS — intervention requise', None,
+				ECS_PRIORITY_ATTENTION, '{{ value_json.status }}', None, jsonAttributes=True, keepStateOffline=True)
 
 		if self_advanced_write_enabled():
 			hassio.addNumber('trial_valve_band_set', "Bande V3V - réglage manuel", 'advanced/266', 'advanced/266/set', 4, 16, 1, "K", shortAvailabilityTopic='advanced/266/availability')
@@ -310,6 +324,8 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 	#clear buffer and inform client that status is still Offline
 	buffer.clear();
 	buffer.update('status','Offline');
+	if regulatorType == 'Diematic3':
+		publish_ecs_attention(panel.ecs_priority)
 	buffer.send();
 	# Invalidate retained diagnostics until the next successful refresh.
 	if regulatorType == 'Diematic3':

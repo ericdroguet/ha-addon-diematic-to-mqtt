@@ -7,7 +7,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from policy import Settings, HeatBudget, Proposal, budget_decision, recover_timer, fresh_temperature, offpeak_window
-from red_priority import RedPriority
+from red_priority import RedPriority, bridge_reading, relative_confirmed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("ecs")
@@ -210,7 +210,7 @@ def live_zero_proof(records):
                 blocker = name + "_état_incompatible"
     return blocker, evidence
 
-def final_blocker(records, now, timer_state):
+def final_blocker(records, now, timer_state, require_relative):
     def val(entity):
         return records.get(entity, {}).get("state")
 
@@ -218,6 +218,10 @@ def final_blocker(records, now, timer_state):
     blocker = validity_blocker(records, now, temp)
     if blocker is not None:
         return blocker
+    if require_relative:
+        proof = bridge_reading(records, now)
+        if not relative_confirmed(proof) or proof["hot_water_pump"] != "off":
+            return "priorité_relative_ou_pompe_non_confirmée"
     checks = (
         ("consignes_fioul", matches_number(val(DAY), 50) and matches_number(val(NIGHT), 50)),
         ("pompe_active", val(PUMP) == "off"),
@@ -229,18 +233,18 @@ def final_blocker(records, now, timer_state):
     )
     return next((reason for reason, passed in checks if not passed), None)
 
-def read_start_check(timer_state):
+def read_start_check(timer_state, require_relative):
     try:
         records = read_states()
     except (OSError, ValueError, KeyError, TypeError):
         return "relecture_indisponible", None
-    blocker = final_blocker(records, time.time(), timer_state)
+    blocker = final_blocker(records, time.time(), timer_state, require_relative)
     if blocker is not None:
         return "relecture_" + blocker, None
     blocker, evidence = live_zero_proof(records)
     if blocker is not None:
         return blocker, evidence
-    blocker = final_blocker(records, time.time(), timer_state)
+    blocker = final_blocker(records, time.time(), timer_state, require_relative)
     return ("relecture_" + blocker if blocker is not None else None), evidence
 
 def timer_duration(budget, settings, now):
@@ -342,9 +346,11 @@ def main():
                 valid = blocker is None
                 proof = None
                 red_hp = valid and val(COLOR) == "rouge" and val(PERIOD) == "hp"
-                handoff = red.handoff(red_proof, temp, settings.rearm_below) if valid and not red_hp else None
+                require_relative = red.enabled or red.record is not None
+                handoff = red.handoff(red_proof, now, temp, settings.rearm_below) if valid and not red_hp else None
                 if handoff is not None:
-                    proposal = Proposal("red_handoff", handoff[0], False, handoff[1])
+                    phase, target, reason = handoff
+                    proposal = Proposal(phase, target, False, reason)
                 else:
                     proposal = budget_decision(b, settings, now=now, temp=temp, color=val(COLOR),
                                                period=val(PERIOD), pump=val(PUMP), valid=valid)
@@ -384,7 +390,7 @@ def main():
                         elif val(CUT_PAUSE) != "idle" or val(CUT_SCRIPT) != "off":
                             blocker = "pause_coupure"
                         else:
-                            blocker, proof = read_start_check("idle")
+                            blocker, proof = read_start_check("idle", require_relative)
                         if blocker is None and not STOP:
                             if b.deadline is None:
                                 b.started = time.time()
@@ -400,7 +406,7 @@ def main():
                                 next_start = time.time() + START_PAUSE
                                 set_start_pause(next_start)
                                 call("timer/start", TIMER, duration=seconds)
-                                blocker, proof = read_start_check("active")
+                                blocker, proof = read_start_check("active", require_relative)
                                 if blocker is None and timer_duration(b, settings, time.time()) <= 0:
                                     blocker = "budget_insuffisant"
                                 if blocker is not None or STOP:

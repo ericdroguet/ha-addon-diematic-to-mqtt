@@ -197,9 +197,9 @@ class OverrideIntegrationTest(unittest.TestCase):
         self.addCleanup(globals_.stop)
         self.restart()
 
-    def restart(self, enabled=True):
+    def restart(self, enabled=True, manual_enabled=True):
         self.panel.ecs_priority = EcsPriority()
-        self.panel.ecs_priority.enabled = True
+        self.panel.ecs_priority.enabled = manual_enabled
         self.panel.ecs_priority.configure_override(self.path, enabled)
         self.bus.interrupt = None
         self.poll()
@@ -221,6 +221,10 @@ class OverrideIntegrationTest(unittest.TestCase):
     def apply(self):
         return self.panel.ecs_priority.apply(self.bus, self.panel.regulatorAddress, self.now)
 
+    def manual(self, payload=b"1", *, retain=False):
+        message = SimpleNamespace(topic="test/advanced/60/set", payload=payload, retain=retain)
+        self.bridge.paramSet(None, None, message)
+
     def start(self, duration=600):
         command = self.send(duration=duration)
         self.assertTrue(self.apply())
@@ -237,7 +241,7 @@ class OverrideIntegrationTest(unittest.TestCase):
         self.poll()
         command = self.start()
         self.send(command)
-        self.assertFalse(self.panel.ecs_priority.enqueue(b"1", False))
+        self.assertFalse(self.panel.ecs_priority.enqueue(b"0", False))
         self.bus.registers[62] = 550
         self.poll()
         self.panel.ecs_priority.observe_poll(old_off, old_at)
@@ -303,7 +307,7 @@ class OverrideIntegrationTest(unittest.TestCase):
         self.assertFalse(self.apply())
         self.assertEqual(self.bus.writes, [(60, 0), (60, 1)])
 
-    def test_restart_at_return_intent_leaves_unconfirmed_zero_uncertain(self):
+    def test_restart_at_return_intent_retries_only_the_attributed_return(self):
         self.start()
         self.bus.registers[427] = 0
         self.poll()
@@ -311,9 +315,116 @@ class OverrideIntegrationTest(unittest.TestCase):
         with self.assertRaises(PowerLoss):
             self.apply()
         self.restart()
-        self.assertEqual(self.status()["state"], "uncertain")
+        self.assertTrue(self.panel.ecs_priority.return_due())
+        self.assertEqual(self.bus.writes, [(60, 0)])
+        self.assertTrue(self.apply())
+        self.poll()
+        self.assertEqual(self.status()["state"], "restored")
+        self.assertEqual(self.status()["return_source"], "recovery")
+        self.assertEqual(self.bus.writes, [(60, 0), (60, 1)])
+
+    def test_manual_relative_is_available_while_override_is_active(self):
+        self.restart(manual_enabled=False)
+        original = self.start()
+        self.assertTrue(self.panel.ecs_priority.ready())
+        self.manual(b"0")
+        self.manual(retain=True)
+        self.assertFalse(self.apply())
+        self.manual()
+        self.manual()
+        self.assertTrue(self.apply())
+        self.poll()
+        self.assertEqual(self.status()["state"], "restored")
+        self.assertEqual(self.status()["return_source"], "manual")
+        self.send(original)
+        self.send(command_id="b"*32)
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0), (60, 1)])
+
+    def test_temporary_mode_rejects_unbounded_manual_zero_before_any_override(self):
+        self.assertTrue(self.panel.ecs_priority.exposes_number())
+        self.manual(b"0")
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [])
+
+    def test_zero_without_journal_raises_persistent_alert_and_never_auto_writes(self):
+        self.bus.registers[60] = 0
+        self.restart()
+        self.assertEqual(self.status()["alert"], "unowned_zero")
+        self.now += 4000
+        self.restart()
+        self.assertEqual(self.status()["alert"], "unowned_zero")
+        client = Mock(brokerConnected=True)
+        client.publish.return_value.rc = self.bridge.mqtt.MQTT_ERR_SUCCESS
+        buffer = self.bridge.MessageBuffer(client)
+        hass = self.bridge.Hassio.Hassio(client, "test", "boiler", "homeassistant")
+        hass.availabilityInfo("status", "Online", "Offline")
+        hass.setDevice("De Dietrich", "Diematic3", "boiler")
+        self.panel.advanced_probe = SimpleNamespace(enabled=False)
+        with patch.multiple(self.bridge, create=True, buffer=buffer, hassio=hass):
+            self.bridge.publish_ecs_attention(self.panel.ecs_priority)
+            buffer.send()
+            self.bridge.sendDiscoveryMessages()
+        calls = {call.args[0]: call.args[1:] for call in client.publish.call_args_list}
+        state, qos, retained = calls["test/advanced/60/attention"]
+        self.assertTrue(retained)
+        self.assertIn("rétablir", json.loads(state)["action"])
+        discovery = json.loads(calls["homeassistant/sensor/boiler/ecs_priority_attention/config"][0])
+        self.assertNotIn("availability_topic", discovery)
+        self.send()
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [])
+        self.bus.registers[60] = 1
+        self.poll()
+        self.assertIsNone(self.status()["alert"])
+
+    def test_reconciles_old_returning_record_with_bounded_recovery(self):
+        self.start()
+        self.bus.registers[427] = 0
+        self.poll()
+        self.bus.interrupt = "before"
+        with self.assertRaises(PowerLoss):
+            self.apply()
+        old = json.loads(self.path.read_text())
+        for field in ("start_confirmed", "return_attempts", "manual_until", "last_manual_at", "return_source"):
+            old.pop(field)
+        self.path.write_text(json.dumps(old))
+        self.restart()
+        self.assertTrue(self.panel.ecs_priority.return_due())
+        self.bus.interrupt = "before"
+        with self.assertRaises(PowerLoss):
+            self.apply()
+        self.restart()
+        self.assertEqual(self.status()["alert"], "return_not_confirmed")
         self.assertFalse(self.apply())
         self.assertEqual(self.bus.writes, [(60, 0)])
+
+    def test_acknowledged_return_with_conflicting_readback_is_not_replayed(self):
+        self.start()
+        self.bus.registers[427] = 0
+        self.poll()
+        self.assertTrue(self.apply())
+        self.bus.registers[60] = 0
+        self.restart()
+        self.assertEqual(self.status()["alert"], "return_not_confirmed")
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0), (60, 1)])
+
+    def test_unattributed_start_can_be_resolved_by_explicit_manual_return(self):
+        self.send()
+        self.bus.interrupt = "after"
+        with self.assertRaises(PowerLoss):
+            self.apply()
+        self.restart(manual_enabled=False)
+        self.assertEqual(self.status()["alert"], "start_attribution_missing")
+        self.assertFalse(self.apply())
+        self.manual()
+        self.assertTrue(self.apply())
+        self.poll()
+        self.assertEqual(self.status()["return_source"], "manual")
+        self.assertEqual(self.status()["state"], "restored")
+        self.assertIsNone(self.status()["alert"])
+        self.assertEqual(self.bus.writes, [(60, 0), (60, 1)])
 
     def test_link_loss_at_deadline_then_restoration_without_restarting_same_charge(self):
         command = self.start(duration=20)

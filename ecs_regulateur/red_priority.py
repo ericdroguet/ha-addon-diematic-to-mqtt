@@ -20,6 +20,14 @@ def identifier(value):
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value) is not None
 
 
+def hp_deadline(now):
+    local = datetime.fromtimestamp(now, ZoneInfo("Europe/Paris"))
+    if not 6 <= local.hour < 22:
+        return None
+    end = local.replace(hour=22, minute=0, second=0, microsecond=0).timestamp()
+    return min(end, now+MAX_SECONDS)
+
+
 def bridge_reading(records, now):
     item = records.get(PROOF, {})
     attrs = item.get("attributes")
@@ -30,6 +38,13 @@ def bridge_reading(records, now):
             or attrs.get("hot_water_pump") not in ("on", "off")):
         return None
     return attrs
+
+
+def relative_confirmed(proof):
+    if proof is None or type(proof.get("ecs_priority")) is not int or proof["ecs_priority"] != 1:
+        return False
+    bridge = proof.get("ecs_priority_override", {})
+    return isinstance(bridge, dict) and bridge.get("state", "idle") in TERMINAL
 
 
 class RedPriority:
@@ -43,10 +58,14 @@ class RedPriority:
             data = json.loads(self.path.read_text())
             if data is not None:
                 if (not isinstance(data, dict) or not identifier(data.get("id"))
-                        or type(data.get("on_at")) is not int or data["on_at"] <= 0
+                        or type(data.get("on_at")) is not int or not 0 < data["on_at"] < 1e11
                         or (data.get("off_at") is not None and (type(data["off_at"]) is not int
                             or data["off_at"] <= data["on_at"]))):
                     raise ValueError("invalid red ECS journal")
+                # The previous candidate only recorded pump times. Never reconstruct a new HP window in HC.
+                data.setdefault("deadline", hp_deadline(data["on_at"]) or data["on_at"])
+                if type(data["deadline"]) not in (int, float) or not 0 < data["deadline"] <= data["on_at"]+MAX_SECONDS:
+                    raise ValueError("invalid red ECS deadline")
                 self.record = data
         except FileNotFoundError:
             pass
@@ -93,28 +112,30 @@ class RedPriority:
                 or bridge["value"] != 1 or not isinstance(topic, str) or not topic.endswith(TOPIC_SUFFIX)
                 or len(topic) <= len(TOPIC_SUFFIX) or any(c in "#+" or ord(c) < 32 for c in topic)):
             return None
-        local = datetime.fromtimestamp(now, ZoneInfo("Europe/Paris"))
-        end = local.replace(hour=22, minute=0, second=0, microsecond=0).timestamp()
-        if not 6 <= local.hour < 22:
+        deadline = hp_deadline(now)
+        if deadline is None:
             return None
         data = {"id": uuid4().hex, "gate": bridge["gate"], "issued_at": now,
-                "deadline": min(end, now + MAX_SECONDS)}
-        self.save({"id": data["id"], "on_at": proof["read_at"], "off_at": None})
+                "deadline": deadline}
+        self.save({"id": data["id"], "on_at": proof["read_at"], "off_at": None, "deadline": deadline})
         return {"topic": topic, "payload": json.dumps(data), "qos": 1, "retain": False}
 
-    def handoff(self, proof, temp, rearm_below):
-        """Keep the finishing fuel charge intact, then wait for a new cold draw."""
+    def handoff(self, proof, now, temp, rearm_below):
+        """An expired or ended red charge falls back to fuel at 50 °C."""
         if self.invalid:
-            return 55, "journal_dérogation_rouge_invalide"
+            return "red_incident", 50, "journal_dérogation_rouge_invalide"
+        relative = relative_confirmed(proof)
         if self.record is None:
+            if self.enabled and not relative:
+                return "red_incident", 50, "priorité_relative_non_confirmée"
             return None
-        bridge = proof.get("ecs_priority_override", {}) if proof else {}
-        if (proof is None or self.record["off_at"] is None or proof["read_at"] < self.record["off_at"]
-                or type(proof.get("ecs_priority")) is not int or proof["ecs_priority"] not in (1, 2)
-                or not isinstance(bridge, dict) or bridge.get("state", "idle") not in TERMINAL):
-            return 55, "attente_fin_charge_rouge_et_priorité"
-        new_charge = proof["hot_water_pump"] == "on" and proof["read_at"] > self.record["off_at"]
+        off_at = self.record["off_at"]
+        if off_at is None and now < self.record["deadline"]:
+            return "red_handoff", 55, "attente_fin_charge_rouge"
+        if not relative or off_at is None or proof["read_at"] < off_at:
+            return "red_incident", 50, "retour_priorité_relative_ou_fin_charge_non_confirmé"
+        new_charge = proof["hot_water_pump"] == "on" and proof["read_at"] > off_at
         if not new_charge and (temp is None or temp >= rearm_below):
-            return 50, "attente_nouveau_soutirage_après_charge_rouge"
+            return "red_handoff", 50, "attente_nouveau_soutirage_après_charge_rouge"
         self.save(None)
         return None

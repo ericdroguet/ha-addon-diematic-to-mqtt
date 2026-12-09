@@ -17,8 +17,10 @@ COMMAND = "advanced/60/temporary/set"
 MAX_SECONDS = 30 * 60
 REQUEST_SECONDS = 30
 FRESH_SECONDS = 120
-IN_FLIGHT = {"queued", "starting", "await_start", "active", "returning", "await_return", "uncertain"}
+IN_FLIGHT = {"queued", "starting", "await_start", "active", "returning", "await_return", "return_retry", "uncertain"}
 TERMINAL = {"restored", "relative_observed", "external", "rejected"}
+MAX_RETURN_ATTEMPTS = 2
+OPERATOR_PHASES = {"active", "return_retry", "uncertain"}
 LOG = logging.getLogger(__name__)
 
 
@@ -59,6 +61,11 @@ class EcsOverride:
             data = json.loads(self.path.read_text())
             if not self.valid_record(data):
                 raise ValueError("invalid journal")
+            # The first candidate could only enter these phases after a confirmed start.
+            return_phase = data["phase"] in {"returning", "await_return"}
+            old_return_failure = data["phase"] == "uncertain" and data.get("reason") == "return_not_confirmed"
+            data.setdefault("start_confirmed", data["phase"] == "active" or return_phase or old_return_failure)
+            data.setdefault("return_attempts", int(return_phase or old_return_failure))
             self.record = data
         except FileNotFoundError:
             pass
@@ -68,7 +75,10 @@ class EcsOverride:
         if self.record:
             self.set_deadline()
             if self.record["phase"] == "queued":
-                self.save(phase="rejected", reason="restart_before_start")
+                try:
+                    self.save(phase="rejected", reason="restart_before_start")
+                except OSError:
+                    pass  # Keep the failed journal visible through status().
 
     @staticmethod
     def valid_record(data):
@@ -76,6 +86,10 @@ class EcsOverride:
                 or not isinstance(data.get("phase"), str) or data["phase"] not in IN_FLIGHT | TERMINAL
                 or not all(timestamp(data.get(k)) for k in ("issued_at", "deadline", "on_at"))
                 or "off_at" not in data
+                or type(data.get("start_confirmed", False)) is not bool
+                or type(data.get("return_attempts", 0)) is not int or data.get("return_attempts", 0) < 0
+                or data.get("manual_until") is not None and not timestamp(data["manual_until"])
+                or data.get("last_manual_at") is not None and not timestamp(data["last_manual_at"])
                 or data.get("write_at") != 0 and not timestamp(data.get("write_at"))):
             return False
         off = data.get("off_at")
@@ -146,7 +160,13 @@ class EcsOverride:
             self.gate = uuid4().hex
         self.sample = (at, actual, pump, heating)
         self.unverified = None
-        if self.record is None or self.corrupt:
+        if self.corrupt:
+            return
+        if self.record is None:
+            if self.enabled and actual == 0:
+                self.save(schema=1, phase="uncertain", reason="unowned_zero", id=uuid4().hex,
+                          issued_at=at, deadline=at+MAX_SECONDS, on_at=at, off_at=None,
+                          write_at=0, start_confirmed=False, return_attempts=0)
             return
         phase = self.record["phase"]
         changes = {}
@@ -154,8 +174,9 @@ class EcsOverride:
             changes["off_at"] = at
         if actual is not None and at >= self.record.get("write_at", 0):
             if phase == "await_start":
-                changes.update(phase="active" if actual == 0 else "rejected", reason="start_readback")
-            elif phase in ("starting", "uncertain") and actual != 0:
+                changes.update(phase="active" if actual == 0 else "rejected", reason="start_readback",
+                               start_confirmed=actual == 0)
+            elif phase in ("starting", "uncertain", "return_retry") and actual != 0:
                 changes.update(phase="external", reason="priority_changed_or_never_applied")
             elif phase == "starting":
                 changes.update(phase="uncertain", reason="start_attribution_missing")
@@ -167,8 +188,14 @@ class EcsOverride:
                     changes.update(phase=result, reason="relative_priority_readback")
                 elif actual == 2:
                     changes.update(phase="external", reason="manual_priority_observed")
+                elif (phase == "returning" and self.record["start_confirmed"]
+                      and self.record["return_attempts"] < MAX_RETURN_ATTEMPTS):
+                    changes.update(phase="return_retry", reason="resume_confirmed_return")
                 else:
                     changes.update(phase="uncertain", reason="return_not_confirmed")
+            elif self.enabled and phase in TERMINAL and actual == 0:
+                changes.update(phase="uncertain", reason="unowned_zero", start_confirmed=False,
+                               on_at=at, off_at=None, manual_until=None)
         if changes:
             self.save(**changes)
 
@@ -189,7 +216,9 @@ class EcsOverride:
                 or not now < deadline <= issued + MAX_SECONDS):
             return False
         self.save(schema=1, phase="queued", reason="request_recorded", id=cmd_id, issued_at=issued,
-                  deadline=deadline, on_at=self.sample[0], off_at=None, gate=self.gate, write_at=0)
+                  deadline=deadline, on_at=self.sample[0], off_at=None, gate=self.gate, write_at=0,
+                  start_confirmed=False, return_attempts=0, manual_until=None, last_manual_at=None,
+                  return_source=None)
         self.set_deadline()
         return True
 
@@ -200,9 +229,29 @@ class EcsOverride:
     def start_expired(self):
         return self.expired() or time.time() - self.record["issued_at"] >= REQUEST_SECONDS
 
+    def manual_due(self):
+        until = self.record.get("manual_until")
+        return (self.record["phase"] in OPERATOR_PHASES and until is not None
+                and 0 < until-time.time() <= REQUEST_SECONDS)
+
+    def manual_ready(self):
+        if (self.corrupt or self.record is None or self.record["phase"] not in OPERATOR_PHASES
+                or self.manual_due() or not self.fresh() or self.sample[1] != 0):
+            return False
+        last = self.record.get("last_manual_at")
+        return last is None or time.time()-last >= REQUEST_SECONDS
+
+    def enqueue_manual_return(self):
+        if not self.manual_ready():
+            return False
+        now = time.time()
+        self.save(manual_until=now+REQUEST_SECONDS, last_manual_at=now)
+        return True
+
     def return_due(self):
-        return (not self.corrupt and self.record is not None and self.record["phase"] == "active"
-                and (self.expired() or self.record["off_at"] is not None))
+        return (not self.corrupt and self.record is not None and (
+            self.manual_due() or self.record["phase"] == "return_retry"
+            or self.record["phase"] == "active" and (self.expired() or self.record["off_at"] is not None)))
 
     def apply(self, bus, panel, master_started):
         if self.corrupt or self.record is None:
@@ -235,10 +284,28 @@ class EcsOverride:
         if time.time() - master_started > 1.0 or starting and self.start_expired():
             return True
 
-        reason = "start" if starting else ("deadline" if self.expired() else "pump_finished")
-        self.save(phase="starting" if starting else "returning", reason=reason, write_at=time.time())
-        if time.time() - master_started > 1.0 or starting and self.start_expired():
-            self.save(phase="rejected" if starting else "active", reason="master_window_expired")
+        previous = self.record
+        manual_until = None
+        changes = {}
+        if starting:
+            reason = "start"
+        else:
+            if not self.return_due():
+                return True  # The explicit command expired during preflight.
+            manual = self.manual_due()
+            manual_until = previous.get("manual_until") if manual else None
+            reason = ("manual_return" if manual else "resume_confirmed_return" if phase == "return_retry"
+                      else "deadline" if self.expired() else "pump_finished")
+            source = "manual" if manual else "recovery" if phase == "return_retry" else "automatic"
+            changes.update(return_attempts=previous["return_attempts"]+1, manual_until=None, return_source=source)
+        self.save(phase="starting" if starting else "returning", reason=reason, write_at=time.time(), **changes)
+        if (time.time() - master_started > 1.0 or starting and self.start_expired()
+                or manual_until is not None and not 0 < manual_until-time.time() <= REQUEST_SECONDS):
+            if starting:
+                self.save(phase="rejected", reason="master_window_expired")
+            else:
+                self.save(**{**previous, "manual_until": manual_until,
+                             "return_source": previous.get("return_source")})
             return True
         try:
             acknowledged = bool(bus.masterWriteAnalog(panel, ADDRESS, [0 if starting else 1]))
@@ -256,9 +323,13 @@ class EcsOverride:
         record = self.record or {}
         phase = record.get("phase", "idle")
         reason = record.get("reason")
+        alert = ("journal" if self.corrupt else reason if phase == "uncertain" else None)
         if self.corrupt or self.unverified or phase in {"starting", "returning"}:
             phase, reason = "uncertain", self.unverified or ("journal" if self.corrupt else reason)
         elif self.busy() and (not self.fresh() or self.sample[1] is None):
             phase, reason = "uncertain", "no_fresh_modbus_read"
+        if alert is None and phase == "uncertain" and self.record:
+            alert = reason
         return {"state": phase, "reason": reason, "id": record.get("id"), "ready": self.ready(),
-                "value": self.sample[1] if self.fresh() else None, "gate": self.gate}
+                "value": self.sample[1] if self.fresh() else None, "gate": self.gate,
+                "return_source": record.get("return_source"), "alert": alert}

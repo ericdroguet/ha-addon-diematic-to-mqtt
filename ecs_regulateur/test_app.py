@@ -236,8 +236,8 @@ class MainLoopTest(unittest.TestCase):
         core.bridge_state = "uncertain"
         core.commands.clear()
         commands, logs, _ = self.run_loop(core, red=True, red_record=saved)
-        self.assertEqual(commands, [])
-        self.assertIn("attente_fin_charge_rouge_et_priorité", logs)
+        self.assertEqual([data["value"] for path, data in commands], [50, 50])
+        self.assertIn('"phase": "red_incident"', logs)
 
         core.states[app.PUMP] = "off"
         core.priority = 1
@@ -245,7 +245,8 @@ class MainLoopTest(unittest.TestCase):
         core.proof_at = start  # A late OFF older than the stored last ON.
         core.commands.clear()
         commands, _, _ = self.run_loop(core, red=True, red_record=core.red_record)
-        self.assertEqual(commands, [])
+        self.assertTrue(all(path == "/services/number/set_value" and data["value"] == 50
+                            for path, data in commands))
         self.assertIsNone(core.red_record["off_at"])
 
         core.proof_at = None
@@ -270,6 +271,62 @@ class MainLoopTest(unittest.TestCase):
         self.assertTrue(all(path == "/services/number/set_value" and data["value"] == 50
                             for path, data in commands))
         self.assertIsNone(core.red_record)
+
+    def test_legacy_red_incident_exits_handoff_but_waits_for_relative_and_a_new_charge(self):
+        core = self.red_core()
+        start = core.now
+        self.run_loop(core, red=True)
+        legacy = core.red_record
+        del legacy["deadline"]
+        core.now = start+90*60
+        core.priority = 0
+        core.bridge_state = "uncertain"
+        core.states.update({app.PERIOD: "hc", app.PUMP: "off", app.TEMP: "52"})
+        for _ in range(2):
+            core.commands.clear()
+            commands, logs, _ = self.run_loop(core, red=True, red_record=legacy)
+            self.assertEqual([data["value"] for _, data in commands], [50, 50])
+            self.assertIn('"phase": "red_incident"', logs)
+            legacy = core.red_record
+        core.priority = 2
+        core.bridge_state = "external"
+        core.commands.clear()
+        _, logs, _ = self.run_loop(core, red=True, red_record=legacy)
+        self.assertIn('"phase": "red_incident"', logs)
+
+        core.priority = 1
+        core.bridge_state = "relative_observed"
+        core.commands.clear()
+        commands, logs, _ = self.run_loop(core, red=True, red_record=core.red_record)
+        self.assertEqual([data["value"] for _, data in commands], [50, 50])
+        self.assertIn("attente_nouveau_soutirage_après_charge_rouge", logs)
+
+        core.states[app.PUMP] = "on"
+        core.commands.clear()
+        _, logs, budget = self.run_loop(core, red=True, red_record=core.red_record)
+        self.assertIsNone(core.red_record)
+        self.assertIn('"phase": "fuel"', logs)
+        core.states.update({app.PUMP: "off", app.DAY: "50", app.NIGHT: "50"})
+        for report in core.live.values():
+            report["last_reported"] = core.stamp(-1)
+        core.commands.clear()
+        commands, _, _ = self.run_loop(core, red=True, budget=budget)
+        self.assertEqual([path for path, _ in commands], ["/services/timer/start", "/services/switch/turn_on"])
+
+    def test_loss_of_relative_priority_during_electric_arming_blocks_contactor(self):
+        core = self.red_core()
+        core.now += 45
+        core.states.update({app.PERIOD: "hc", app.PUMP: "off", app.TEMP: "52",
+                            app.DAY: "50", app.NIGHT: "50"})
+
+        def lose_priority():
+            core.priority = 0
+            core.bridge_state = "uncertain"
+
+        core.after_timer = lose_priority
+        commands, logs, _ = self.run_loop(core, red=True)
+        self.assertEqual([path for path, _ in commands], ["/services/timer/start", "/services/timer/cancel"])
+        self.assertIn("relecture_priorité_relative_ou_pompe_non_confirmée", logs)
 
     def test_red_peak_priority_is_off_by_default(self):
         core = self.red_core()
