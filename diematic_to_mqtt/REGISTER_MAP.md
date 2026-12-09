@@ -71,3 +71,32 @@ Le changement est persistant côté chaudière. Pour un essai, noter la valeur
 initiale, fixer une échéance, puis rétablir la valeur à la fin ou au panneau
 si la liaison est indisponible. Cette version ne crée aucune programmation
 ni retour automatique, et ne modifie pas les autres applications.
+
+## 1.1.19 — dérogation temporaire de priorité ECS
+
+Le candidat ajoute `diematic3_ecs_priority_temporary`, désactivée par défaut
+et indépendante de la commande manuelle. Le pont n'accepte qu'une demande
+non retenue et datée sur `<topic_prefix>/advanced/60/temporary/set`, avec
+l'identifiant de la charge fourni à la dernière lecture confirmée. Avant
+le passage de 1 à 0, il vérifie la pompe ECS, les consignes à 55 °C,
+le ballon à 50 °C ou plus, puis relit le registre 60 dans le créneau maître.
+Le journal durable attribue la dérogation après accusé et relecture de 0.
+
+Le retour normal attend un OFF de la commande de pompe ECS (427, bit 5)
+issu d'une lecture complète plus récente que le dernier ON. Le pont ne
+déduit pas l'arrêt de la pompe de la température. À défaut d'OFF, il tente
+le retour à l'échéance locale, fixée à 30 minutes après la demande au plus
+et bornée à la fin de la plage HP par le régulateur. La restitution est
+prioritaire dans le prochain créneau maître disponible. Seule une relecture
+à 1 après accusé donne le statut `restored`. Les états `uncertain` et
+`relative_observed` distinguent l'absence de preuve d'une lecture à 1
+dont l'écriture n'a pas été attribuée. Une modification manuelle détectée
+n'est pas écrasée.
+
+Une liaison absente ou un pont arrêté empêche le retour tant que la lecture
+et le créneau maître ne sont pas disponibles. Le journal permet la reprise
+d'une dérogation attribuée, même si les nouvelles demandes sont désactivées.
+Une interruption entre écriture et accusé durable peut laisser le registre
+à 0 sans attribution certaine. Le pont signale alors l'incertitude et ne
+réémet pas l'écriture. Le protocole Modbus ne fournit ni compare-and-swap ni
+identité de l'auteur d'une écriture locale de même valeur.

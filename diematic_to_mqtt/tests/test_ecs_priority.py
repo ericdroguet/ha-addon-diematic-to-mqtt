@@ -1,6 +1,8 @@
 import importlib
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -142,3 +144,228 @@ class PriorityTest(unittest.TestCase):
         self.assertFalse(self.command.enqueue(b"1", False))
         self.assertFalse(self.command.apply(self.bus, 10, self.clock))
         self.bus.masterWriteAnalog.assert_called_once()
+
+
+class PowerLoss(BaseException):
+    pass
+
+
+class SimulatedModbus:
+    def __init__(self):
+        self.registers = {59: 550, 60: 1, 62: 500, 96: 550, 427: 32}
+        self.writes = []
+        self.link = True
+        self.preflight_available = True
+        self.interrupt = None
+
+    def masterReadAnalog(self, panel, address, count, timeout=None):
+        if self.link and (address != 60 or self.preflight_available):
+            return {i: self.registers.get(i, 0) for i in range(address, address + count)}
+
+    def masterWriteAnalog(self, panel, address, values):
+        if self.interrupt == "before":
+            raise PowerLoss()
+        self.writes.append((address, values[0]))
+        self.registers[address] = values[0]
+        if self.interrupt == "after":
+            raise PowerLoss()
+        return True
+
+
+class OverrideIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "override.json"
+        self.bridge = importlib.import_module("Diematic32MQTT")
+        panel_class = self.bridge.Diematic3Panel.Diematic3Panel
+        self.panel = panel_class.__new__(panel_class)
+        self.panel.registers = {}
+        self.panel.regulatorAddress = 10
+        self.panel.availability = True
+        self.panel.zoneCPump = 0
+        self.bus = SimulatedModbus()
+        self.panel.modBusInterface = self.bus
+        self.now = 1800000000
+        for name in ("time", "monotonic"):
+            timer = patch(f"ecs_override.time.{name}", side_effect=lambda: self.now)
+            timer.start()
+            self.addCleanup(timer.stop)
+        globals_ = patch.multiple(self.bridge, create=True, regulatorType="Diematic3", panel=self.panel,
+                                  mqttTopicPrefix="test", logger=Mock())
+        globals_.start()
+        self.addCleanup(globals_.stop)
+        self.restart()
+
+    def restart(self, enabled=True):
+        self.panel.ecs_priority = EcsPriority()
+        self.panel.ecs_priority.enabled = True
+        self.panel.ecs_priority.configure_override(self.path, enabled)
+        self.bus.interrupt = None
+        self.poll()
+
+    def poll(self):
+        self.now += 1
+        self.assertTrue(self.panel.refreshRegisters())
+
+    def status(self):
+        return json.loads(self.bridge.read_confirmation(self.panel, self.now))["ecs_priority_override"]
+
+    def send(self, payload=None, *, retain=False, duration=600, command_id="a"*32):
+        msg = SimpleNamespace(topic="test/advanced/60/temporary/set", retain=retain,
+                              payload=payload or json.dumps({"id": command_id, "gate": self.status()["gate"],
+                                  "issued_at": self.now, "deadline": self.now + duration}).encode())
+        self.bridge.paramSet(None, None, msg)
+        return msg.payload
+
+    def apply(self):
+        return self.panel.ecs_priority.apply(self.bus, self.panel.regulatorAddress, self.now)
+
+    def start(self, duration=600):
+        command = self.send(duration=duration)
+        self.assertTrue(self.apply())
+        self.assertEqual(self.status()["state"], "await_start")
+        self.poll()
+        self.assertEqual(self.status()["state"], "active")
+        return command
+
+    def test_one_write_each_and_late_off_does_not_end_the_cycle(self):
+        self.send(retain=True)
+        self.assertFalse(self.apply())
+        old_off = {**self.bus.registers, 427: 0}
+        old_at = self.now
+        self.poll()
+        command = self.start()
+        self.send(command)
+        self.assertFalse(self.panel.ecs_priority.enqueue(b"1", False))
+        self.bus.registers[62] = 550
+        self.poll()
+        self.panel.ecs_priority.observe_poll(old_off, old_at)
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0)])
+        self.bus.registers[427] = 0  # OFF after post-circulation.
+        self.poll()
+        self.assertTrue(self.apply())
+        self.assertEqual(self.status()["state"], "await_return")
+        self.poll()
+        self.assertEqual(self.status()["state"], "restored")
+        self.send(command)
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0), (60, 1)])
+
+    def test_restart_with_queued_request_drops_it_without_writing(self):
+        command = self.send()
+        self.restart()
+        self.send(command)
+        self.assertFalse(self.apply())
+        self.assertFalse(self.status()["ready"])
+        self.assertEqual(self.status()["state"], "rejected")
+        self.assertEqual(self.bus.writes, [])
+
+    def test_restart_between_intent_and_ack_does_not_claim_ownership(self):
+        for where in ("before", "after"):
+            with self.subTest(where=where):
+                self.send(command_id=("a" if where == "before" else "b")*32)
+                self.bus.interrupt = where
+                with self.assertRaises(PowerLoss):
+                    self.apply()
+                self.restart()
+                self.assertEqual(self.status()["state"], "external" if where == "before" else "uncertain")
+                self.bus.registers[427] = 0
+                self.poll()
+                self.assertFalse(self.apply())
+                self.assertEqual(self.bus.writes, [] if where == "before" else [(60, 0)])
+                self.bus.registers.update({60: 1, 427: 32})
+                self.poll()
+
+    def test_restart_after_ack_for_start_and_return(self):
+        self.send()
+        self.assertTrue(self.apply())
+        self.restart(enabled=False)
+        self.assertEqual(self.status()["state"], "active")
+        self.bus.registers[427] = 0
+        self.poll()
+        self.assertTrue(self.apply())
+        self.restart(enabled=False)
+        self.assertEqual(self.status()["state"], "restored")
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0), (60, 1)])
+
+    def test_restart_after_unacknowledged_return_reads_relative_without_replay(self):
+        self.start()
+        self.bus.registers[427] = 0
+        self.poll()
+        self.bus.interrupt = "after"
+        with self.assertRaises(PowerLoss):
+            self.apply()
+        self.restart()
+        self.assertEqual(self.status()["state"], "relative_observed")
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0), (60, 1)])
+
+    def test_restart_at_return_intent_leaves_unconfirmed_zero_uncertain(self):
+        self.start()
+        self.bus.registers[427] = 0
+        self.poll()
+        self.bus.interrupt = "before"
+        with self.assertRaises(PowerLoss):
+            self.apply()
+        self.restart()
+        self.assertEqual(self.status()["state"], "uncertain")
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0)])
+
+    def test_link_loss_at_deadline_then_restoration_without_restarting_same_charge(self):
+        command = self.start(duration=20)
+        self.now += 20
+        self.bus.link = False
+        self.assertFalse(self.panel.refreshRegisters())
+        self.panel.ecs_priority.invalidate()
+        self.assertEqual(self.status()["state"], "uncertain")
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0)])
+        self.bus.link = True
+        self.restart()
+        self.bus.preflight_available = False
+        self.assertTrue(self.apply())
+        self.assertEqual(self.status()["state"], "uncertain")
+        self.bus.preflight_available = True
+        self.assertTrue(self.apply())
+        self.poll()
+        self.send(command)
+        self.send(command_id="b"*32)
+        self.assertFalse(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0), (60, 1)])
+
+    def test_external_change_in_preflight_is_preserved(self):
+        self.start()
+        self.bus.registers[427] = 0
+        self.poll()
+        self.bus.registers[60] = 2
+        self.assertTrue(self.apply())
+        self.poll()
+        self.assertEqual(self.status()["state"], "external")
+        self.assertEqual(self.bus.writes, [(60, 0)])
+        self.assertEqual(self.bus.registers[60], 2)
+
+    def test_pump_preflight_refuses_if_charge_ended_after_enqueue(self):
+        self.send()
+        self.bus.registers[427] = 0
+        self.assertTrue(self.apply())
+        self.assertEqual(self.status()["state"], "rejected")
+        self.assertEqual(self.bus.writes, [])
+
+    def test_new_charge_requires_a_new_gate_and_id(self):
+        original = self.start()
+        self.bus.registers[427] = 0
+        self.poll()
+        self.assertTrue(self.apply())
+        self.poll()
+        self.bus.registers[427] = 32
+        self.poll()
+        self.send(original)
+        self.send()  # Fresh gate and timestamp, but the same ID.
+        self.assertFalse(self.apply())
+        self.send(command_id="b"*32)
+        self.assertTrue(self.apply())
+        self.assertEqual(self.bus.writes, [(60, 0), (60, 1), (60, 0)])

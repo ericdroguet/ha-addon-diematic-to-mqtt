@@ -1,5 +1,5 @@
 name: "Régulation intelligente - ECS"
-version: "0.2.3"
+version: "0.2.4"
 slug: "ecs_regulateur"
 description: "Pilotage hybride ECS fioul/électricité et Tempo"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
@@ -16,9 +16,11 @@ options:
   electric_max_minutes: 120
   rearm_below: 48
   poll_seconds: 15
+  red_peak_priority: false
 schema:
   fuel_target: "int(50,50)"
   electric_target: "int(55,55)"
   electric_max_minutes: "int(1,120)"
   rearm_below: "int(40,49)"
   poll_seconds: "int(10,60)"
+  red_peak_priority: "bool?"

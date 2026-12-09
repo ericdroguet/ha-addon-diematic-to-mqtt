@@ -58,3 +58,24 @@ après l'échéance, même si le ballon refroidit et après redémarrage de l'ad
 Le budget persiste le succès ou l'expiration. Un ancien journal sans issue ne
 prouve pas une chauffe réussie. Le réarmement, la coupure de la résistance,
 les garde-fous Tempo et le secours à l'arrêt conservent leur priorité.
+
+### 0.2.4 — dérogation de priorité en rouge HP
+
+`red_peak_priority` est désactivée par défaut. La fonction utilise le pont
+Diematic 1.1.19 avec sa dérogation temporaire activée. En rouge HP, le
+thermostat garde les deux consignes fioul à 55 °C. À partir de 50 °C,
+pendant une charge confirmée, le régulateur enregistre puis transmet
+une seule demande de priorité totale par charge. Le pont gère l'échéance
+et le retour à la priorité relative dans sa propre boucle Modbus.
+
+Au passage en HC, une charge rouge déjà engagée conserve 55 °C jusqu'à
+l'OFF confirmé de la pompe ECS et à une priorité compatible relue. Le
+régulateur retrouve ensuite la cible fioul normale de 50 °C. Un nouveau
+soutirage froid ou un nouveau cycle de pompe permet de reprendre le
+mixte habituel sans démarrer un complément pour la charge rouge terminée.
+
+Le candidat a été vérifié sur bus et transport HA simulés. Le registre
+60 et le signal de fin de post-circulation restent à confirmer sur matériel
+avant toute activation. Pour un repli ultérieur autorisé, désactiver les
+nouvelles demandes et conserver les deux journaux. Vérifier la priorité au
+panneau si le pont signale une restitution incertaine.

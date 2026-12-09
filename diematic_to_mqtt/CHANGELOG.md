@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.19
+
+- Dérogation temporaire ECS facultative, avec échéance locale, journal persistant, priorité à la restitution et contrôle du registre 60 par relecture.
+
 ## 1.1.18
 
 - Commande manuelle opt-in de la priorité ECS sur Diematic 3 (0/1), avec relecture avant et après écriture.
