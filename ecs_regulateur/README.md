@@ -67,6 +67,9 @@ thermostat garde les deux consignes fioul à 55 °C. À partir de 50 °C,
 pendant une charge confirmée, le régulateur enregistre puis transmet
 une seule demande de priorité totale par charge. Le pont gère l'échéance
 et le retour à la priorité relative dans sa propre boucle Modbus.
+Le journal du régulateur distingue l'heure de la demande de celle du
+dernier ON de pompe. Il relit aussi les journaux antérieurs en conservant
+l'échéance déjà enregistrée.
 
 Au passage en HC, l'OFF confirmé de la pompe ECS ou l'échéance locale
 met fin au maintien à 55 °C. Le repli fioul utilise 50 °C et suspend la

@@ -62,9 +62,18 @@ class RedPriority:
                         or (data.get("off_at") is not None and (type(data["off_at"]) is not int
                             or data["off_at"] <= data["on_at"]))):
                     raise ValueError("invalid red ECS journal")
-                # The previous candidate only recorded pump times. Never reconstruct a new HP window in HC.
-                data.setdefault("deadline", hp_deadline(data["on_at"]) or data["on_at"])
-                if type(data["deadline"]) not in (int, float) or not 0 < data["deadline"] <= data["on_at"]+MAX_SECONDS:
+                if "issued_at" in data:
+                    issued = data["issued_at"]
+                    if (type(issued) not in (int, float) or not 0 < issued < 1e11
+                            or issued > data["on_at"] + FRESH_SECONDS):
+                        raise ValueError("invalid red ECS request time")
+                    lower, upper = issued, issued + MAX_SECONDS
+                else:
+                    # The request could be newer than the first pump report. Keep any stored deadline.
+                    data.setdefault("deadline", hp_deadline(data["on_at"]) or data["on_at"])
+                    lower, upper = 0, data["on_at"] + FRESH_SECONDS + MAX_SECONDS
+                deadline = data.get("deadline")
+                if type(deadline) not in (int, float) or not lower < deadline <= upper:
                     raise ValueError("invalid red ECS deadline")
                 self.record = data
         except FileNotFoundError:
@@ -117,7 +126,8 @@ class RedPriority:
             return None
         data = {"id": uuid4().hex, "gate": bridge["gate"], "issued_at": now,
                 "deadline": deadline}
-        self.save({"id": data["id"], "on_at": proof["read_at"], "off_at": None, "deadline": deadline})
+        self.save({"id": data["id"], "issued_at": now, "on_at": proof["read_at"],
+                   "off_at": None, "deadline": deadline})
         return {"topic": topic, "payload": json.dumps(data), "qos": 1, "retain": False}
 
     def handoff(self, proof, now, temp, rearm_below):

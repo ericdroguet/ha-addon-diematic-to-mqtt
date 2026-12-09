@@ -225,6 +225,61 @@ class MainLoopTest(unittest.TestCase):
         commands, _, _ = self.run_loop(core, red=True, red_record=saved)
         self.assertEqual(commands, [])
 
+    def test_pump_report_ten_seconds_older_than_request_survives_restart(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                core = self.red_core()
+                core.now = datetime(2026, 12, 9, 21, 15, tzinfo=core.paris).timestamp()
+                requested_at = core.now
+                core.proof_at = requested_at-10
+                commands, _, _ = self.run_loop(core, red=True)
+                self.assertEqual([path for path, _ in commands], ["/services/mqtt/publish"])
+                saved = core.red_record
+                self.assertEqual(saved["issued_at"], requested_at)
+                self.assertEqual(saved["on_at"], requested_at-10)
+                self.assertEqual(saved["deadline"], requested_at+30*60)
+                if legacy:
+                    saved.pop("issued_at", None)
+
+                core.now = datetime(2026, 12, 9, 22, 1, tzinfo=core.paris).timestamp()
+                core.proof_at = None
+                core.bridge_state = "restored"
+                core.states.update({app.PERIOD: "hc", app.PUMP: "off", app.TEMP: "52"})
+                core.commands.clear()
+                commands, logs, _ = self.run_loop(core, red=True, red_record=saved)
+                self.assertIn("attente_nouveau_soutirage_après_charge_rouge", logs)
+                self.assertEqual([path for path, _ in commands], ["/services/number/set_value"]*2)
+                self.assertIsNotNone(core.red_record["off_at"])
+                self.assertEqual(core.red_record["deadline"], saved["deadline"])
+
+                core.states.update({app.TEMP: "47", app.DAY: "50", app.NIGHT: "50"})
+                core.commands.clear()
+                _, _, budget = self.run_loop(core, red=True, red_record=core.red_record)
+                self.assertIsNone(core.red_record)
+
+                core.states.update({app.TEMP: "52", app.DAY: "50", app.NIGHT: "50"})
+                for report in core.live.values():
+                    report["last_reported"] = core.stamp(-1)
+                core.commands.clear()
+                commands, _, _ = self.run_loop(core, red=True, budget=budget)
+                self.assertEqual([path for path, _ in commands],
+                                 ["/services/timer/start", "/services/switch/turn_on"])
+
+    def test_newer_on_report_does_not_extend_original_request_deadline(self):
+        core = self.red_core()
+        core.now = datetime(2026, 12, 9, 21, 15, tzinfo=core.paris).timestamp()
+        self.run_loop(core, red=True, loops=2)
+        saved = core.red_record
+        self.assertGreater(saved["on_at"], saved["issued_at"])
+        saved["deadline"] += 1
+
+        core.now = datetime(2026, 12, 9, 22, 1, tzinfo=core.paris).timestamp()
+        core.states.update({app.PERIOD: "hc", app.PUMP: "off", app.TEMP: "52"})
+        core.bridge_state = "restored"
+        core.commands.clear()
+        _, logs, _ = self.run_loop(core, red=True, red_record=saved)
+        self.assertIn("journal_dérogation_rouge_invalide", logs)
+
     def test_peak_to_offpeak_keeps_charge_until_fresh_off_and_avoids_same_cycle(self):
         core = self.red_core()
         start = core.now
@@ -278,6 +333,7 @@ class MainLoopTest(unittest.TestCase):
         self.run_loop(core, red=True)
         legacy = core.red_record
         del legacy["deadline"]
+        del legacy["issued_at"]
         core.now = start+90*60
         core.priority = 0
         core.bridge_state = "uncertain"
