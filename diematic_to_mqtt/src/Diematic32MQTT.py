@@ -10,8 +10,10 @@ import json
 from diagnostics import OUTPUTS, diagnostic_messages, raw_snapshot
 from advanced_settings import SETTINGS, EXPERIMENTAL_SETTINGS, RETIRED_SETTINGS, decode
 from circuit_c_commands import TOPIC_SUFFIX, REGISTERS, permanent_day
+from ecs_override import COMMAND as ECS_OVERRIDE_COMMAND
 from ecs_priority import (ADDRESS as ECS_PRIORITY_ADDRESS, TOPIC as ECS_PRIORITY_TOPIC,
-    COMMAND as ECS_PRIORITY_COMMAND, WRITE_AVAILABILITY as ECS_PRIORITY_AVAILABILITY)
+    ATTENTION as ECS_PRIORITY_ATTENTION, COMMAND as ECS_PRIORITY_COMMAND,
+    WRITE_AVAILABILITY as ECS_PRIORITY_AVAILABILITY)
 import time,datetime
 
 
@@ -85,6 +87,15 @@ def read_confirmation(panel, now, command_topic=None):
 		word=reg.get(address)
 		if type(word) is int and 0<=word<0xFFFF and (key!='zone_c_pump' or panel.zoneCPump is not None):
 			data[key]='on' if word & (1<<bit) else 'off'
+	priority = getattr(panel, 'ecs_priority', None)
+	priority_code = reg.get(ECS_PRIORITY_ADDRESS)
+	if type(priority_code) is int and priority_code in (0, 1, 2):
+		data['ecs_priority'] = priority_code
+	if priority is not None:
+		status = priority.override_status()
+		if status is not None:
+			data['ecs_priority_override'] = status
+			data['ecs_priority_command_topic'] = mqttTopicPrefix + '/' + ECS_OVERRIDE_COMMAND
 	if command_topic:
 		data['zone_c_command_topic'] = command_topic
 		data['zone_c_owners'], data['zone_c_bridge'] = panel.circuit_commands.evidence(reg)
@@ -101,6 +112,15 @@ def read_confirmation(panel, now, command_topic=None):
 				if value is not None:
 					data[key] = float(value)
 	return json.dumps(data,separators=(',',':'))
+
+def publish_ecs_attention(priority):
+	status = priority.override_status()
+	if status is not None:
+		alert = status["alert"]
+		action = "Vérifier la priorité ECS. Demander le retour à 1 ou le rétablir au tableau hors liaison." if alert else None
+		buffer.update(ECS_PRIORITY_ATTENTION, json.dumps({"status": alert or "ok", "action": action}))
+	return status
+
 
 def diematicPublish(self):
 	def floatValue(parameter):
@@ -173,10 +193,11 @@ def diematicPublish(self):
 			buffer.update(topic, value)
 		for topic, value in self.advanced_probe.messages(self.availability).items():
 			buffer.update(topic, value)
-		if self.ecs_priority.enabled:
+		if self.ecs_priority.exposes_number():
 			actual = self.registers.get(ECS_PRIORITY_ADDRESS) if self.availability else None
 			buffer.update(ECS_PRIORITY_TOPIC + "/confirmed", str(actual) if type(actual) is int and actual in (0, 1) else "")
 		buffer.update(ECS_PRIORITY_AVAILABILITY, ONLINE if self.availability and self.ecs_priority.ready() else OFFLINE)
+		priority_status = publish_ecs_attention(self.ecs_priority)
 	if publishRawRegisters:
 		buffer.update('raw/registers', raw_snapshot(self.registers, self.availability, True))
 
@@ -185,7 +206,8 @@ def diematicPublish(self):
 		topic = mqttTopicPrefix + TOPIC_SUFFIX if self.verified_circuit_c else None
 		proof = read_confirmation(self, time.time(), topic)
 		previous=buffer.buffer.get('diagnostic/readConfirmation')
-		if (self.verified_circuit_c or not self.availability or previous is None
+		if (self.verified_circuit_c or priority_status is not None
+			or not self.availability or previous is None
 			or previous['last_sent'] is None or time.monotonic()-previous['last_sent']>=TELEMETRY_HEARTBEAT_SECONDS):
 			buffer.update('diagnostic/readConfirmation', proof)
 	#send MQTT messages
@@ -235,8 +257,11 @@ def sendDiscoveryMessages():
 			hassio.addSensor(object_id, label, 'temperature' if unit == '°C' else None,
 				f'advanced/{address}', None, unit, shortAvailabilityTopic=f'advanced/{address}/availability')
 
-		if panel.ecs_priority.enabled:
+		if panel.ecs_priority.exposes_number():
 			hassio.addNumber("ecs_priority_set", "Priorité ECS (0 totale / 1 relative)", ECS_PRIORITY_TOPIC + "/confirmed", ECS_PRIORITY_COMMAND, 0, 1, 1, None, shortAvailabilityTopic=ECS_PRIORITY_AVAILABILITY)
+		if panel.ecs_priority.override_status() is not None:
+			hassio.addSensor('ecs_priority_attention', 'Priorité ECS — intervention requise', None,
+				ECS_PRIORITY_ATTENTION, '{{ value_json.status }}', None, jsonAttributes=True, keepStateOffline=True)
 
 		if self_advanced_write_enabled():
 			hassio.addNumber('trial_valve_band_set', "Bande V3V - réglage manuel", 'advanced/266', 'advanced/266/set', 4, 16, 1, "K", shortAvailabilityTopic='advanced/266/availability')
@@ -291,12 +316,16 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 	logger.info('Connected to MQTT broker');
 	#subscribe to control messages with Q0s of 2
 	client.subscribe(mqttTopicPrefix+'/+/+/set',2);
+	if regulatorType == 'Diematic3':
+		client.subscribe(mqttTopicPrefix + '/' + ECS_OVERRIDE_COMMAND, 1)
 	client.subscribe(mqttTopicPrefix+'/date/set',2);
 	if hassioDiscoveryEnable:
 		client.subscribe(hassioDiscoveryPrefix+'/status',2);
 	#clear buffer and inform client that status is still Offline
 	buffer.clear();
 	buffer.update('status','Offline');
+	if regulatorType == 'Diematic3':
+		publish_ecs_attention(panel.ecs_priority)
 	buffer.send();
 	# Invalidate retained diagnostics until the next successful refresh.
 	if regulatorType == 'Diematic3':
@@ -316,7 +345,7 @@ def on_disconnect(client, userdata, flags, reason_code, properties=None):
 	client.brokerConnected=False;
 	logger.error('Disconnected from MQTT broker');
 	if regulatorType == 'Diematic3':
-		panel.ecs_priority.invalidate()
+		panel.ecs_priority.invalidate(modbus=False)
 	
 def modeSet(client, userdata, message):
 	#table for topic to attribute bind
@@ -389,6 +418,9 @@ def paramSet(client, userdata, message):
 		if message.topic == mqttTopicPrefix + TOPIC_SUFFIX:
 			if regulatorType == 'Diematic3' and panel.verified_circuit_c:
 				panel.circuit_commands.enqueue(message.payload, message.retain, time.time())
+		elif message.topic == mqttTopicPrefix + '/' + ECS_OVERRIDE_COMMAND:
+			if regulatorType == 'Diematic3' and panel.availability:
+				panel.ecs_priority.enqueue_override(message.payload, message.retain)
 		elif message.topic == mqttTopicPrefix + '/' + ECS_PRIORITY_COMMAND:
 			if regulatorType != 'Diematic3' or not panel.availability or not panel.ecs_priority.enqueue(message.payload, message.retain):
 				logger.info('ECS priority command not queued (not needed or unavailable)')
@@ -486,6 +518,8 @@ if __name__ == '__main__':
 			panel.advanced_probe.enabled = config.getboolean('Boiler','advancedRead',fallback=False)
 			panel.verified_circuit_c = config.getboolean('Boiler','verifiedCircuitC',fallback=False)
 			panel.ecs_priority.enabled = config.getboolean('Boiler','ecsPriorityWrite',fallback=False)
+			panel.ecs_priority.configure_override('/data/ecs_priority_override.json',
+				config.getboolean('Boiler','ecsPriorityTemporary',fallback=False))
 
 		#set refresh period, with a minimum of 10s
 		panel.refreshPeriod=max(period,10);
@@ -510,6 +544,8 @@ if __name__ == '__main__':
 		client.will_set(mqttTopicPrefix+'/status',"Offline",1,True)
 		client.connect_async(mqttBrokerHost, int(mqttBrokerPort))
 		client.message_callback_add(mqttTopicPrefix+'/+/+/set',paramSet)
+		if regulatorType == 'Diematic3':
+			client.message_callback_add(mqttTopicPrefix + '/' + ECS_OVERRIDE_COMMAND, paramSet)
 		client.message_callback_add(mqttTopicPrefix+'/date/set',paramSet)
 		if hassioDiscoveryEnable:
 			client.message_callback_add(hassioDiscoveryPrefix+'/status',haSendDiscoveryMessages)

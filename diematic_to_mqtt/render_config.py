@@ -32,6 +32,7 @@ period: {o.get('period', 10)}
 advancedRead: {b2s(o.get('diematic3_advanced_read', False))}
 verifiedCircuitC: {b2s(o.get('diematic3_verified_circuit_c', False))}
 ecsPriorityWrite: {b2s(o.get('diematic3_ecs_priority_write', False))}
+ecsPriorityTemporary: {b2s(o.get('diematic3_ecs_priority_temporary', False))}
 enable_circuit_A: {b2s(o.get('enable_circuit_a', False))}
 enable_circuit_B: {b2s(o.get('enable_circuit_b', False))}
 enable_circuit_C: {b2s(o.get('enable_circuit_c', False))}

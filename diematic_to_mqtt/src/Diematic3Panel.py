@@ -8,7 +8,7 @@ import time,datetime,pytz
 from enum import IntEnum
 from Diematic import Diematic,DDREGISTER
 from advanced_settings import AdvancedProbe
-from ecs_priority import ADDRESS as ECS_PRIORITY_ADDRESS, EcsPriority
+from ecs_priority import EcsPriority
 
 #definition for state machine used for modBus data exchange
 from circuit_c_commands import CircuitCommands, REGISTERS
@@ -115,6 +115,7 @@ class Diematic3Panel(Diematic):
 
 		#print('==========================================')
 		self.last_complete_read_at = time.time()
+		self.ecs_priority.observe_poll(self.registers, self.last_complete_read_at)
 		return(True);
 
 
@@ -284,7 +285,14 @@ class Diematic3Panel(Diematic):
 						if (not self.masterSlaveSynchro):
 							self.logger.info('ModBus Master Slave Synchro OK');
 							self.masterSlaveSynchro=True;
-							
+
+						# Give a due restoration the start of the existing master window.
+						ecs_priority_cycle = False
+						if self.availability and self.ecs_priority.return_due():
+							ecs_priority_cycle = self.ecs_priority.apply(self.modBusInterface, self.regulatorAddress, self.masterTime)
+							if ecs_priority_cycle:
+								self.refreshRequest = True
+
 						#mode A register update if needed
 						self.modeAUpdate();
 						
@@ -322,8 +330,7 @@ class Diematic3Panel(Diematic):
 							self.refreshRequest=True;
 							
 						
-						ecs_priority_cycle = False
-						if self.availability and self.regUpdateRequest.empty():
+						if not ecs_priority_cycle and self.availability and self.regUpdateRequest.empty():
 							ecs_priority_cycle = self.ecs_priority.apply(self.modBusInterface, self.regulatorAddress, self.masterTime)
 							if ecs_priority_cycle:
 								self.refreshRequest = True
@@ -339,7 +346,6 @@ class Diematic3Panel(Diematic):
 								self.lastSynchroTimestamp=time.time();
 							
 								#refresh regulator attribute
-								self.ecs_priority.observe(self.registers.get(ECS_PRIORITY_ADDRESS))
 								self.advanced_probe.poll(self.modBusInterface, self.regulatorAddress, self.registers, self.logger, self.masterTime)
 								self.refreshAttributes();
 								
@@ -368,6 +374,7 @@ class Diematic3Panel(Diematic):
 									
 							else:
 								#Cancel Master Slave Synchro Flag in case of error
+								self.ecs_priority.invalidate()
 								self.logger.warning('ModBus Master Slave Synchro Error');
 								self.masterSlaveSynchro=False;
 								

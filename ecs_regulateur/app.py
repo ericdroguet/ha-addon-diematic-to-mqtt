@@ -6,7 +6,8 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
-from policy import Settings, HeatBudget, budget_decision, recover_timer, fresh_temperature, offpeak_window
+from policy import Settings, HeatBudget, Proposal, budget_decision, recover_timer, fresh_temperature, offpeak_window
+from red_priority import RedPriority, bridge_reading, relative_confirmed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("ecs")
@@ -209,7 +210,7 @@ def live_zero_proof(records):
                 blocker = name + "_état_incompatible"
     return blocker, evidence
 
-def final_blocker(records, now, timer_state):
+def final_blocker(records, now, timer_state, require_relative):
     def val(entity):
         return records.get(entity, {}).get("state")
 
@@ -217,6 +218,10 @@ def final_blocker(records, now, timer_state):
     blocker = validity_blocker(records, now, temp)
     if blocker is not None:
         return blocker
+    if require_relative:
+        proof = bridge_reading(records, now)
+        if not relative_confirmed(proof) or proof["hot_water_pump"] != "off":
+            return "priorité_relative_ou_pompe_non_confirmée"
     checks = (
         ("consignes_fioul", matches_number(val(DAY), 50) and matches_number(val(NIGHT), 50)),
         ("pompe_active", val(PUMP) == "off"),
@@ -228,18 +233,18 @@ def final_blocker(records, now, timer_state):
     )
     return next((reason for reason, passed in checks if not passed), None)
 
-def read_start_check(timer_state):
+def read_start_check(timer_state, require_relative):
     try:
         records = read_states()
     except (OSError, ValueError, KeyError, TypeError):
         return "relecture_indisponible", None
-    blocker = final_blocker(records, time.time(), timer_state)
+    blocker = final_blocker(records, time.time(), timer_state, require_relative)
     if blocker is not None:
         return "relecture_" + blocker, None
     blocker, evidence = live_zero_proof(records)
     if blocker is not None:
         return blocker, evidence
-    blocker = final_blocker(records, time.time(), timer_state)
+    blocker = final_blocker(records, time.time(), timer_state, require_relative)
     return ("relecture_" + blocker if blocker is not None else None), evidence
 
 def timer_duration(budget, settings, now):
@@ -300,13 +305,14 @@ def main():
     opts = json.loads((DATA / "options.json").read_text())
     settings = Settings(**{k: int(opts[k]) for k in asdict(Settings())})
     interval = max(10, min(30, int(opts["poll_seconds"])))
+    red = RedPriority(DATA / "red_priority.json", opts.get("red_peak_priority") is True)
     b = load_budget(time.time(), settings)
     save_budget(b)
     next_start = get_start_pause()
     owned = False
     last = None
     last_log = 0
-    LOG.info("ECS 0.2.3 : thermostat 50/55, échéance et issue de recharge persistantes")
+    LOG.info("ECS 0.2.4 : thermostat 50/55 et dérogation rouge HP facultative")
     try:
         while not STOP:
             try:
@@ -314,6 +320,7 @@ def main():
                 now = time.time()
                 def val(e): return rec.get(e, {}).get("state")
                 temp = fresh_temperature(rec, now)
+                red_proof = red.observe(rec, now)
                 enabled = val(ENABLE) == "on"
                 # Independent HA boost owns the contactor and its own timer.
                 # Never compete with a valid manual request, even if auto is disabled.
@@ -338,8 +345,15 @@ def main():
                 blocker = validity_blocker(rec, now, temp)
                 valid = blocker is None
                 proof = None
-                proposal = budget_decision(b, settings, now=now, temp=temp, color=val(COLOR),
-                                           period=val(PERIOD), pump=val(PUMP), valid=valid)
+                red_hp = valid and val(COLOR) == "rouge" and val(PERIOD) == "hp"
+                require_relative = red.enabled or red.record is not None
+                handoff = red.handoff(red_proof, now, temp, settings.rearm_below) if valid and not red_hp else None
+                if handoff is not None:
+                    phase, target, reason = handoff
+                    proposal = Proposal(phase, target, False, reason)
+                else:
+                    proposal = budget_decision(b, settings, now=now, temp=temp, color=val(COLOR),
+                                               period=val(PERIOD), pump=val(PUMP), valid=valid)
                 save_budget(b)
                 controlled = enabled and val(SEASON) == "Hiver - Mixte"
                 if not valid:
@@ -353,6 +367,13 @@ def main():
                         blocker = proposal.reason
                         cut()
                         fuel(50 if proposal.phase == "expired" and val(PERIOD) == "hc" else proposal.fuel_target)
+                        if (red_hp and settings.fuel_target <= temp and val(PUMP) == "on"
+                                and val(SW) == "off" and val(TIMER) == "idle"
+                                and all(matches_number(val(entity), 55) for entity in (DAY, NIGHT))):
+                            payload = red.request(red_proof, time.time())
+                            if payload is not None:
+                                api("/services/mqtt/publish", payload)
+                                LOG.info("Demande de dérogation rouge HP transmise au pont")
                     elif val(SW) == "on":
                         # Only an owned, bounded, running allowance may continue.
                         if (b.deadline is None or val(TIMER) != "active"
@@ -369,7 +390,7 @@ def main():
                         elif val(CUT_PAUSE) != "idle" or val(CUT_SCRIPT) != "off":
                             blocker = "pause_coupure"
                         else:
-                            blocker, proof = read_start_check("idle")
+                            blocker, proof = read_start_check("idle", require_relative)
                         if blocker is None and not STOP:
                             if b.deadline is None:
                                 b.started = time.time()
@@ -385,7 +406,7 @@ def main():
                                 next_start = time.time() + START_PAUSE
                                 set_start_pause(next_start)
                                 call("timer/start", TIMER, duration=seconds)
-                                blocker, proof = read_start_check("active")
+                                blocker, proof = read_start_check("active", require_relative)
                                 if blocker is None and timer_duration(b, settings, time.time()) <= 0:
                                     blocker = "budget_insuffisant"
                                 if blocker is not None or STOP:
@@ -400,14 +421,17 @@ def main():
                                     set_start_pause(next_start)
                                     LOG.info("Complément électrique autorisé, limite restante %s secondes", seconds)
                 now = time.time()
+                red_status = (red_proof or {}).get("ecs_priority_override")
+                red_status = red_status.get("state") if isinstance(red_status, dict) else None
                 event = {"phase": proposal.phase, "reason": proposal.reason, "active": valid,
                          "temp": temp, "color": val(COLOR), "period": val(PERIOD), "pump": val(PUMP),
                          "resistance": val(SW), "day": val(DAY), "night": val(NIGHT),
                          "power": val(POWER), "electric_start_blocker": blocker, "electric_proof": proof,
+                         "red_priority_status": red_status,
                          "remaining": max(0,int(b.deadline-now)) if b.deadline else 0,
                          "netatmo_pause_seconds": max(0,int(next_start-now))}
                 key = (proposal.phase, proposal.reason, valid, val(DAY), val(SW), blocker,
-                       proof["source"] if proof else None)
+                       proof["source"] if proof else None, red_status)
                 if key != last or now-last_log >= 300:
                     LOG.info("%s", json.dumps(event, ensure_ascii=False))
                     last,last_log = key,now

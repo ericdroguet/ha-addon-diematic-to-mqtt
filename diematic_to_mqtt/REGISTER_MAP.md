@@ -71,3 +71,45 @@ Le changement est persistant côté chaudière. Pour un essai, noter la valeur
 initiale, fixer une échéance, puis rétablir la valeur à la fin ou au panneau
 si la liaison est indisponible. Cette version ne crée aucune programmation
 ni retour automatique, et ne modifie pas les autres applications.
+
+## 1.1.19 — dérogation temporaire de priorité ECS
+
+Le candidat ajoute `diematic3_ecs_priority_temporary`, désactivée par défaut
+et indépendante de la commande manuelle. Le pont n'accepte qu'une demande
+non retenue et datée sur `<topic_prefix>/advanced/60/temporary/set`, avec
+l'identifiant de la charge fourni à la dernière lecture confirmée. Avant
+le passage de 1 à 0, il vérifie la pompe ECS, les consignes à 55 °C,
+le ballon à 50 °C ou plus, puis relit le registre 60 dans le créneau maître.
+Le journal durable attribue la dérogation après accusé et relecture de 0.
+
+Le retour normal attend un OFF de la commande de pompe ECS (427, bit 5)
+issu d'une lecture complète plus récente que le dernier ON. Le pont ne
+déduit pas l'arrêt de la pompe de la température. À défaut d'OFF, il tente
+le retour à l'échéance locale, fixée à 30 minutes après la demande au plus
+et bornée à la fin de la plage HP par le régulateur. La restitution est
+prioritaire dans le prochain créneau maître disponible. Seule une relecture
+à 1 après accusé donne le statut `restored`. Les états `uncertain` et
+`relative_observed` distinguent l'absence de preuve d'une lecture à 1
+dont l'écriture n'a pas été attribuée. Une modification manuelle détectée
+n'est pas écrasée.
+
+Le journal conserve l'attribution initiale. Un retour interrompu avant
+l'accusé peut être repris une seule fois après une nouvelle lecture à 0
+et une prélecture concordante, si le départ était attribué. Un 1 déjà relu
+clôt le retour sans nouvel envoi. Un accusé de retour contredit par la
+relecture, un 0 sans journal ou un départ non attribué ouvre une alerte.
+Le pont publie cette alerte sur `advanced/60/attention`, avec une action
+à effectuer. L'état MQTT est retenu et l'incident est conservé sur disque.
+
+En mode temporaire, la commande HA `number.ecs_priority_set` permet le
+retour explicite à 1 après une lecture fraîche à 0, même pendant la
+dérogation. La demande manuelle est journalisée, prérelue et confirmée par
+lecture. Le passage à 0 sous ce mode passe par la dérogation bornée.
+
+Le pont peut reprendre une restitution attribuée après rétablissement de
+la liaison, même si les nouvelles demandes sont désactivées. Un pont arrêté
+ou une liaison absente ne permet aucune garantie de restauration autonome.
+Le tableau reste disponible pour la reprise en main hors liaison. Modbus
+ne fournit ni écriture conditionnelle atomique ni identité de l'auteur
+d'un geste au tableau. Un geste de même valeur ou un aller-retour entre
+deux acquisitions peut donc passer inaperçu.

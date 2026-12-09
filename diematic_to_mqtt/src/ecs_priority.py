@@ -1,12 +1,13 @@
-"""Opt-in manual command for the Diematic 3 ECS priority. No automatic writes."""
+"""Serialize manual and temporary Diematic 3 priority commands."""
 from threading import Lock
 import logging
 import time
+from ecs_override import ADDRESS, EcsOverride
 
-ADDRESS = 60
 TOPIC = "advanced/60"
 WRITE_AVAILABILITY = TOPIC + "/write_availability"
 COMMAND = TOPIC + "/set"
+ATTENTION = TOPIC + "/attention"
 FRESH_SECONDS = 150
 COMMAND_SECONDS = 30
 WRITABLE = (0, 1)
@@ -25,15 +26,50 @@ class EcsPriority:
         self.pending = None
         self.expected = None
         self.blocked = False
+        self.override = None
+
+    def configure_override(self, path, enabled):
+        try:
+            self.override = EcsOverride(path, enabled)
+        except OSError:
+            logger.error("ECS priority override: startup reconciliation unavailable")
+            self.blocked = True
+
+    def override_status(self):
+        with self.lock:
+            if self.override is not None:
+                status = self.override.status()
+                if status is not None and (self.pending is not None or self.expected is not None or self.blocked):
+                    status["ready"] = False
+                return status
+            return None
+
+    def enqueue_override(self, payload, retained):
+        with self.lock:
+            return (self.override is not None and not self.blocked and self.pending is None
+                    and self.expected is None and self.override.enqueue(payload, retained))
+
+    def return_due(self):
+        with self.lock:
+            return self.override is not None and self.override.return_due()
+
+    def exposes_number(self):
+        return (self.enabled or self.override is not None
+                and (self.override.enabled or self.override.record is not None))
 
     def _ready(self, now):
         return (self.enabled and not self.blocked and self.expected is None
                 and self.pending is None and self.sample is not None
+                and (self.override is None or not (self.override.enabled or self.override.busy()))
                 and 0 <= now - self.sample[1] < FRESH_SECONDS)
 
     def ready(self):
         with self.lock:
-            return self._ready(time.monotonic())
+            return self._ready(time.monotonic()) or self._manual_return_ready()
+
+    def _manual_return_ready(self):
+        return (not self.blocked and self.pending is None and self.expected is None
+                and self.override is not None and self.override.manual_ready())
 
     def observe(self, actual):
         with self.lock:
@@ -54,8 +90,19 @@ class EcsPriority:
                     logger.warning("ECS priority not confirmed; check panel (expected=%s, read=%s)",
                                    target, actual)
 
-    def invalidate(self):
+    def observe_poll(self, registers, at):
+        self.observe(registers.get(ADDRESS))
         with self.lock:
+            if self.override is not None:
+                try:
+                    self.override.observe(registers, at)
+                except OSError:
+                    logger.error("ECS priority override: poll reconciliation not persisted")
+
+    def invalidate(self, *, modbus=True):
+        with self.lock:
+            if modbus and self.override is not None:
+                self.override.invalidate()
             self.pending = None
             self.sample = None
             if self.expected is not None:
@@ -69,10 +116,12 @@ class EcsPriority:
             return False
         with self.lock:
             now = time.monotonic()
+            target = int(payload[:1])
+            if target == 1 and self._manual_return_ready():
+                return self.override.enqueue_manual_return()
             if not self._ready(now):
                 return False
             before = self.sample[0]
-            target = int(payload[:1])
             if before == target:
                 return False
             self.pending = (before, target, now + COMMAND_SECONDS)
@@ -81,6 +130,13 @@ class EcsPriority:
     def apply(self, bus, panel, master_started):
         """Use the existing serialized master window. Return whether to refresh."""
         with self.lock:
+            if self.override is not None:
+                try:
+                    if self.override.apply(bus, panel, master_started):
+                        return True
+                except OSError:
+                    logger.error("ECS priority override: operation stopped by journal failure")
+                    return True
             if self.pending is None or time.time() - master_started > 0.6:
                 return False
             (before, target, deadline), self.pending = self.pending, None
