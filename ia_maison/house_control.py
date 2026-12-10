@@ -6,6 +6,7 @@ import datetime as dt
 import gzip
 from http.client import HTTPException
 import json
+import logging
 import math
 import os
 import re
@@ -22,8 +23,11 @@ from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
 from hydraulic import fuel_delta
+from thermal import signature
 from supervised_transport import SupervisedTransport, _safe_opener
 import circuit_c
+import boost_learning
+import boost_observer
 from wilo_flow_proof import FLOW, FLOW_PROOF, FlowProofTracker, read_proof
 
 PARIS = ZoneInfo("Europe/Paris")
@@ -486,7 +490,22 @@ class Decision:
             then = stamp
         return None
 
-    def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True, quarantined=(), legacy_c=True):
+    @staticmethod
+    def boost_duration(policy, slot_seconds):
+        # The observer needs the prescribed duration separately from an earlier
+        # handback imposed by the schedule or by the thermostat reaching goal.
+        minutes = min(policy["minutes"], BOOST_MINUTES)
+        if policy["action"] == "lengthen":
+            previous = min(policy["previous_minutes"], BOOST_MINUTES)
+            if minutes <= previous or minutes * 60 > slot_seconds:
+                reason = ("duree_maximale_du_boost_atteinte" if minutes <= previous
+                          else "marge_de_creneau_insuffisante_pour_allonger")
+                return {**policy, "action":"normal", "minutes":previous, "reason":reason,
+                        "model_reason":policy["reason"]}
+        return {**policy, "minutes":minutes}
+
+    def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True, quarantined=(), legacy_c=True,
+            inhibited_boost_rooms=(), recommend_boost=None, room_gains=None):
         zones, skipped = zone_data(rows, now)
         probe = salon_probe(rows, now, self.probe, self.probe_history if record else self.probe_history.copy())
         salon = zones.get(SALON)
@@ -510,6 +529,7 @@ class Decision:
         report = {"zones":zones,"excluded":skipped,"hydraulic":hyd,"weather":wx,
                   "duty":"aucune","reason":reason,"order":None,"room_decisions":room_decisions,
                   "salon_probe":probe}
+        report["room_gains"] = {zone:room_gains(zone, clean, now, rows) for zone in (*DANFOSS,EVE)} if room_gains else {}
         for z in zones.values():
             z["gap"]=round(z["target"]-z["t"],2)
         blocker = home_blocker(rows)
@@ -572,14 +592,38 @@ class Decision:
                     if available(e,min(24,round(z["target"]+.5,1)),z["target"])]
         room_decisions.update(deferred)
         if local_trial and eligible:
-            e,z=max(eligible,key=lambda q:(q[1]["gap"],q[0]))
-            room_decisions.update(dict.fromkeys((eid for eid,_ in eligible), "autre_piece_prioritaire"))
+            policies = {}
+            candidates = []
+            for e,z in eligible:
+                if e in inhibited_boost_rooms:
+                    policy = {"action":"inhibit", "reason":"boost_inhibe_par_configuration",
+                              "minutes":0, "pairs":0}
+                elif recommend_boost is not None:
+                    policy = recommend_boost(report,e)
+                else:
+                    policy = {"action":"normal", "reason":"politique_nominale",
+                              "minutes":BOOST_MINUTES, "pairs":0}
+                if policy["action"] in {"avoid","inhibit"}:
+                    deferred[e] = room_decisions[e] = policy["reason"]
+                else:
+                    policy = self.boost_duration(policy, z["end"]-60-now)
+                    candidates.append((e,z))
+                    room_decisions[e] = "autre_piece_prioritaire"
+                policies[e] = policy
+            report["boost_policies"] = policies
+            if deferred:
+                report["deferred"] = deferred
+            if not candidates:
+                report["reason"] = "boosts_locaux_suspendus"
+                return report
+            e,z=max(candidates,key=lambda q:(q[1]["gap"],q[0]))
             room_decisions[e] = "correction_locale_proposee"
             target=min(24,round(z["target"]+.5,1))
+            policy = policies[e]
             report.update(duty=z["kind"],reason="deficit_local_eau_disponible",
                           order={"zone":e,"eid":z["eid"],"before":z["target"],"want":target,
-                                 "refs":z["refs"],"end":min(z["end"]-60,now+BOOST_MINUTES*60),
-                                 "goal":z["target"],"start_temp":z["t"],
+                                 "refs":z["refs"],"end":min(z["end"]-60,now+policy["minutes"]*60),
+                                 "goal":z["target"],"start_temp":z["t"], "boost_policy":policy,
                                  "comfort_context":boost_context(rows,e,probe,now)})
             return report
         if len(cold)>=3 and low_flow:
@@ -1362,15 +1406,27 @@ def fuel_state(rows, now):
 
 class Coordinator:
     """Persist before I/O and never replay a pending write."""
-    def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None,adaptive_c=None,stop_c=False,rearm_c=""):
+    def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None,adaptive_c=None,stop_c=False,rearm_c="",inhibited_boost_rooms=(),room_gains=None):
         self.path=Path(path);self.backend=backend;self.enabled=enabled is True
         self.legacy_clear=legacy_clear or (lambda:True)
         self.decision=Decision(poll_seconds);self.last={};self.error=None;self.proof=None;self.resumed=False
         self.clock=clock
+        self.room_gains = room_gains or (lambda zone, clean, now, rows: (False, "aucun_apport_local_cartographie"))
+        local_rooms = {*DANFOSS, EVE}
+        if isinstance(inhibited_boost_rooms, (list, tuple)) and all(
+            isinstance(room, str) and room in local_rooms for room in inhibited_boost_rooms
+        ):
+            self.inhibited_boost_rooms = frozenset(inhibited_boost_rooms)
+        else:
+            # Even with invalid options the coordinator must finish owned returns.
+            self.inhibited_boost_rooms = frozenset(local_rooms)
+            logging.getLogger(__name__).error("Liste inhibited_boost_rooms invalide, nouveaux boosts locaux suspendus")
         self.return_lead=max(60,poll_seconds)
         self.confirm_timeout=max(130,poll_seconds+30)
         self.trial=None
         self.post_return_trial=None
+        self.boost_observer = boost_observer.Observer()
+        self.alternative_pilot_enabled = False
         self.live_dispatch=None
         self.wilo_life=None
         self.wilo_advanced_at=None
@@ -1389,6 +1445,7 @@ class Coordinator:
             if not validated_record(self.data):raise ValueError()
         except FileNotFoundError:self.data={"schema":1,"phase":"idle","cooldown":{},"events":[]}
         except Exception:self.data={"schema":1,"phase":"attention","reason":"journal_illisible_preserve"}
+        self.boost_journal_dirty = boost_observer.sanitize_journal(self.data, {*DANFOSS,EVE})
         self.wilo_hydraulic_pending=self.data.get("wilo_recovery_pending") is True
         self.wilo_interrupted_at=self.data.get("wilo_interrupted_at")
         self.wilo_pending_at_restart=self.wilo_hydraulic_pending
@@ -1397,6 +1454,79 @@ class Coordinator:
         self.flow_ready = None
         if self.data.get("salon_probe_diverged") is True:
             self.decision.probe = {"diverged":True}
+    @staticmethod
+    def boost_restriction_applies(rows, report, zone, now, saved, frame):
+        if not isinstance(saved, dict):
+            return False
+        since, until, minutes, goal = (saved.get(key) for key in ("since","until","minutes","goal"))
+        if (any(type(v) not in (int,float) or n(v) is None for v in (since,until,minutes,goal))
+            or not since <= now < until <= since + 25*3600 or not 16 <= goal <= 23
+            or not 0 <= minutes < BOOST_MINUTES or not isinstance(saved.get("signature"), str)
+            or re.fullmatch(r"[a-f0-9]{64}",saved["signature"]) is None
+            or not isinstance(saved.get("reason"), str) or type(saved.get("pairs")) is not int
+            or not 1 <= saved["pairs"] <= 2):
+            return False
+        room = report["zones"].get(zone)
+        row = rows.get(zone, {})
+        reported = stamp(row.get("last_reported") or row.get("last_updated"))
+        if room and reported is not None and reported >= since:
+            if room["end"] != until or room["target"] != saved.get("goal") or room["action"] == "idle":
+                return False
+        if not frame or frame["at"] < since:
+            return True
+        c = frame["context"]
+        return (frame["comfort"] and c["demand"] and c["goal"] - c["temp"] >= .45 - 1e-8
+                and saved["signature"] == signature([frame["guard"], c["gains"]]))
+
+    def record_boost_policies(self, rows, now):
+        if self.data.get("reason") == "journal_illisible_preserve":
+            return
+        policies = self.last.get("boost_policies", {})
+        stored = self.data.get("boost_restrictions", {})
+        stored = stored if isinstance(stored, dict) else {}
+        restrictions = {}
+        # An absent start-of-recovery history after a restart is never fresh
+        # evidence for a new boost. Keep only a veto or an upper duration bound
+        # for this occurrence of the native program, never an old command.
+        for zone in {*stored, *policies} & {*DANFOSS, EVE}:
+            saved = stored.get(zone)
+            policy = policies.get(zone) or {}
+            minutes = policy.get("minutes", BOOST_MINUTES)
+            learned_limit = (policy.get("action") in ("avoid","shorten","normal")
+                             and policy.get("pairs",0) > 0 and 0 <= minutes < BOOST_MINUTES
+                             and not policy.get("held_for_recovery"))
+            if not saved and not learned_limit:
+                continue
+            frame = self.boost_frame(rows,self.last,zone,now)
+            if self.boost_restriction_applies(rows,self.last,zone,now,saved,frame):
+                restrictions[zone] = saved
+            if (learned_limit and frame and frame["needs_heat"] and frame["comfort"]
+                and (zone not in restrictions or minutes < saved["minutes"])
+                and self.boost_observer.context_for_policy(frame,self.data,now) is not None):
+                restrictions[zone] = {
+                    "since":frame["at"], "until":frame["guard"][-1], "goal":frame["context"]["goal"],
+                    "signature":signature([frame["guard"],frame["context"]["gains"]]),
+                    "minutes":minutes, "pairs":policy["pairs"], "reason":policy["reason"],
+                    "evidence":policy.get("evidence", [])}
+        history = self.data.get("boost_policy_changes", [])
+        if not isinstance(history, list):
+            history = []
+        history = [entry for entry in history[-128:] if isinstance(entry, dict)
+                   and isinstance(entry.get("zone"), str) and isinstance(entry.get("decision"), dict)]
+        latest = {entry["zone"]: entry["decision"] for entry in history}
+        changes = []
+        for zone, policy in policies.items():
+            decision = {key: policy.get(key) for key in ("action", "minutes", "reason", "pairs")}
+            if decision != latest.get(zone):
+                changes.append({"at": now, "zone": zone, "decision": decision})
+        update = {}
+        if changes:
+            update["boost_policy_changes"] = (history + changes)[-128:]
+        if restrictions != stored:
+            update["boost_restrictions"] = restrictions
+        if update:
+            self.store(**update)
+
     def seed(self,root,now):self.decision.seed(root,now)
     def store(self,**vals):
         new={**self.data,**vals}
@@ -1427,17 +1557,17 @@ class Coordinator:
         # No HA command context IDs are exposed on the dashboard.
         status={k:v for k,v in self.data.items()
                 if k not in {"receipt","owned","order","cooldown","danfoss_incidents","circuit_c","circuit_command",
-                             "circuit_request"}}
+                             "circuit_request", "boost_observations", "boost_episodes", "boost_restrictions"}}
         status["circuit_c"] = {regime:{k:v for k,v in rec.items() if k not in {"owner","gate"}}
                                for regime,rec in self.data.get("circuit_c",{}).items()}
         status["danfoss_incidents"]={eid:{k:v for k,v in incident.items() if k!="command"}
                                      for eid,incident in self.data.get("danfoss_incidents",{}).items()}
         order=self.data.get("order")
-        if order:status["order"]={k:v for k,v in order.items() if k not in {"refs","owner","topic","gate"}}
+        if order:status["order"]={k:v for k,v in order.items() if k not in {"refs","owner","topic","gate","boost_observation_seed"}}
         public={k:v for k,v in self.last.items() if k not in {"zones","order"}}
         public["zones"]={key:{k:v for k,v in rec.items() if k!="refs"} for key,rec in self.last.get("zones",{}).items()}
         proposal = self.last.get("order")
-        if proposal:public["proposed"]={k:v for k,v in proposal.items() if k not in {"refs","owner","topic","gate"}}
+        if proposal:public["proposed"]={k:v for k,v in proposal.items() if k not in {"refs","owner","topic","gate","boost_observation_seed"}}
         rooms = dict(self.last.get("room_decisions",{}))
         phase = self.data["phase"]
         if not self.enabled or phase != "idle":
@@ -1490,13 +1620,194 @@ class Coordinator:
                 "capabilities":{"Danfoss":"commande","Ève":"commande_zone",
                                 "Circuit C":"arret_demande" if self.stop_c else "adaptatif_jour" if self.adaptive_c else "commande_jour",
                                 "Wilo":"mesure_et_orientation_pas_de_service_volatil","ECS":"lecture"}}
+    def boost_frame(self, rows, report, zone, now):
+        """One coherent reading, including the native goal while a boost is applied."""
+        if home_blocker(rows) or zone not in (*DANFOSS, EVE):
+            return None
+        order = self.data.get("order") or {}
+        phase = self.data["phase"]
+        tracking_order = zone == order.get("zone") and phase in ("active", "returning")
+        observations = self.data.get("boost_observations")
+        track = observations.get(zone, {}) if isinstance(observations,dict) else {}
+        water = report.get("circuit")
+        hyd = report.get("hydraulic", {})
+        acquisition = read_proof(rows, now)
+        proof_at, proof = modbus_proof(rows, now)
+        regime = (proof or {}).get("zone_c_native_regime")
+        gains = report.get("room_gains", {}).get(zone)
+        sun = sunlight(report.get("weather", {}))
+        if (not water or proof_at is None or proof_at > now or regime not in ("day", "night")
+            or acquisition is None or acquisition.value <= .15 or not hyd.get("valid")
+            or hyd["delta"] <= 0 or sun == "inconnu"
+            or not gains or gains[0] or not isinstance(gains[1], str) or not gains[1]):
+            return None
+        row = fresh(rows, zone, now, boost_observer.MAX_GAP)
+        attrs = a(row)
+        if not row or attrs.get("restored"):
+            return None
+        source = "thermostat"
+        temp = n(attrs.get("current_temperature"))
+        reports = [stamp(row.get("last_reported") or row.get("last_updated"))]
+        if zone in DANFOSS:
+            plan = danfoss_schedule(rows, zone, now)
+            if plan is None:
+                return None
+            slot_end, goal = plan
+            comfort = slot_end is not None
+            if comfort:
+                local = dt.datetime.fromtimestamp(now, PARIS)
+                minute = local.hour * 60 + local.minute
+                intervals = periods_for(attrs["schedule"], DAYS[local.weekday()])
+                start, end = next(pair for pair in intervals if pair[0] <= minute < pair[1])
+                slot = f"confort_{start}_{end}"
+                slot_start = (local.replace(hour=0, minute=0, second=0, microsecond=0)
+                              + dt.timedelta(minutes=start)).timestamp()
+            else:
+                slot, slot_start = "reduit", None
+            program = json.dumps(attrs["schedule"], sort_keys=True, separators=(",",":"))
+            policy = [DANFOSS[zone], HOUSE_MODE, HOUSE_STATE]
+            heads = [zone]
+        else:
+            schedule = rows.get(EVE_PLAN, {})
+            if (state(rows,EVE_AUTOMATION) != "on" or state(rows,EVE_ABSENT) != "off"
+                or schedule.get("state") not in ("on","off") or row.get("state") != "heat"):
+                return None
+            comfort = schedule["state"] == "off"
+            goal = n(state(rows, EVE_COMFORT)) if comfort else setpoint(row, zone)
+            slot_end = stamp(a(schedule).get("next_event"))
+            slot_start = stamp(schedule.get("last_changed"))
+            if slot_end is None or slot_end <= now or slot_start is None or slot_start > now:
+                return None
+            end = dt.datetime.fromtimestamp(slot_end, PARIS)
+            slot = f"{schedule['state']}_jusqua_{end.hour}_{end.minute}"
+            program = state(rows,EVE_COMFORT)
+            policy = [EVE_AUTOMATION, EVE_ABSENT, EVE_COMFORT, HOUSE_MODE, HOUSE_STATE]
+            heads = [LEAD, FOLLOWER]
+        if (goal is None or not 5 <= goal <= 24 or attrs.get("hvac_action") not in ("heating","idle")
+            or any(stamp(rows.get(e,{}).get("last_updated")) is None
+                   or stamp(rows[e]["last_updated"]) > now for e in policy)):
+            return None
+        # Replays may contain HA rows delivered after this observation. Reject
+        # them even within the clock-skew tolerance used by the legacy guards.
+        used = (*heads, *policy, PROOF, FLOW, FLOW_PROOF, DAY, NIGHT,
+                "sensor.shellyplusuni_c88a7beb1558_temperature_2", "sensor.shellyplusuni_c88a7beb1558_temperature",
+                *(WILO + key for key in ("code_defaut_wilo", "erreurs_consecutives", "compteur_vie_module",
+                                         "mode_regulation_brut", "consigne_bus_relative")))
+        if any((stamp(rows[eid].get("last_reported") or rows[eid].get("last_updated")) or 0) > now
+               for eid in used if eid in rows):
+            return None
+        acceptable = {goal}
+        if tracking_order:
+            acceptable = {order["want"]} if phase == "active" else {goal, order["want"]}
+        owned = track.get("owned", {}) if isinstance(track, dict) else {}
+        for eid in heads:
+            head = fresh(rows, eid, now, ROOM_REPORT_AGE)
+            c = head.get("context") or {}
+            updated = stamp(head.get("last_updated"))
+            own_contexts = {owned.get(eid)}
+            if tracking_order and phase == "returning" and setpoint(head,eid) == goal:
+                own_contexts.add((self.data.get("receipt") or {}).get(eid))
+            if (not ctx(head) or a(head).get("restored") or updated is None or updated > now
+                or setpoint(head,eid) not in acceptable
+                or (zone == EVE and head.get("state") != "heat")
+                or (c.get("user_id") or c.get("parent_id")) and ctx(head) not in own_contexts):
+                return None
+        if zone == SALON:
+            probe = report.get("salon_probe", {})
+            if not probe.get("representative") or not probe.get("agrees"):
+                return None
+            temp = n(probe.get("temperature"))
+            reports.append(probe.get("reported"))
+            source = "sonde_et_tete"
+        if temp is None or not 10 <= temp <= 31 or any(
+                t is None or not 0 <= now-t <= boost_observer.MAX_GAP for t in reports):
+            return None
+        demand = attrs["hvac_action"] == "heating"
+        context = {"zone":zone, "goal":goal, "temp":temp, "slot":slot, "source":source,
+                   "outside":water["outside"], "supply":water["supply"], "regime":regime,
+                   "heat":water["supply"] >= 43, "gains":sun + "/" + gains[1], "demand":demand}
+        # Record the observed program, selector revisions and shared heat settings.
+        # These private guards never appear in dashboard responses.
+        policy_versions = [rows.get(e, {}).get("last_changed") or rows.get(e, {}).get("last_updated")
+                           for e in policy]
+        shared = [state(rows, DAY), state(rows, NIGHT), hyd["mode"], hyd["setpoint"]]
+        continuity = [program, policy_versions, shared, regime, source]
+        return {"at":min(reports), "reports":reports, "context":context, "continuity":continuity,
+                "guard":[continuity, goal, slot_end], "comfort":comfort, "slot_start":slot_start,
+                "needs_heat":demand and context["heat"] and goal-temp >= .45-1e-8}
+
+    def boost_context(self, rows, report, zone, now):
+        return self.boost_observer.context_for_policy(self.boost_frame(rows,report,zone,now),
+                                                       self.data, now)
+
+    def boost_observation_exclusive(self):
+        try:
+            return not self.alternative_pilot_enabled and self.legacy_clear() and not self.unresolved_incidents()
+        except Exception:
+            return False
+
+    def observe_boosts(self, rows, now):
+        if self.data.get("reason") == "journal_illisible_preserve":
+            return
+        phase = self.data["phase"]
+        order = self.data.get("order") or {}
+        exclusive = self.boost_observation_exclusive()
+        idle = phase == "idle" and exclusive
+        rooms = (*DANFOSS, EVE)
+        frames = {zone: self.boost_frame(rows,self.last,zone,now) if exclusive and (idle or
+                  (phase in ("active","returning") and order.get("zone") == zone)) else None
+                  for zone in rooms}
+        active = self.data.get("boost_observations", {})
+        needs_check = any(frame is not None and (zone in active or idle and self.boost_observer.may_start(frame))
+                          for zone, frame in frames.items())
+        if needs_check:
+            try:
+                regulator_stopped = self.backend.clear() is True
+            except Exception:
+                regulator_stopped = False
+            if not regulator_stopped:
+                frames = dict.fromkeys(rooms)
+        changes, closed = self.boost_observer.observe(self.data, frames, now, rooms if idle else ())
+        for episode in closed:
+            if episode["kind"] == "boost":
+                result = boost_learning.assess(episode, changes["boost_episodes"], now)
+                changes["last_boost_evaluation"] = {key: result[key] for key in
+                                                     ("result","reason","native","boost","boost_start","native_start") if key in result}
+                changes["last_boost_evaluation"].update(zone=episode["context"]["zone"], at=now)
+        if changes or self.boost_journal_dirty:
+            self.store(**changes)
+            self.boost_journal_dirty = False
+
+    def recheck_boost_observations(self, rows, clean, now):
+        """A last read can invalidate a curve; it cannot start or confirm one."""
+        active = self.data.get("boost_observations", {})
+        if not active:
+            return
+        water, _ = plumbing(rows, now)
+        report = {**self.last, "circuit":water, "hydraulic":wilo_data(rows,now),
+                  "room_gains":{zone:self.room_gains(zone,clean,now,rows) for zone in active},
+                  "salon_probe":salon_probe(rows,now,self.decision.probe,self.decision.probe_history.copy())}
+        remaining = dict(active)
+        history = self.data.get("boost_episodes", [])
+        exclusive = self.boost_observation_exclusive()
+        for zone, track in active.items():
+            frame = self.boost_frame(rows,report,zone,now) if exclusive else None
+            if frame is None or not boost_observer.same_conditions(track,frame):
+                history = boost_observer.retain(history, boost_observer.finished(
+                    remaining.pop(zone), now, "conditions_modifiees_a_la_relecture"))
+                self.boost_observer.origins.pop(zone,None)
+                self.boost_observer.recent.pop(zone,None)
+        if len(remaining) != len(active):
+            self.store(boost_observations=remaining, boost_episodes=history)
+
     def complete(self,p,now,reason,rows):
         cooldown=dict(self.data.get("cooldown",{}));cooldown[p["zone"]]=now
         outcome=self.finish_evaluation(p,now,confirmed=reason=="retour_confirme_dans_ha")
         learning=self.learn(p,outcome)
         self.mark(now,reason,phase="idle",order=None,owned=None,receipt=None,cooldown=cooldown,
                   last_completed=now,end_temp=n(a(rows.get(p["zone"],{})).get("current_temperature")),
-                  trial_outcome=None,learning=learning,last_evaluation=outcome,confirmation_blocker=None)
+                  trial_outcome=None,learning=learning,last_evaluation=outcome,confirmation_blocker=None,
+                  **boost_observer.on_return(self.data,p["zone"],now,reason=="retour_confirme_dans_ha"))
 
     def finish_evaluation(self, order, now, *, confirmed):
         outcome=self.data.get("trial_outcome") if confirmed else None
@@ -1537,15 +1848,41 @@ class Coordinator:
         return learning
 
     def plan(self,rows,clean,now,*,record=True):
+        def recommend_boost(report, zone):
+            policy = boost_learning.recommend(
+                self.boost_context(rows, report, zone, now), self.data.get("boost_episodes", []), now,
+                default_minutes=BOOST_MINUTES, max_minutes=BOOST_MINUTES)
+            stored = self.data.get("boost_restrictions", {})
+            saved = stored.get(zone) if isinstance(stored, dict) else None
+            if saved:
+                frame = self.boost_frame(rows,report,zone,now)
+                if self.boost_restriction_applies(rows,report,zone,now,saved,frame):
+                    if saved["minutes"] < policy["minutes"]:
+                        minutes = saved["minutes"] if frame and frame["at"] >= saved["since"] else 0
+                        return {**policy, "action":"shorten" if minutes else "avoid", "minutes":minutes,
+                                "reason":saved["reason"] if minutes == saved["minutes"]
+                                         else "contexte_de_reprise_a_reconfirmer",
+                                "pairs":saved["pairs"], "evidence":saved.get("evidence", []), "held_for_recovery":True}
+            return policy
+
         report = self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),
                                    record=record,quarantined=self.unresolved_incidents(),
+                                   inhibited_boost_rooms=self.inhibited_boost_rooms,recommend_boost=recommend_boost,
+                                   room_gains=self.room_gains,
                                    legacy_c=(self.adaptive_c is None and not self.stop_c
                                              and not self.data.get("circuit_c")
                                              and not self.data.get("circuit_operator")))
         if ((report.get("order") or {}).get("eid") in CIRCUIT_SETTINGS and self.flow_ready is None):
             report.update(order=None, duty="aucune", reason="preuve_debit_wilo_non_confirmee")
         if self.adaptive_c and not self.stop_c:
+            local_held = report["reason"] == "boosts_locaux_suspendus"
             self.plan_circuit(rows,report,now,record)
+            order = report.get("order") or {}
+            if local_held and order.get("eid") in CIRCUIT_SETTINGS and not order.get("energy_return"):
+                # A deferred local boost cannot free a shared actuator for a
+                # new trial. Relinquishing an attributed setting keeps priority.
+                report.update(order=None, duty="aucune", reason="boosts_locaux_suspendus")
+                report["adaptive_circuit"]["reason"] = "aucun_palier_de_substitution_au_boost_local"
         if self.stop_c:
             report["adaptive_circuit"] = {"reason":"arret_circuit_demande"}
             if (report.get("order") or {}).get("eid") in CIRCUIT_SETTINGS:
@@ -1812,7 +2149,8 @@ class Coordinator:
                    "target":round(target*10),"owner":owner,"expires":expires,"gate":order["gate"]}
         self.mark(now,reason,phase=phase,order=order,sent_at=now,circuit_command=command,
                   receipt=None,owned=None,trial_outcome=None,
-                  circuit_failure=self.data.get("circuit_failure") if phase=="returning" else None)
+                  circuit_failure=self.data.get("circuit_failure") if phase=="returning" else None,
+                  **boost_observer.on_dispatch(self.data,order,now))
         self.live_dispatch = now
         self.backend.write_circuit(topic,payload)
 
@@ -1916,7 +2254,8 @@ class Coordinator:
         reason="intention_commande" if phase=="pending" else "intention_retour"
         self.post_return_trial=None
         self.mark(now,reason,phase=phase,order=order,sent_at=now,receipt=None,trial_outcome=trial_outcome,
-                  confirmed_update=None,eve_confirmed_updates=None,confirmation_blocker=None,danfoss_dispatch=None)
+                  confirmed_update=None,eve_confirmed_updates=None,confirmation_blocker=None,danfoss_dispatch=None,
+                  **(boost_observer.on_dispatch(self.data,order,now) if phase=="pending" else {}))
         self.live_dispatch=now
         receipt=self.backend.write(order["eid"],target,order["before"])
         dispatch_status = getattr(self.backend, "danfoss_dispatch", None) if order["eid"] in DANFOSS else None
@@ -1951,7 +2290,8 @@ class Coordinator:
             return
         self.mark(now,"commande_confirmee_dans_ha",phase="active",owned=receipt,
                   confirmed_update=state_version(rows[order["eid"]])[2] if order["eid"] in DANFOSS else None,
-                  eve_confirmed_updates={e:state_version(rows[e])[2] for e in receipt} if order["eid"]==LEAD else None)
+                  eve_confirmed_updates={e:state_version(rows[e])[2] for e in receipt} if order["eid"]==LEAD else None,
+                  **(boost_observer.on_confirmation(order,receipt,sent_at,now) if self.live_dispatch==sent_at else {}))
         if (self.live_dispatch==sent_at and now-sent_at<=self.confirm_timeout
             and self.last.get("circuit") and order.get("baseline")):
             self.trial=Trial(order,self.last,rows,now)
@@ -2433,6 +2773,7 @@ class Coordinator:
                 return rows
             latest = reread()
             self.remember_eve(latest)
+            self.recheck_boost_observations(latest, clean, self.clock() if self.clock else now)
             return latest
 
         self.circuit_cycles = cycles
@@ -2441,6 +2782,8 @@ class Coordinator:
             self.remember_eve(rows)
             self.observe_wilo_recovery(rows,now)
             self.last=self.plan(rows,clean,now)
+            self.record_boost_policies(rows,now)
+            self.observe_boosts(rows,now)
             diverged = self.decision.probe.get("diverged",False)
             if diverged != self.data.get("salon_probe_diverged",False) and self.data.get("reason")!="journal_illisible_preserve":
                 self.store(salon_probe_diverged=diverged)
@@ -2584,6 +2927,12 @@ class Coordinator:
             != (p["zone"],p["before"],p["want"],p["refs"]) or not same_policy(fresh_rows,p,now)):
             self.blocked("decision_modifiee_a_la_relecture")
             return
+        if "boost_policy" in p:
+            planned, checked = p["boost_policy"], new.get("boost_policy") or {}
+            if (planned["action"], planned["minutes"]) != (checked.get("action"), checked.get("minutes")):
+                self.blocked("duree_du_boost_modifiee_a_la_relecture")
+                return
+            new["end"] = min(new["end"], p["end"])
         if not ownership(fresh_rows,p,"refs",p["before"]):
             self.blocked("consigne_ou_propriete_modifiee")
             return
@@ -2595,6 +2944,11 @@ class Coordinator:
                                      else z["t"]), "goal":z["target"], "trend":z["slope_30m"]}
                   for e,z in watched.items()}
         order={**new,"baseline":baseline}
+        if new["zone"] in (*DANFOSS, EVE):
+            frame = self.boost_frame(fresh_rows,latest,new["zone"],now)
+            seed = self.boost_observer.seed_for_order(self.data,new["zone"],frame,now)
+            if seed is not None:
+                order["boost_observation_seed"] = seed
         if new["eid"]==LEAD or new["eid"] in DANFOSS:
             order["slot_end"]=zones[new["zone"]]["end"]
         if new["eid"] in DANFOSS:

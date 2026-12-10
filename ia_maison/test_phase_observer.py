@@ -1,37 +1,57 @@
 import json
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.request import urlopen
 import app
+import phase_observer
 from phase_observer import PhaseObserver, phase_input
 
-EID="climate.cuisine_2"
-P="sensor.wilo_circuit_c_"
-D="sensor.shellyplusuni_c88a7beb1558_temperature_2"
-R="sensor.shellyplusuni_c88a7beb1558_temperature"
-PUMP="binary_sensor.zone_c_pump"
-T=1796287943
+EID = "climate.fixture_phase_room"
+PUMP = "binary_sensor.fixture_phase_pump"
+SUPPLY = "sensor.fixture_phase_supply"
+RETURN = "sensor.fixture_phase_return"
+FLOW = "sensor.fixture_phase_flow"
+HEARTBEAT = "sensor.fixture_phase_heartbeat"
+MODE = "select.fixture_phase_mode"
+STATE = "select.fixture_phase_state"
+T = 946728000  # 2000-01-01 12:00 UTC
 
-def row(v,age,**kw):
-    return {"s":v,"q":"ok","age":age,**kw}
+
+def row(value, age, **attrs):
+    return {"s": value, "q": "ok", "age": age, **attrs}
+
 
 def fixture():
-    rows={D:row(63.69,11),R:row(58.19,12),
-          P+"debit_estime":row(2.7,14),P+"compteur_vie_module":row(500,17),
-          PUMP:row("on",16,freshness_source="modbus_confirmed"),
-          EID:row("auto",7,a=dict(current_temperature=20.8,temperature=23.,at_home_setpoint=21.5,
-                                    away_setpoint=19.,room_state="Normal",hvac_action="heating",
-                                    schedule={v:["00:00-24:00"] for v in app.inertia.DAYS})),
-          app.inertia.MODE:row("schedule",10),app.inertia.STATE:row("at_home",11)}
-    hs=dict(pump=1,supply=63.69,**{"return":58.19},flow=2.7,kw=17.271,heartbeat_confirmed=True,ecs=0)
-    return rows,hs
+    rows = {
+        SUPPLY: row(50.0, 2),
+        RETURN: row(45.0, 4),
+        FLOW: row(2.0, 6),
+        HEARTBEAT: row(1, 10),
+        PUMP: row("on", 8, freshness_source="modbus_confirmed"),
+        EID: row("auto", 1, a=dict(current_temperature=18.0, temperature=22.0,
+                                   at_home_setpoint=20.0, away_setpoint=16.0,
+                                   room_state="Normal", hvac_action="heating",
+                                   schedule={day: ["10:00-14:00"] for day in app.inertia.DAYS})),
+        MODE: row("schedule", 2),
+        STATE: row("at_home", 2),
+    }
+    summary = {"pump": 1, "supply": 50.0, "return": 45.0, "flow": 2.0,
+               "kw": 11.63, "heartbeat_confirmed": True, "ecs": 0}
+    return rows, summary
+
 
 class ObserverTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.multiple(phase_observer, _PUMP=PUMP,
+                                         _CIRCUIT=(SUPPLY, RETURN, FLOW, HEARTBEAT)))
+        self.enterContext(patch.multiple(phase_observer.inertia, MODE=MODE, STATE=STATE))
+
     def test_modbus_and_wilo_gate(self):
         rows,hs=fixture()
         p=phase_input(T,rows,EID,{},hs)
-        self.assertEqual(p["circuit_age_s"],17)
-        self.assertEqual(p["policy_target_c"],21.5)
+        self.assertEqual(p["circuit_age_s"],10)
+        self.assertEqual(p["policy_target_c"],20.0)
         rows[PUMP]["freshness_source"]="newer_ha_report"
         self.assertIsNone(phase_input(T,rows,EID,{},hs)["circuit_age_s"])
         self.assertIsNone(phase_input(T,rows,EID,{},hs)["pump_on"])
@@ -57,7 +77,7 @@ class ObserverTest(unittest.TestCase):
 
     def test_actual_http_handler(self):
         rows,hs=fixture()
-        self.assertEqual(app.APP_VERSION,"0.2.4.10")
+        self.assertEqual(app.APP_VERSION,"0.2.4.11")
         result=PhaseObserver().step(T,rows,{EID:{}},hs)
         with app.LOCK:
             before=app.STATUS.copy()
@@ -71,7 +91,7 @@ class ObserverTest(unittest.TestCase):
                 report=json.load(stream)
             self.assertFalse(report["control"])
             self.assertFalse(report["deployable"])
-            self.assertAlmostEqual(report["rooms"][EID]["circuit_kw_estimated"],17.271,places=3)
+            self.assertAlmostEqual(report["rooms"][EID]["circuit_kw_estimated"],11.630,places=3)
             self.assertIsNone(report["rooms"][EID]["room_kw"])
             self.assertEqual(report["rooms"][EID]["local_emitter_evidence"],"unknown")
         finally:
