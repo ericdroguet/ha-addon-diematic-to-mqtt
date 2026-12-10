@@ -1,0 +1,66 @@
+name: IA Maison 0.2.4.11 — Alpine ARM64
+on:
+  push:
+    branches: [ci/ia-maison-02411-arm64-ea00121]
+    paths: [.github/workflows/ia-maison-02411-arm64.yml]
+permissions:
+  contents: read
+env:
+  CANDIDATE: ea00121cac4a1c115faf72feb2d1aaf695475155
+  CANDIDATE_REF: refs/heads/codex/ia-maison-02411-post-ecs
+jobs:
+  build:
+    name: Build and verify Alpine on native ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Verify the published candidate reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote=$(git ls-remote --refs "https://github.com/$GITHUB_REPOSITORY.git" "$CANDIDATE_REF")
+          if [[ "${remote%%[[:space:]]*}" != "$CANDIDATE" ]]; then
+            echo "::error::The dedicated branch does not point to $CANDIDATE. Build not started."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ea00121cac4a1c115faf72feb2d1aaf695475155
+          persist-credentials: false
+      - name: Verify checkout and ARM host
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test -z "$(git status --porcelain)"
+          test "$(uname -m)" = aarch64
+          echo "Building $(git rev-parse HEAD) on $(uname -m)"
+      - name: Build once and verify tests executed by the Dockerfile
+        shell: bash
+        env:
+          DOCKER_BUILDKIT: 1
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/ia-maison-arm64-build.log"
+          docker build --pull --no-cache --progress=plain --platform linux/arm64 --label "org.opencontainers.image.revision=$CANDIDATE" -t ia-maison:validation ia_maison >"$log" 2>&1
+          grep -E "Ran 482 tests in [0-9.]+s$" "$log"
+          grep -E "^#[0-9]+ [0-9.]+ OK$" "$log"
+          for case_id in \
+            test_boost_learning.BoostLearningTest.test_repeatable_no_benefit_avoids_only_the_matching_context \
+            test_boost_learning.BoostLearningTest.test_shorten_then_hold_until_two_deficient_responses_at_the_new_dose \
+            test_boost_integration.BoostIntegrationTest.test_late_peak_at_constant_goal_is_compared_with_native_demand_recoveries \
+            test_boost_migration.BoostMigrationTest.test_owned_overdue_override_from_02410_is_restored_once \
+            test_boost_migration.BoostMigrationTest.test_default_options_leave_all_pilots_disarmed_with_a_cold_room
+          do
+            grep -F "($case_id)" "$log"
+          done
+      - name: Verify image, copied test sources and offline Python startup
+        run: |
+          set -eu
+          image=ia-maison:validation
+          platform=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image")
+          revision=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+          test "$platform" = linux/arm64
+          test "$revision" = "$CANDIDATE"
+          echo "image=$(docker image inspect -f '{{.Id}}' "$image") platform=$platform revision=$revision"
+          (cd ia_maison && sha256sum boost_learning.py boost_observer.py test_boost_*.py) | docker run --rm -i --network none "$image" sha256sum -c -
+          docker run --rm --network none "$image" python -c 'import pathlib, platform, sys; alpine = pathlib.Path("/etc/alpine-release").read_text().strip(); print("Alpine", alpine, "architecture", platform.machine(), "Python", platform.python_version()); assert alpine and platform.machine() == "aarch64" and sys.version_info[:2] == (3, 12)'
