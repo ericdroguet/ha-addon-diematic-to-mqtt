@@ -68,18 +68,23 @@ class LedgerTests(unittest.TestCase):
             "heating_kwh": heating, "dhw_kwh": dhw, "zero_confirmed": zero_confirmed,
         }
 
-    def test_initial_delivery_in_middle_of_day_requires_measured_partial(self):
+    def test_measured_partial_replaces_midday_inventory_range(self):
         self.cfg = replace(self.cfg, anchor="2026-03-28T15:00:00+01:00")
         self.ledger = Ledger(self.path.with_name("partial.sqlite"), self.cfg)
         self.batch["readings"].append(self.row(date(2026, 3, 27), heating=200))
         self.ingest()
         report = self.ledger.report(NOW)
         self.assertIsNone(report["estimated_stock_l"])
+        self.assertEqual(report["stock_state"], "current")
+        self.assertEqual(report["stock_basis"], "opening_day_range")
+        self.assertEqual(report["quality"], "estimated")
+        self.assertEqual((report["estimated_stock_low_l"], report["estimated_stock_high_l"]), (2480, 2492))
         self.assertTrue(report["stock_coverage"]["partial_first_day"])
         self.batch["readings"] = [self.row(date(2026, 3, 28), start=self.cfg.start)]
         self.ingest("2026-03-30T06:30:00+02:00")
         report = self.ledger.report(NOW)
         self.assertEqual(report["estimated_stock_l"], 2489.5)
+        self.assertEqual(report["stock_basis"], "covered")
         self.assertEqual(report["monthly"]["complete_intervals"], 3)
         self.assertIsNone(report["estimated_days_to_reserve"])
 
@@ -117,11 +122,76 @@ class LedgerTests(unittest.TestCase):
         report = self.ledger.report(NOW)
         self.assertEqual(report["daily"]["heating_kwh"], 80)
         self.assertIsNone(report["daily"]["total_kwh"])
-        self.assertIsNone(report["estimated_stock_l"])
+        self.assertEqual(report["estimated_stock_l"], 2488)
+        self.assertEqual(report["stock_as_of"], "2026-03-29T00:00:00+01:00")
+        self.assertEqual(report["stock_state"], "stale")
         self.assertIn("data_unavailable", report["alerts"])
         self.batch["readings"] = [self.batch["readings"][0]]
         self.ingest("2026-03-30T07:00:00+02:00")
         self.assertIsNone(self.ledger.report(NOW)["estimated_days_to_reserve"])
+
+    def test_missing_opening_day_has_no_bound_until_late_correction(self):
+        self.cfg = replace(self.cfg, anchor="2026-03-28T15:00:00+01:00", initial_l=1010)
+        self.ledger = Ledger(self.path.with_name("correction.sqlite"), self.cfg)
+        opening = self.batch["readings"].pop(0)
+        self.ingest()
+        report = self.ledger.report(NOW)
+        self.assertIsNone(report["estimated_stock_low_l"])
+        self.assertIsNone(report["estimated_stock_high_l"])
+
+        self.batch["readings"] = [opening]
+        self.ingest("2026-03-30T06:30:00+02:00")
+        report = self.ledger.report(NOW)
+        self.assertEqual((report["estimated_stock_low_l"], report["estimated_stock_high_l"]), (990, 1002))
+        self.assertIn("order_threshold", report["alerts"])
+
+        opening["heating_kwh"] = 0
+        opening["zero_confirmed"] = True
+        self.ingest("2026-03-30T07:00:00+02:00")
+        report = self.ledger.report(NOW)
+        self.assertEqual(report["estimated_stock_low_l"], 1000)
+        self.assertEqual(report["estimated_stock_high_l"], 1002)
+
+    def test_outage_across_midnights_keeps_dated_range_and_suspends_forecasts(self):
+        self.cfg = replace(self.cfg, anchor="2026-03-28T15:00:00+01:00", initial_l=1020)
+        self.ledger = Ledger(self.path.with_name("outage.sqlite"), self.cfg)
+        closed_day = self.row(date(2026, 3, 30))
+        now = instant("2026-04-04T08:00:00+02:00")
+        self.batch["readings"].append(closed_day)
+        self.ledger.import_history(**dict(self.batch, observed_at="2026-03-31T06:00:00+02:00"), now=now)
+        baseline = self.ledger.report(instant("2026-03-31T08:00:00+02:00"))
+        self.assertEqual(baseline["estimated_days_to_order"], 0)
+        self.assertEqual(baseline["estimated_days_to_reserve"], 94.76)
+        self.ledger.add_delivery(site=self.cfg.site, source=self.cfg.source, delivery_id="after-cutoff",
+                                 at="2026-04-01T10:00:00+02:00", litres=400, now=now)
+        self.ledger.import_history(site=self.cfg.site, source=self.cfg.source,
+                                   observed_at="2026-04-01T06:00:00+02:00", status="unavailable", now=now)
+        report = Ledger(self.ledger.path, self.cfg, read_only=True).report(now)
+        self.assertEqual(report["estimated_stock_low_l"], baseline["estimated_stock_low_l"])
+        self.assertEqual(report["estimated_stock_high_l"], baseline["estimated_stock_high_l"])
+        self.assertEqual(report["stock_as_of"], "2026-03-31T00:00:00+02:00")
+        self.assertEqual(report["target_stock_as_of"], "2026-04-04T00:00:00+02:00")
+        self.assertEqual(report["stock_state"], "stale")
+        self.assertEqual(report["alerts"], ["data_unavailable", "order_threshold"])
+        self.assertIsNone(report["estimated_days_to_order"])
+        self.assertIsNone(report["estimated_days_to_reserve"])
+        self.assertFalse(report["deliveries"][0]["accounted"])
+
+        # A fresh response beyond a gap cannot move the accounting cutoff.
+        self.batch["readings"] = [self.row(date(2026, 4, 3))]
+        self.ledger.import_history(**dict(self.batch, observed_at=now.isoformat()), now=now)
+        recovered_source_only = self.ledger.report(now)
+        self.assertEqual(recovered_source_only["source_status"], "ok")
+        self.assertEqual(recovered_source_only["stock_state"], "stale")
+        self.assertEqual(recovered_source_only["stock_as_of"], report["stock_as_of"])
+
+        self.batch["readings"] = [self.row(date(2026, 3, 31)), self.row(date(2026, 4, 1)),
+                                  self.row(date(2026, 4, 2))]
+        self.ledger.import_history(**dict(self.batch, observed_at=now.isoformat()), now=now)
+        recovered = self.ledger.report(now)
+        self.assertEqual(recovered["stock_state"], "current")
+        self.assertEqual(recovered["stock_as_of"], recovered["target_stock_as_of"])
+        self.assertTrue(recovered["deliveries"][0]["accounted"])
 
     def test_confirmed_zero_does_not_create_infinite_autonomy(self):
         for row in self.batch["readings"]:

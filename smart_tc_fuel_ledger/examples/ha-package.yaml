@@ -8,14 +8,20 @@ command_line:
         python3 -m smart_tc_fuel_ledger
         --config /config/fuel-ledger-secondary/site.json
         --db /config/fuel-ledger-secondary/fuel.sqlite report
-        || printf '%s\n' '{"quality":"degraded","source_status":"unavailable","alerts":["data_unavailable"]}'
+        || printf '%s\n' '{"quality":"degraded","source_status":"unavailable","stock_state":"unavailable","alerts":["data_unavailable"]}'
       scan_interval: 900
       value_template: "{{ value_json.quality }}"
       json_attributes:
         - day_zone
         - stock_as_of
+        - target_stock_as_of
+        - stock_state
+        - stock_basis
         - estimated_stock_l
+        - estimated_stock_low_l
+        - estimated_stock_high_l
         - estimated_days_to_reserve
+        - estimated_days_to_order
         - daily
         - monthly
         - annual
@@ -39,13 +45,13 @@ template:
       - name: Fioul secondaire alerte stock
         unique_id: fuel_ledger_secondary_demo_stock_alert
         device_class: problem
-        availability: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_stock_l') is number }}"
+        availability: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_stock_low_l') is number }}"
         state: >-
           {% set alerts = state_attr('sensor.fioul_secondaire_demo', 'alerts') or [] %}
           {{ 'critical_stock' in alerts or 'order_threshold' in alerts
              or 'negative_balance' in alerts or 'low_autonomy' in alerts }}
   - sensor:
-      - name: Stock fioul secondaire estimé
+      - name: Stock fioul secondaire dernière clôture
         unique_id: fuel_ledger_secondary_demo_stock
         unit_of_measurement: "L"
         availability: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_stock_l') is number }}"
@@ -55,6 +61,11 @@ template:
         unit_of_measurement: "d"
         availability: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_days_to_reserve') is number }}"
         state: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_days_to_reserve') }}"
+      - name: Fioul secondaire délai seuil de commande
+        unique_id: fuel_ledger_secondary_demo_order_days
+        unit_of_measurement: "d"
+        availability: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_days_to_order') is number }}"
+        state: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_days_to_order') }}"
       - name: Fioul secondaire chauffage journalier
         unique_id: fuel_ledger_secondary_demo_daily_heating
         unit_of_measurement: "kWh"

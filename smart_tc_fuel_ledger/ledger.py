@@ -222,7 +222,7 @@ class Ledger:
         cfg = self.config
         zone = cfg.zone
         end = (now - timedelta(hours=cfg.publication_delay_hours)).astimezone(zone).date()
-        cutoff = midnight(end, zone)
+        target = midnight(end, zone)
         anchor_day = cfg.start.astimezone(zone).date()
         last_day = end - ONE_DAY
         month_start = last_day.replace(day=1)
@@ -246,35 +246,45 @@ class Ledger:
         observation = instant(last[0]) if last else None
         age = (now - observation).total_seconds() / 3600 if observation else None
         fresh = bool(last and last[1] == "ok" and 0 <= age <= cfg.max_age_hours)
-        stock = None
-        if cutoff >= cfg.start and accounted["total_l"] is not None:
-            received = fsum(litres for _, at, litres in deliveries if instant(at) <= cutoff)
-            stock = cfg.initial_l + received - accounted["total_l"]
+        cutoff, lower, upper = self._balance(daily, anchor_day, end, deliveries)
+        stock_state = "unavailable"
+        if cutoff is not None:
+            stock_state = "current" if fresh and cutoff == target else "stale"
         rolling_l_per_day = None
-        if average and average["total_l"] is not None:
+        if stock_state == "current" and average and average["total_l"] is not None:
             rolling_l_per_day = average["total_l"] / cfg.average_days
-        autonomy = None
-        if fresh and stock is not None and stock >= 0 and rolling_l_per_day:
-            autonomy = max(0, stock - cfg.reserve_l) / rolling_l_per_day
+        autonomy = order_days = None
+        if lower is not None and lower >= 0 and rolling_l_per_day:
+            autonomy = max(0, lower - cfg.reserve_l) / rolling_l_per_day
+            order_days = max(0, lower - cfg.order_l) / rolling_l_per_day
         alerts = []
-        if not fresh or stock is None:
+        if stock_state != "current":
             alerts.append("data_unavailable")
-        if stock is not None:
-            if stock < 0:
+        if lower is not None:
+            if lower < 0:
                 alerts.append("negative_balance")
-            if stock <= cfg.critical_l:
+            if lower <= cfg.critical_l:
                 alerts.append("critical_stock")
-            elif stock <= cfg.order_l:
+            elif lower <= cfg.order_l:
                 alerts.append("order_threshold")
         if autonomy is not None and autonomy <= cfg.alert_days:
             alerts.append("low_autonomy")
+        quality = "estimated" if lower != upper else "ok"
+        if stock_state != "current" or "negative_balance" in alerts:
+            quality = "degraded"
         return {
             "site": cfg.site,
             "source": cfg.source,
             "day_zone": cfg.day_zone,
-            "stock_as_of": cutoff.astimezone(PARIS).isoformat() if stock is not None else None,
-            "estimated_stock_l": round(stock, 3) if stock is not None else None,
+            "stock_as_of": cutoff.astimezone(PARIS).isoformat() if cutoff is not None else None,
+            "target_stock_as_of": target.astimezone(PARIS).isoformat(),
+            "stock_state": stock_state,
+            "stock_basis": None if lower is None else ("opening_day_range" if lower != upper else "covered"),
+            "estimated_stock_l": round(lower, 3) if lower is not None and lower == upper else None,
+            "estimated_stock_low_l": round(lower, 3) if lower is not None else None,
+            "estimated_stock_high_l": round(upper, 3) if upper is not None else None,
             "estimated_days_to_reserve": round(autonomy, 2) if autonomy is not None else None,
+            "estimated_days_to_order": round(order_days, 2) if order_days is not None else None,
             "kwh_per_l_assumption": cfg.kwh_per_l,
             "average_days": cfg.average_days,
             "rolling_l_per_day": rolling_l_per_day,
@@ -283,15 +293,48 @@ class Ledger:
             "annual": year_report,
             "stock_coverage": accounted,
             "deliveries": [{"id": uid, "at": instant(at).astimezone(PARIS).isoformat(), "litres": litres,
-                            "accounted": instant(at) <= cutoff} for uid, at, litres in deliveries
+                            "accounted": cutoff is not None and instant(at) <= cutoff} for uid, at, litres in deliveries
                            if instant(at) <= now],
-            "quality": "degraded" if "data_unavailable" in alerts or "negative_balance" in alerts else "ok",
+            "quality": quality,
             "source_status": last[1] if last else "unavailable",
             "observed_at": last[0] if last else None,
             "retry_at": last[2] if last else None,
             "age_hours": round(age, 2) if age is not None else None,
             "alerts": alerts,
         }
+
+    def _balance(self, daily, first, end, deliveries):
+        cfg = self.config
+        zone = cfg.zone
+        anchor = cfg.start
+        if midnight(end, zone) < anchor:
+            return None, None, None
+
+        cutoff_day = first
+        consumed = []
+        opening_day_uncertainty = 0
+        while cutoff_day < end:
+            day_start = midnight(cutoff_day, zone)
+            start = max(anchor, day_start)
+            key = cutoff_day.isoformat()
+            values = daily.get((key, start.isoformat()), (None, None))
+            if None in values:
+                if start == day_start:
+                    break
+                full_day = daily.get((key, day_start.isoformat()), (None, None))
+                if None in full_day:
+                    break
+                opening_day_uncertainty = fsum(full_day) / cfg.kwh_per_l
+            else:
+                consumed.extend(values)
+            cutoff_day += ONE_DAY
+
+        cutoff = midnight(cutoff_day, zone)
+        if cutoff_day == first and end != first:
+            return None, None, None
+        received = fsum(litres for _, at, litres in deliveries if instant(at) <= cutoff)
+        upper = cfg.initial_l + received - fsum(consumed) / cfg.kwh_per_l
+        return cutoff, upper - opening_day_uncertainty, upper
 
     def _period(self, daily, first, end, anchor=None):
         zone = self.config.zone

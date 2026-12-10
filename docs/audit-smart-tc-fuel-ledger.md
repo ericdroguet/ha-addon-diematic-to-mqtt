@@ -11,7 +11,7 @@
 
 | Option | Avantage | Condition |
 | --- | --- | --- |
-| Adaptateur local et journal isolé, retenus pour le prototype | Test des imports, des corrections et de l'estimation avec données minimales. Le moteur de chauffage est indépendant de ce code. | Confirmation propriétaire du contrat de lecture et implémentation du collecteur sur cette base. |
+| Adaptateur local et journal isolé, retenus pour le prototype | Test des imports, des corrections et de l'estimation avec données minimales. Le moteur de chauffage est indépendant de ce code. | Confirmation propriétaire du contrat de lecture et validation du collecteur avec le fournisseur et le propriétaire. |
 | Fork minimal | Réutilise les entités et la session existantes. | Licence du code et du correctif à obtenir. GitHub indique une licence non renseignée sur l'amont et aucun fichier de licence n'a été trouvé à la racine de v0.1.18. Confirmer aussi compatibilité et maintenance avant toute reprise. |
 | Contribution amont | Permet de faire valider les fenêtres, les valeurs absentes et la réconciliation par les mainteneurs. | Fournir une reproduction anonymisée et la provenance des énergies. Le journal de stock reste propre au site. |
 
@@ -19,9 +19,32 @@ Le prototype est original et travaille sur des données normalisées. La convers
 
 ## Diagnostic propriétaire, en lecture seule
 
-1. Sur le compte du site secondaire, confirmer manuellement dans l'application le modèle, le générateur et les usages chauffage/ECS. Choisir quelques journées closes, comprenant une période inactive et une période où chaque usage est actif. Relever en privé les unités, les valeurs et les bornes que l'application permet de vérifier. Relever également les vues mensuelles et annuelles, puis vérifier si leur période et leur total correspondent aux jours sélectionnés.
-2. Si le propriétaire confirme l'autorisation du fournisseur pour la lecture de l'historique, comparer à faible fréquence les réponses du point de lecture sur au moins deux dates consécutives. Vérifier la clé horodatée, le fuseau, l'inclusivité des bornes, le rapport entre les champs `Consumed` et `Delivered`, et la sélection du générateur s'il existe plusieurs producteurs. Reprendre le relevé après la clôture puis le lendemain pour mesurer les corrections. Reporter également les limites applicables à la profondeur, à la pagination et à la fréquence des lectures avant de prévoir un collecteur régulier.
-3. Distinguer une liste vide, un champ absent, un zéro confirmé et un cumul partiel. En cas de `429`, respecter `Retry-After` s'il est fourni. En cas de `401`, interrompre les lectures et utiliser la réauthentification officielle du compte. Conserver la date du dernier succès en privé et noter le statut de la source. Aucun test distant n'entre dans cette livraison.
-4. Garder hors dépôt les réponses brutes, journaux de débogage et captures. Préparer uniquement le contrat JSON minimal décrit dans le [mode d'emploi](../smart_tc_fuel_ledger/README.md), avec alias locaux non identifiants. `diagnose` produit des comptes d'intervalles, le calendrier déclaré et le statut, sans valeurs, dates ou alias. Pour communiquer une comparaison, transmettre un tableau de jours relatifs (J0, J+1), unités et écarts agrégés. Retirer également les URL complètes, en-têtes, identifiants de compte ou d'appareil et détails d'adresse.
+1. Sur le compte du site secondaire, utiliser l'application constructeur pour confirmer le modèle PFC 90, l'installation et le générateur. Repérer le premier jour du nouvel historique et choisir au moins deux jours clos avant et après cette date, si l'application montre les deux périodes. Inclure un jour sans activité, du chauffage et un cas ECS identifiable. Relever en privé le début et la fin des fenêtres, l'unité, le combustible, le mode de calcul et les valeurs des deux usages. Ajouter des vues mensuelle et annuelle portant sur des bornes comparables. Demander au fournisseur la provenance de l'énergie, le sens des zéros et le facteur litres/kWh. Une concordance de chiffres ne confirme pas à elle seule qu'il s'agit de fioul entrant.
+2. En présence d'une autorisation distincte du propriétaire pour intervenir en laboratoire et d'une permission du fournisseur pour la lecture, utiliser une session légitime déjà établie sur le compte du site secondaire. Le chemin préparé réutilise le client Remeha de cette session et ne lit ni ne copie ses secrets. Faire confirmer le modèle et la présence d'un seul producteur fioul pour l'appareil sélectionné. Une installation hybride ou des champs agrégés dont la provenance est ambiguë restent hors import. L'UUID de l'appareil est injecté en mémoire dans le laboratoire. Il reste hors des fichiers de versionnement, des logs et des résultats.
+3. Le diagnostic effectue deux lectures par fenêtre, pour vérifier la présence de l'appareil et obtenir l'historique journalier. Commencer par une courte fenêtre récente, puis une fenêtre de l'ancien historique, avec des jours consécutifs de part et d'autre d'une frontière de journée. Comparer les timestamps, l'exclusivité des bornes et les deux usages à l'application. Refaire la fenêtre récente après publication normale et le lendemain pour mesurer le délai et les corrections. Relever la profondeur, les limites de fenêtre et de fréquence et les éventuelles pages à la lecture. Le prototype demande jusqu'à 31 jours clos par lecture, comme borne locale de test. Les limites constructeur restent à établir. Pour un mois ou une année, rapprocher plusieurs fenêtres autorisées en fournissant leurs résultats au comparateur. Un intervalle incomplet reste affiché comme tel.
+4. Si le service renvoie `429`, respecter `Retry-After` avant tout nouvel appel. En l'absence de délai, suspendre les essais et convenir de la suite avec le fournisseur. En cas de `401`, utiliser le flux officiel et créer un nouveau collecteur sur la session réauthentifiée. La version d'essai ne planifie aucune interrogation. Elle écarte les schémas inattendus et les réponses qui ne correspondent pas aux bornes déclarées.
+5. Conserver les relevés privés dans le laboratoire. `compare_app` retourne uniquement des comptes de jours, de concordances, d'écarts ou de comparaisons incomplètes, par usage et par période. Garder hors dépôt les réponses brutes, journaux de débogage, captures, dates réelles, URL et identifiants. Le [rejeu synthétique](../smart_tc_fuel_ledger/README.md#rejouer-le-diagnostic-de-collecte) exécute le même adaptateur sans réseau.
 
-**Point bloquant pour la récupération en réel.** Aucun résultat public consulté ne montre que la PFC 90 fournit, pour ce site, deux séries journalières d'énergie *fioul entrante* avec des bornes réconciliables. La démonstration actuelle couvre le traitement d'une extraction normalisée synthétique. Le premier relevé autorisé doit confirmer la sémantique et le calendrier avant de coder ou d'activer une collecte.
+### Interface préparée pour le laboratoire
+
+Le code ci-dessous décrit le branchement après validation des permissions. `api` est l'objet du client de l'instance de laboratoire, déjà authentifié pour le site secondaire. Les révisions de son interface doivent être vérifiées sur la version installée. L'adaptateur attend une réponse du point de lecture avec une liste `data` et un `timeStamp` avec décalage explicite, positionné au début exact de chaque jour déclaré.
+
+```python
+from datetime import datetime, timezone
+from functools import partial
+
+from smart_tc_fuel_ledger.collector import DailyCollector, read_with_session
+
+collector = DailyCollector(
+    config,
+    device_id_from_authorized_lab_context,
+    partial(read_with_session, api._async_api_request),
+    lambda: datetime.now(timezone.utc),
+)
+observation = await collector.probe(first_closed_day, until_exclusive)
+summary = collector.compare_app([observation], private_app_rows, app_day_zone=confirmed_app_zone)
+```
+
+Pendant le diagnostic, conserver les valeurs en mémoire. Après confirmation indépendante du générateur, de l'énergie d'entrée en kWh et des bornes, `ledger_batch` prépare un batch normalisé pour le journal. Renseigner seulement les zéros effectivement confirmés, sous la forme de paires (jour, usage). Les capteurs HA à zéro ne satisfont pas cette condition. Si l'accès API reste indisponible, le journal peut être testé à partir de relevés officiels normalisés dont la sémantique a été confirmée.
+
+**Point bloquant pour la récupération en réel.** Aucun résultat public consulté ne montre que la PFC 90 fournit, pour ce site, deux séries journalières d'énergie *fioul entrante* avec des bornes réconciliables. La démonstration actuelle couvre le transport simulé, l'identification de l'appareil, le rapprochement et l'import conditionnel. Elle ne confirme pas la disponibilité des historiques migrés ou des nouvelles journées du site.
