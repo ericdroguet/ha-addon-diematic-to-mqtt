@@ -1,0 +1,48 @@
+title: Fioul site secondaire
+views:
+  - title: Suivi du fioul
+    path: fioul-secondaire
+    cards:
+      - type: entities
+        title: Estimations et alertes
+        entities:
+          - sensor.stock_fioul_secondaire_estime
+          - sensor.autonomie_fioul_secondaire_estimee
+          - binary_sensor.fioul_secondaire_alerte_donnees
+          - binary_sensor.fioul_secondaire_alerte_stock
+      - type: markdown
+        title: Consommation par usage
+        content: |
+          {% set source = 'sensor.fioul_secondaire_demo' %}
+          Journées source en **{{ state_attr(source, 'day_zone') or 'fuseau inconnu' }}**.
+          {% for label, key in [('Dernière journée clôturée', 'daily'), ('Mois à date', 'monthly'), ('Année à date', 'annual')] %}
+          {% set p = state_attr(source, key) or {} %}
+          **{{ label }}**{% if p %} · {{ p.complete_intervals }}/{{ p.expected_intervals }} intervalles complets{% endif %}
+
+          {% for usage, label in [('heating', 'Chauffage'), ('dhw', 'ECS'), ('total', 'Total')] %}
+          {% set kwh = p.get(usage ~ '_kwh') %}
+          - {{ label }} · {% if kwh is number %}{{ kwh | round(2) }} kWh · {{ p[usage ~ '_l'] | round(2) }} L estimés{% else %}indisponible{% endif %}
+
+          {% endfor %}
+          {% endfor %}
+      - type: markdown
+        title: Fraîcheur et livraisons
+        content: |
+          {% set source = 'sensor.fioul_secondaire_demo' %}
+          {% set coverage = state_attr(source, 'stock_coverage') or {} %}
+          **Source** {{ state_attr(source, 'source_status') or 'indisponible' }}
+
+          **Dernière observation** {{ state_attr(source, 'observed_at') or 'indisponible' }}
+
+          **Stock arrêté au** {{ state_attr(source, 'stock_as_of') or 'indisponible' }}
+
+          **Conversion estimée** {{ state_attr(source, 'kwh_per_l_assumption') or 'indisponible' }} kWh/L
+
+          **Couverture du stock** {% if coverage %}{{ coverage.complete_intervals }}/{{ coverage.expected_intervals }} intervalles{% else %}indisponible{% endif %}
+
+          {% for row in state_attr(source, 'deliveries') or [] %}
+          - {{ row.at }} · {{ row.litres }} L{% if not row.accounted %} · après la clôture du stock{% endif %}
+
+          {% else %}
+          Aucune livraison journalisée.
+          {% endfor %}

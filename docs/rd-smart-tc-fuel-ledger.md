@@ -40,3 +40,9 @@ Développer une solution de lecture fiable des historiques, puis un suivi du sto
 4. Rapport des tests, hypothèses, points bloquants et PR maintenue en brouillon pour revue indépendante.
 
 **Critère de réussite :** démontrer une récupération fiable de l'historique et une comptabilité prudente et reproductible du stock. Si les données constructeur ne suffisent pas, documenter le blocage et ne pas inventer de consommation.
+
+## Résultats de la mission
+
+- [Audit des sources et diagnostic en lecture seule](audit-smart-tc-fuel-ledger.md)
+- [Prototype, simulation et exemple Home Assistant](../smart_tc_fuel_ledger/README.md)
+- [Rapport de validation](validation-smart-tc-fuel-ledger.md)
