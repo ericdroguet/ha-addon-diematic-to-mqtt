@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  CANDIDATE: ea00121cac4a1c115faf72feb2d1aaf695475155
+  CANDIDATE: 00387dcbe0aaa11f91b2e84a9fefa9f830efc068
   CANDIDATE_REF: refs/heads/codex/ia-maison-02411-post-ecs
 jobs:
   build:
@@ -25,7 +25,7 @@ jobs:
           fi
       - uses: actions/checkout@v4
         with:
-          ref: ea00121cac4a1c115faf72feb2d1aaf695475155
+          ref: 00387dcbe0aaa11f91b2e84a9fefa9f830efc068
           persist-credentials: false
       - name: Verify checkout and ARM host
         run: |
