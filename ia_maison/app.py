@@ -1947,6 +1947,57 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+def room_boost_gains(zone, clean_rows, now, raw_rows):
+    """Match only known, comparable local gains, using this read of the mapped devices."""
+    with KNOWLEDGE_LOCK:
+        if PROFILES is None:
+            return True, "profils_thermiques_indisponibles"
+        profile = PROFILES.get("rooms", {}).get(zone, {})
+    ac = profile.get("air_conditioners", [])
+    surfaces = profile.get("solar_surfaces", [])
+    covers = sorted(set(profile.get("covers", [])) | {s["cover"] for s in surfaces if "cover" in s})
+    memories = profile.get("solar_cover_memory", [])
+    if not (ac or surfaces or covers or memories):
+        return False, "aucun_apport_local_cartographie"
+    # The final command check receives new raw states. In particular it must
+    # not reuse the initial state of a heat pump or of a moving shade.
+    relevant = set(ac) | set(covers) | set(memories)
+    if surfaces:
+        relevant.update(("sun.sun", "weather.forecast_maison"))
+    devices = [raw_rows[key] for key in relevant if key in raw_rows]
+    for device in devices:
+        reported = timestamp(device.get("last_reported") or device.get("last_updated"))
+        if reported is None or reported > now or (device.get("attributes") or {}).get("restored"):
+            return True, "rapport_apports_non_confirme"
+    rows = clean(devices, now)
+    for eid in ac:
+        r = thermal.fresh(rows, eid, 180)
+        if not r:
+            return True, "climatisation_inconnue"
+        action = (raw_rows[eid].get("attributes") or {}).get("hvac_action")
+        if action in ("heating", "cooling", "drying", "fan"):
+            return True, "climatisation_active" if r["s"] != "off" else "climatisation_incoherente"
+        if action not in (None, "off", "idle") or (r["s"] != "off" and action != "idle"):
+            return True, "climatisation_inconnue"
+    conditions = [thermal.signature(profile)]
+    for eid in covers:
+        r = thermal.fresh(rows, eid)
+        pos = thermal.bounded(r["a"].get("current_position"), 0, 100) if r else None
+        if pos is None or r["s"] not in ("open", "closed"):
+            return True, "occultation_inconnue_ou_en_mouvement"
+        conditions.append(pos)
+    for eid in memories:
+        fraction = thermal.estimated_open_fraction(rows, [eid])
+        if fraction is None:
+            return True, "memoire_occultation_inconnue"
+        conditions.append(fraction)
+    if surfaces:
+        opportunity = thermal.solar_proxy(rows, surfaces)
+        if opportunity is None:
+            return True, "exposition_solaire_inconnue"
+        conditions.append(min(3, int(opportunity * 4)))
+    return False, thermal.signature(conditions)
+
 def main():
     global KNOWLEDGE,CATALOG,PROFILES
     stopping=threading.Event()
@@ -1980,6 +2031,7 @@ def main():
     house=Coordinator(DATA/"house_control.json",HouseBackend(os.environ.get("SUPERVISOR_TOKEN","")),
                        enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA),
                        poll_seconds=interval,clock=time.time,adaptive_c=adaptive_c,
+                       inhibited_boost_rooms=options.get("inhibited_boost_rooms", []), room_gains=room_boost_gains,
                        stop_c=options.get("circuit_c_stop"),rearm_c=options.get("circuit_c_rearm",""))
     house.seed(DATA,time.time())
     report_opener=_safe_opener()
@@ -2000,6 +2052,8 @@ def main():
     house_exclusive=(house_enabled or house.stop_c or adaptive_c is not None
                      or house.data["phase"]!="idle" or bool(house.unresolved_incidents())
                      or bool(house.data.get("circuit_c")) or bool(house.data.get("circuit_operator")))
+    house.alternative_pilot_enabled = not house_exclusive and (
+        options.get("supervised_pilot_enabled") is True or options.get("active_circuit_c_enabled") is True)
     if options.get("supervised_pilot_enabled") is True and not house_exclusive:
         supervisor_token=os.environ.get("SUPERVISOR_TOKEN")
         if supervisor_token:
