@@ -96,9 +96,11 @@ def read_confirmation(panel, now, command_topic=None):
 		if status is not None:
 			data['ecs_priority_override'] = status
 			data['ecs_priority_command_topic'] = mqttTopicPrefix + '/' + ECS_OVERRIDE_COMMAND
-	if command_topic:
+	evidence = (panel.circuit_commands.evidence(reg, acquired_at=stamp)
+	            if command_topic and getattr(panel, "circuit_scan_complete", True) else None)
+	if evidence is not None:
 		data['zone_c_command_topic'] = command_topic
-		data['zone_c_owners'], data['zone_c_bridge'] = panel.circuit_commands.evidence(reg)
+		data['zone_c_owners'], data['zone_c_bridge'] = evidence
 		mode = reg.get(38)
 		data['zone_c_native_regime'] = 'day' if permanent_day(mode) else None
 		for regime, address in REGISTERS.items():

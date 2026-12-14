@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.21
+
+- Protocole d’essai C version 2. Une consigne native contradictoire effectivement lue retire l’attribution, même si le reste du relevé échoue. Le pont conserve cette décision lorsque la valeur antérieure réapparaît. Les valeurs sentinelles signalent une mesure indisponible.
+- Le STOP du coordinateur désigne son essai. Un autre ordre garde sa consigne et sa restitution. Le pont enregistre le STOP et son lien avec un retour déjà engagé. L’arrêt du canal reste mémorisé sur disque ; une reprise requiert une demande explicite avec la porte actuelle et une relecture du registre.
+- Une dernière lecture du registre et du mode suit le contrôle des pompes, au plus près de l’écriture. Les deux transactions Modbus demeurent séparées.
+
+## 1.1.20
+
+- Support local expérimental d’un seul essai du circuit C. Un bail de 90 minutes au plus autorise le passage du registre jour de 23 à 22,5 °C et demande sa restitution à 23 °C au premier créneau Modbus sûr à échéance. Le reçu distingue le retour par échéance, le STOP et le retour demandé par le contrôleur.
+- Un marqueur durable consomme l’essai avant toute écriture. Le pont relit le registre et les gardes natives. Une intervention manuelle en cours d’essai, une écriture sans accusé ou un redémarrage en vol signale une issue non confirmée. Une restitution déjà attestée conserve son reçu daté au redémarrage comme fait historique. Le marqueur interdit un nouvel essai dans les deux cas. Une priorité ECS ou un bus momentanément indisponible laisse la restitution due tant que le pont garde son attribution. Une panne persistante ou un arrêt du pont peut empêcher le retour physique. Après une écriture acquittée, seules les relectures sont réessayées pendant 120 secondes. Une modification locale entre deux lectures qui laisse le registre à la même valeur reste indétectable.
+- La durée et l’attribution dépendent du fonctionnement continu du pont ; une perte du stockage des deux composants invalide la garantie d’essai unique. Cette version candidate a été évaluée sur un bus simulé.
+
 ## 1.1.19
 
 - Dérogation temporaire ECS facultative, avec échéance locale, journal persistant, priorité à la restitution et contrôle du registre 60 par relecture.

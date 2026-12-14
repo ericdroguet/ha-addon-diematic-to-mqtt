@@ -22,10 +22,12 @@ from zoneinfo import ZoneInfo
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
+from circuit_energy_pairs import reference_in_context
 from hydraulic import fuel_delta
 from thermal import signature
 from supervised_transport import SupervisedTransport, _safe_opener
 import circuit_c
+from circuit_report_coverage import ReportCoverage
 import boost_learning
 import boost_observer
 from wilo_flow_proof import FLOW, FLOW_PROOF, FlowProofTracker, read_proof
@@ -104,11 +106,19 @@ def fresh(rows,eid,now,age=MAX_REPORT):
     return row if t is not None and -5 <= now-t <= age and row.get("state") not in (None,"unknown","unavailable") else {}
 
 
-def refresh_room_reports(raw, now, token, opener, *, quarantined=()):
+def refresh_room_reports(raw, now, token, opener, *, quarantined=(), ambient_sources=None):
     """Recover live HA State report times with one bounded, read-only render."""
     candidates={}
     for row in raw:
         eid=row.get("entity_id")
+        if ambient_sources == {SALON: SALON_PROBE} and eid in (SALON, SALON_PROBE):
+            # HA can omit last_reported from its serialized state. Bind the
+            # actual report time to this exact state before admitting a pair.
+            reported = stamp(row.get("last_reported"))
+            if (not a(row).get("restored") and ctx(row) and stamp(row.get("last_updated")) is not None
+                and row.get("state") not in (None, "unavailable", "unknown")
+                and (reported is None or now - reported > circuit_c.COMFORT_WINDOW)):
+                candidates[eid] = row
         if (eid in DANFOSS or eid in (EVE,LEAD,FOLLOWER)) and row.get("state") in ("auto","heat"):
             age=MAX_REPORT if eid in quarantined else ROOM_REPORT_AGE
             if ctx(row) and stamp(row.get("last_updated")) is not None and not fresh({eid:row},eid,now,age):
@@ -339,14 +349,8 @@ def circuit_channel(proof):
     return {}, None
 
 
-def circuit_observation(rows, report, config, now):
-    p, reason = plumbing(rows, now)
-    if p is None:
-        return None, reason
-    _, proof = modbus_proof(rows, now)
-    if proof.get("zone_c_native_regime") != "day":
-        return None, "confort_natif_continu_non_confirme"
-    schedule = rows.get(config.schedule,{})
+def circuit_day_window(rows, schedule_eid, now):
+    schedule = rows.get(schedule_eid,{})
     regime = {"on":"day","off":"night"}.get(schedule.get("state"))
     end = stamp(a(schedule).get("next_event"))
     start = stamp(schedule.get("last_changed"))
@@ -362,6 +366,20 @@ def circuit_observation(rows, report, config, now):
         # Core can split one continuous on block at midnight. Native permanent
         # comfort and the current HA state are checked at every observation.
         end = float("inf")
+    return end, "ok"
+
+
+def circuit_observation(rows, report, config, now):
+    p, reason = plumbing(rows, now)
+    if p is None:
+        return None, reason
+    _, proof = modbus_proof(rows, now)
+    if proof.get("zone_c_native_regime") != "day":
+        return None, "confort_natif_continu_non_confirme"
+    end, reason = circuit_day_window(rows,config.schedule,now)
+    if end is None:
+        return None, reason
+    regime = "day"
     if state(rows,HOUSE_MODE)!="schedule" or state(rows,HOUSE_STATE) not in ("at_home","asleep"):
         return None, "mode_maison_hors_regulation_c"
     eid = circuit_c.REGISTERS[regime]
@@ -398,7 +416,7 @@ def circuit_eve_present(rows):
     return any(eid in rows for eid in (EVE,LEAD,FOLLOWER,EVE_PLAN,EVE_AUTOMATION))
 
 
-def circuit_rooms(rows, now, probe, *, expect_eve=False):
+def circuit_rooms(rows, now, probe, *, expect_eve=False, ambient=None):
     rooms, missing = {}, []
     local_day = DAYS[dt.datetime.fromtimestamp(now,PARIS).weekday()]
     for eid, mode in DANFOSS.items():
@@ -407,7 +425,12 @@ def circuit_rooms(rows, now, probe, *, expect_eve=False):
         schedule = attrs.get("schedule")
         target = setpoint(row,eid)
         goal = n(attrs.get("at_home_setpoint" if window(schedule,now) is not None else "away_setpoint"))
-        temp = n(attrs.get("current_temperature"))
+        primary = eid == SALON and ambient is not None
+        temp = ambient.get("ambient_temperature_c") if primary else n(attrs.get("current_temperature"))
+        if primary and (ambient["ambient_source_status"] != "confirmee" or not ctx(row)
+                        or attrs.get("hvac_action") not in ("idle","heating")):
+            missing.append(eid)
+            continue
         if (row.get("state")!="auto" or state(rows,mode)!="schedule" or attrs.get("room_state")!="Normal"
             or attrs.get("restored") or periods_for(schedule,local_day) is None or goal is None or goal!=target
             or temp is None or not 10<=temp<=31):
@@ -417,7 +440,12 @@ def circuit_rooms(rows, now, probe, *, expect_eve=False):
         reported = stamp(row.get("last_reported") or row.get("last_updated"))
         reports = {eid: reported}
         thermal_gaps = {eid:round(goal-temp,2)}
-        if eid == SALON:
+        if primary:
+            vote = True
+            reported = ambient["ambient_reported_at"]
+            reports[SALON_PROBE] = reported
+            thermal_gaps = {SALON_PROBE:round(goal-temp,2)}
+        elif eid == SALON:
             vote = probe.get("representative", False) and probe.get("agrees", False)
             if vote:
                 # The warmer reading cannot grant extra margin to circuit C.
@@ -430,6 +458,8 @@ def circuit_rooms(rows, now, probe, *, expect_eve=False):
         rooms[eid] = {"target":goal,"gap":round(goal-temp,2),"vote":vote,
                       "action":attrs.get("hvac_action"),"reported":reported,"reports":reports,
                       "thermal_gaps":thermal_gaps}
+        if primary:
+            rooms[eid]["comfort_source"] = SALON_PROBE
     if expect_eve or circuit_eve_present(rows):
         group, lead, follower = (fresh(rows,eid,now,ROOM_REPORT_AGE) for eid in (EVE,LEAD,FOLLOWER))
         target, temp = setpoint(group,EVE), n(a(group).get("current_temperature"))
@@ -1406,7 +1436,7 @@ def fuel_state(rows, now):
 
 class Coordinator:
     """Persist before I/O and never replay a pending write."""
-    def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None,adaptive_c=None,stop_c=False,rearm_c="",inhibited_boost_rooms=(),room_gains=None):
+    def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None,adaptive_c=None,stop_c=False,rearm_c="",inhibited_boost_rooms=(),room_gains=None,circuit_c_ambient_sources=None,circuit_c_supervised_trial=None):
         self.path=Path(path);self.backend=backend;self.enabled=enabled is True
         self.legacy_clear=legacy_clear or (lambda:True)
         self.decision=Decision(poll_seconds);self.last={};self.error=None;self.proof=None;self.resumed=False
@@ -1433,6 +1463,15 @@ class Coordinator:
         self.wilo_life_changed_at=None
         self.wilo_recovery_sample=None
         self.isolation_reports={}
+        # Only one sensor has a verified role as primary circuit comfort source.
+        self.circuit_c_ambient_sources = ({} if circuit_c_ambient_sources in (None, {}) else
+            {SALON:SALON_PROBE} if circuit_c_ambient_sources == {SALON:SALON_PROBE} else False)
+        self.circuit_report_coverage = ReportCoverage() if self.circuit_c_ambient_sources else None
+        self.circuit_ambient_history = collections.deque(maxlen=256)
+        self.circuit_ambient_floor = None
+        self.circuit_ambient_authority = None
+        self.circuit_ambient = None
+        self.circuit_c_supervised_trial = circuit_c_supervised_trial
         self.adaptive_c = adaptive_c
         self.stop_c = stop_c is True
         self.rearm_c = rearm_c
@@ -1553,21 +1592,110 @@ class Coordinator:
     def unresolved_incidents(self):
         return {eid:incident for eid,incident in self.data.get("danfoss_incidents",{}).items()
                 if incident.get("resolved_at") is None}
+    @property
+    def supervised_trial_locked(self):
+        return self.circuit_c_supervised_trial is not None or "supervised_circuit_trial" in self.data
+
+    def observe_trial_permit(self, now):
+        if self.data.get("reason")=="journal_illisible_preserve":
+            return
+        permit = self.data.get("supervised_circuit_trial")
+        if "supervised_circuit_trial" not in self.data and self.circuit_c_supervised_trial=="armed":
+            permit = {"state":"armed","armed_at":now,"arm_expires_at":now+86400}
+            if self.stop_c:
+                permit.update(state="cancelled", operator_stop="requested", stop_at=now,
+                              return_reason="essai_unique_annule_par_arret_operateur")
+            self.store(supervised_circuit_trial=permit)
+        elif isinstance(permit,dict) and permit.get("state")=="armed":
+            if self.stop_c:
+                self.cancel_supervised_permit(now,"requested")
+            elif self.circuit_c_supervised_trial!="armed":
+                self.store(supervised_circuit_trial={**permit,"state":"cancelled"})
+            elif not self.fresh_trial_permit(now):
+                self.store(supervised_circuit_trial={**permit,"state":"expired"})
+
+        elif (self.stop_c and isinstance(permit,dict) and permit.get("id") and not permit.get("operator_stop")
+              and (self.data.get("order") or {}).get("supervised_trial")):
+            self.mark(now,"essai_unique_arret_operateur_demande",
+                      supervised_circuit_trial={**permit,"operator_stop":"requested","stop_at":now})
+
+    def cancel_supervised_permit(self, now, stop, **evidence):
+        reason = "essai_unique_annule_par_arret_operateur"
+        self.mark(now, reason, supervised_circuit_trial={**self.data["supervised_circuit_trial"],
+                  "state":"cancelled","operator_stop":stop,"stop_at":now,"return_reason":reason,**evidence})
+
+    def observe_supervised_stop(self, rows, now):
+        permit = self.data.get("supervised_circuit_trial")
+        if not isinstance(permit,dict) or not (permit.get("state")=="armed" or permit.get("stop_id")):
+            return
+        at, proof = modbus_proof(rows,now)
+        if at is None or at>now or proof.get("restored"):
+            return
+        bridge, _ = circuit_channel(proof)
+        if (bridge.get("state") in ("stopping","stopped") and valid_circuit_gate(bridge.get("id"))
+            and type(bridge.get("trial_guard_version")) is int and bridge["trial_guard_version"]==2):
+            durable = bridge.get("stop_durable")
+            if permit.get("state")=="armed":
+                self.cancel_supervised_permit(now,"accepted",stop_id=bridge["id"],
+                                              stop_durable=durable if type(durable) is bool else None)
+                return
+            if bridge["id"]!=permit["stop_id"] or type(durable) is not bool or durable==permit.get("stop_durable"):
+                return
+            guard = bridge.get("trial_guard")
+            if "id" in permit and (not isinstance(guard,dict) or guard.get("id")!=permit["id"]
+                or guard.get("gate")!=permit.get("gate") or guard.get("return_by")!=permit.get("deadline")
+                or guard.get("stop_id")!=permit["stop_id"]):
+                return
+            self.store(supervised_circuit_trial={**permit,"stop_durable":durable})
+
+    def supervised_data_interrupted(self, now):
+        """Latch the loss even if no snapshot reaches step; never act from this notification."""
+        permit = self.data.get("supervised_circuit_trial")
+        order = self.data.get("order") or {}
+        if (order.get("supervised_trial") and isinstance(permit,dict)
+            and permit.get("state") in ("pending","active","uncertain","returning")
+            and not permit.get("return_reason")):
+            self.store(supervised_circuit_trial={**permit,"return_reason":"essai_unique_preuves_perdues",
+                                                 "interrupted_at":now})
+
+    def fresh_trial_permit(self, now):
+        permit = self.data.get("supervised_circuit_trial")
+        if not isinstance(permit,dict) or permit.get("state")!="armed" or "started_at" in permit:
+            return False
+        first, end = n(permit.get("armed_at")), n(permit.get("arm_expires_at"))
+        return first is not None and end==first+86400 and first<=now<end
+
+    def supervised_trial_status(self):
+        mode = self.circuit_c_supervised_trial
+        selected = "disabled" if mode is None else "armed" if mode=="armed" else "disarmed"
+        state = {"enabled_mode":selected,"state":"not_selected" if mode is None else selected}
+        if "supervised_circuit_trial" in self.data:
+            state["state"] = "uncertain"
+            saved = self.data["supervised_circuit_trial"]
+            if isinstance(saved,dict):
+                state.update({k:saved[k] for k in ("state","armed_at","arm_expires_at","started_at","deadline","return_reason","returned_at",
+                              "operator_stop","stop_at","stop_durable","return_source") if k in saved})
+        return state
+
     def reply(self):
         # No HA command context IDs are exposed on the dashboard.
         status={k:v for k,v in self.data.items()
                 if k not in {"receipt","owned","order","cooldown","danfoss_incidents","circuit_c","circuit_command",
                              "circuit_request", "boost_observations", "boost_episodes", "boost_restrictions"}}
-        status["circuit_c"] = {regime:{k:v for k,v in rec.items() if k not in {"owner","gate"}}
+        status["supervised_circuit_trial"] = self.supervised_trial_status()
+        status["circuit_c"] = {regime:{k:v for k,v in rec.items() if k not in {"owner","gate","retained_comfort"}}
                                for regime,rec in self.data.get("circuit_c",{}).items()}
+        for rec in status["circuit_c"].values():
+            if isinstance(rec.get("validated"),dict):
+                rec["validated"] = {k:v for k,v in rec["validated"].items() if k != "energy_reference"}
         status["danfoss_incidents"]={eid:{k:v for k,v in incident.items() if k!="command"}
                                      for eid,incident in self.data.get("danfoss_incidents",{}).items()}
         order=self.data.get("order")
-        if order:status["order"]={k:v for k,v in order.items() if k not in {"refs","owner","topic","gate","boost_observation_seed"}}
+        if order:status["order"]={k:v for k,v in order.items() if k not in {"refs","owner","retained_owner","topic","gate","guard_schedule","boost_observation_seed"}}
         public={k:v for k,v in self.last.items() if k not in {"zones","order"}}
         public["zones"]={key:{k:v for k,v in rec.items() if k!="refs"} for key,rec in self.last.get("zones",{}).items()}
         proposal = self.last.get("order")
-        if proposal:public["proposed"]={k:v for k,v in proposal.items() if k not in {"refs","owner","topic","gate","boost_observation_seed"}}
+        if proposal:public["proposed"]={k:v for k,v in proposal.items() if k not in {"refs","owner","retained_owner","topic","gate","guard_schedule","boost_observation_seed"}}
         rooms = dict(self.last.get("room_decisions",{}))
         phase = self.data["phase"]
         if not self.enabled or phase != "idle":
@@ -1869,12 +1997,22 @@ class Coordinator:
                                    record=record,quarantined=self.unresolved_incidents(),
                                    inhibited_boost_rooms=self.inhibited_boost_rooms,recommend_boost=recommend_boost,
                                    room_gains=self.room_gains,
-                                   legacy_c=(self.adaptive_c is None and not self.stop_c
+                                   legacy_c=(not self.supervised_trial_locked and self.adaptive_c is None
+                                             and self.circuit_c_ambient_sources == {}
+                                             and not self.stop_c
                                              and not self.data.get("circuit_c")
                                              and not self.data.get("circuit_operator")))
         if ((report.get("order") or {}).get("eid") in CIRCUIT_SETTINGS and self.flow_ready is None):
             report.update(order=None, duty="aucune", reason="preuve_debit_wilo_non_confirmee")
-        if self.adaptive_c and not self.stop_c:
+        if self.circuit_c_ambient_sources:
+            self.observe_circuit_ambient(rows, now)
+        if self.circuit_c_ambient_sources is False:
+            saved = self.data.get("circuit_c",{}).get("day",{})
+            if self.adaptive_c and not self.stop_c and (saved.get("validated") or {}).get("delayed_reversal"):
+                self.plan_circuit(rows,report,now,record,return_only=True)
+            else:
+                report["adaptive_circuit"] = {"reason":"configuration_source_ambiante_invalide"}
+        elif self.adaptive_c and not self.stop_c:
             local_held = report["reason"] == "boosts_locaux_suspendus"
             self.plan_circuit(rows,report,now,record)
             order = report.get("order") or {}
@@ -1883,13 +2021,56 @@ class Coordinator:
                 # new trial. Relinquishing an attributed setting keeps priority.
                 report.update(order=None, duty="aucune", reason="boosts_locaux_suspendus")
                 report["adaptive_circuit"]["reason"] = "aucun_palier_de_substitution_au_boost_local"
+        elif self.circuit_c_ambient_sources and self.adaptive_c is None:
+            report["adaptive_circuit"] = {"reason":"source_ambiante_reservee_au_circuit_adaptatif",
+                                          **self.circuit_ambient}
         if self.stop_c:
             report["adaptive_circuit"] = {"reason":"arret_circuit_demande"}
             if (report.get("order") or {}).get("eid") in CIRCUIT_SETTINGS:
                 report.update(order=None,duty="aucune",reason="arret_circuit_demande")
         elif self.adaptive_c is False:
             report["adaptive_circuit"] = {"reason":"configuration_circuit_c_adaptatif_invalide"}
+        if self.supervised_trial_locked:
+            self.limit_supervised_trial(report,now)
         return report
+
+    def limit_supervised_trial(self, report, now):
+        status = report.setdefault("adaptive_circuit", {})
+        order = report.get("order") or {}
+        if order.get("energy_return"):
+            return  # A previous session may still have an attributed restoration.
+        reason = None
+        if order and order.get("eid") not in CIRCUIT_SETTINGS:
+            permit = self.data.get("supervised_circuit_trial")
+            if (self.circuit_c_supervised_trial is None and isinstance(permit,dict)
+                and permit.get("state") in ("restored","restored_history","expired","cancelled")
+                and not (self.data.get("order") or {}).get("supervised_trial")):
+                return
+            report.update(order=None,duty="aucune",reason="essai_unique_suspend_corrections_locales")
+            status["reason"] = "essai_unique_suspend_corrections_locales"
+            return
+        if "supervised_circuit_trial" in self.data and not self.fresh_trial_permit(now):
+            reason = "essai_unique_deja_consomme"
+        elif self.circuit_c_supervised_trial!="armed" or not self.enabled:
+            reason = "essai_unique_desarme"
+        elif not self.adaptive_c or not self.circuit_c_ambient_sources:
+            reason = "essai_unique_source_ou_circuit_non_configure"
+        elif order.get("eid") in CIRCUIT_SETTINGS:
+            if (not order.get("adaptive_c") or order["eid"]!=DAY or order.get("regime")!="day"
+                or order.get("owner") is not None or (order["before"],order["want"],order["fallback"])!=(23.,22.5,23.)
+                or status.get("ambient_source_status")!="confirmee"):
+                reason = "essai_unique_hors_du_palier_natif"
+            elif not self.fresh_trial_permit(now):
+                reason = "autorisation_essai_unique_absente_ou_expiree"
+            elif not status.get("trial_guard_available"):
+                reason = "essai_unique_bail_pont_indisponible"
+            else:
+                order["supervised_trial"] = True
+                order["end"] = min(order["end"],now+90*60)
+        if reason:
+            status["reason"] = reason
+            if order.get("eid") in CIRCUIT_SETTINGS:
+                report.update(order=None, duty="aucune",reason=reason)
 
     @property
     def wilo_recovery_pending(self):
@@ -1919,8 +2100,73 @@ class Coordinator:
         self.wilo_life = life
         return reset or stalled
 
+    def observe_circuit_ambient(self, rows, now):
+        """Use the source's report clock, including on the final reread before dispatch."""
+        probe = fresh(rows,SALON_PROBE,now,circuit_c.COMFORT_WINDOW)
+        head = fresh(rows,SALON,now,ROOM_REPORT_AGE)
+        mode = rows.get(DANFOSS[SALON],{})
+        attrs = a(head)
+        temperature = n(probe.get("state"))
+        reported = stamp(probe.get("last_reported"))
+        head_at = stamp(head.get("last_reported"))
+        probe_updated = stamp(probe.get("last_updated"))
+        head_updated = stamp(head.get("last_updated"))
+        mode_at = stamp(mode.get("last_changed") or mode.get("last_updated"))
+        schedule = attrs.get("schedule")
+        goal = n(attrs.get("at_home_setpoint" if window(schedule,now) else "away_setpoint"))
+        history = self.circuit_ambient_history
+        status = {"ambient_source":SALON_PROBE,"ambient_goal_c":goal}
+        code = None
+        if (not probe or a(probe).get("restored") or temperature is None or not 10<=temperature<=31
+            or reported is None or probe_updated is None or probe_updated>reported
+            or not 0<=now-reported<=circuit_c.COMFORT_WINDOW):
+            code = "source_ambiante_indisponible"
+        elif a(probe).get("device_class")!="temperature" or a(probe).get("unit_of_measurement")!="°C":
+            code = "unite_ou_classe_source_ambiante_non_confirmee"
+        elif (head_at is None or not 0<=now-head_at<=ROOM_REPORT_AGE or head_updated is None
+              or head_updated>head_at or not ctx(head) or attrs.get("restored")
+              or head.get("state")!="auto" or attrs.get("room_state")!="Normal"
+              or mode.get("state")!="schedule" or a(mode).get("restored") or mode_at is None or mode_at>now
+              or (head.get("context") or {}).get("user_id") or attrs.get("hvac_action") not in ("idle","heating")
+              or periods_for(schedule,DAYS[dt.datetime.fromtimestamp(now,PARIS).weekday()]) is None
+              or goal is None or not 5<=goal<=24 or setpoint(head,SALON)!=goal):
+            code = "autorite_locale_non_confirmee"
+        if code is None:
+            program = (mode_at, goal, json.dumps(schedule,sort_keys=True))
+            previous = self.circuit_ambient_authority
+            if previous and (program!=previous[2] or head_at<previous[0]
+                             or head_at==previous[0] and attrs["hvac_action"]!=previous[1]):
+                code = "autorite_locale_a_reconfirmer"
+            self.circuit_ambient_authority = (head_at,attrs["hvac_action"],program)
+        else:
+            self.circuit_ambient_authority = None
+        if code is None and history and (reported<history[-1][0]
+                or reported==history[-1][0] and temperature!=history[-1][1]):
+            code = "rapport_ambiant_incoherent"
+        if code:
+            # Losing evidence invalidates the pair even on a transient last reread.
+            self.circuit_ambient_floor = max(now, self.circuit_ambient_floor or now)
+            history.clear()
+        else:
+            status.update(ambient_temperature_c=temperature,ambient_reported_at=reported,
+                          ambient_deficit_c=round(goal-temperature,2))
+            while history and now-history[0][0]>circuit_c.COMFORT_WINDOW:
+                history.popleft()
+            if not history or reported>history[-1][0]:
+                if history and abs(temperature-history[-1][1])>.6:
+                    history.clear()
+                if self.circuit_ambient_floor is None or reported>self.circuit_ambient_floor:
+                    history.append((reported,temperature))
+            stable = (len(history)>=2 and reported-history[0][0]>=PROBE_CONFIRM_SECONDS
+                      and max(t for _,t in history)-min(t for _,t in history)<=.6)
+            code = "confirmee" if stable else "deux_rapports_ambiants_attendus"
+        status["ambient_source_status"] = code
+        self.circuit_ambient = status
+        return status
+
     def rooms_for_circuit(self, rows, now, probe):
-        return circuit_rooms(rows,now,probe,expect_eve=self.data.get("circuit_eve_expected") is True)
+        return circuit_rooms(rows,now,probe,expect_eve=self.data.get("circuit_eve_expected") is True,
+                             ambient=self.circuit_ambient)
 
     def observe_wilo_recovery(self, rows, now, *, qualify=True):
         """Requalify circulation via two distinct readings after an observed gap."""
@@ -1967,23 +2213,37 @@ class Coordinator:
             self.set_wilo_recovery(None)
             self.wilo_recovery_sample = None
 
-    def plan_circuit(self, rows, report, now, record):
+    def plan_circuit(self, rows, report, now, record, *, return_only=False):
         config = self.adaptive_c
         water, reason = circuit_observation(rows,report,config,now)
         report["adaptive_circuit"] = {"reason":reason}
         status = report["adaptive_circuit"]
+        if self.circuit_ambient:
+            status.update(self.circuit_ambient)
         if water is None or self.wilo_hydraulic_pending:
             if water is not None:
                 status["reason"]="reprise_wilo_en_attente"
             if record:
                 self.circuit_history.clear()
             return
+        if self.supervised_trial_locked:
+            version = water["bridge"].get("trial_guard_version")
+            guard = water["bridge"].get("trial_guard")
+            proof_at, _ = modbus_proof(rows,now)
+            status["trial_guard_available"] = (type(version) is int and version==2 and isinstance(guard,dict)
+                                               and guard.get("state")=="idle" and proof_at is not None
+                                               and proof_at<=now and not a(rows.get(PROOF,{})).get("restored")
+                                               and not a(rows.get(DAY,{})).get("restored"))
         regime, current, eid = water["regime"], water["current"], water["eid"]
         saved = self.data.get("circuit_c",{}).get(regime,{})
         fallback = config.fallback(regime)
         rooms, missing = self.rooms_for_circuit(rows,now,report["salon_probe"])
+        if self.circuit_ambient and SALON in missing:
+            status.update(reason=self.circuit_ambient["ambient_source_status"],rooms_missing=missing)
+            self.circuit_history.clear()
+            return
         goals = {room:v["target"] for room,v in rooms.items()}
-        context = circuit_c.context(water,goals,config)
+        context = circuit_c.context(water,goals,config,rooms=rooms)
         key = (current,water["owner"],water["bridge"]["gate"],
                {k:v for k,v in context.items() if k != "outside"},tuple(missing))
         history = self.circuit_history
@@ -2045,12 +2305,18 @@ class Coordinator:
                                  "before":current,"want":previous_value,"regime":regime,
                                  "owner":water["owner"],"topic":water["topic"],"gate":water["bridge"]["gate"],
                                  "context":context,"fallback":fallback,"goals":goals,"votes":[],
+                                 **({"guard_schedule":config.schedule} if self.circuit_ambient else {}),
                                  "end":min(water["end"]-self.return_lead,now+circuit_c.MAX_TRIAL_SECONDS)})
+            return
+        if return_only:
+            status["reason"] = "configuration_source_ambiante_invalide"
             return
         if self.flow_ready is None:
             status["reason"] = "preuve_debit_wilo_non_confirmee"
             return
         if not history or key!=history[-1][1]:
+            if self.circuit_ambient:
+                status["reason"] = "reference_de_circuit_a_reconstituer"
             return
         start = max(history[0][0],self.data.get("last_completed",0))
         previous_result = saved.get("validated") or {}
@@ -2059,6 +2325,8 @@ class Coordinator:
         if new_reference:
             start = max(start,previous_result["comparison_ended_at"])
         reference_cycles = circuit_c.compared_cycles(self.circuit_cycles,start,now,water["outside"])
+        if new_reference and context.get("comfort_sources"):
+            reference_cycles = reference_in_context(reference_cycles,context)
         if now-start<45*60 or (len(reference_cycles)<circuit_c.MIN_CYCLES and now-start<circuit_c.MAX_TRIAL_SECONDS):
             status["reason"] = "attente_reference_confort_eau_et_cycles"
             return
@@ -2100,24 +2368,42 @@ class Coordinator:
                 status["upper"] = upper
             if current+.5<=upper:
                 goal = current+.5
-        elif (not missing and current-.5>=config.minimum
-              and (not new_reference or (len(reference_cycles)>=circuit_c.MIN_CYCLES
-                                         and circuit_c.metrics(reference_cycles)["fioul_estime_l_h"] is not None))
-              and (validated is None or validated.get("energy") not in ("provisoire","defavorable"))
-              and not (current != fallback and validated is None
-                       and (saved.get("validated") or {}).get("energy") == "provisoire"
-                       and circuit_c.comparable(saved["validated"].get("context"),context))
-              and circuit_c.independent_room_reports(rooms,recent,now)
-              and (all(
-            gap<=-.2 and room in earlier and earlier[room]["reported"] < rooms[room]["reported"]
-            and earlier[room]["gap"]-gap>=-.20 for room,gap in gaps.items()
-        ) or (stable_lowering and (current == fallback or validated is not None)))
-              and ((forecast is not None and forecast>=water["outside"]-.5)
-               or water["regime"]=="night" and abs(water["outside"]-history[0][2])<=.5)):
-            goal = current-.5
+        else:
+            # Preserve the admission order and expose the first unmet condition.
+            if missing:
+                veto = "couverture_des_pieces_incomplete"
+            elif self.circuit_ambient and gaps[SALON] > 0:
+                veto = "deficit_source_ambiante_interdit_la_baisse"
+            elif current-.5 < config.minimum:
+                veto = "limite_basse_du_circuit"
+            elif new_reference and (len(reference_cycles) < circuit_c.MIN_CYCLES
+                                    or circuit_c.metrics(reference_cycles)["fioul_estime_l_h"] is None):
+                veto = "reference_energetique_insuffisante"
+            elif validated and validated.get("energy") in ("provisoire","defavorable"):
+                veto = "comparaison_energetique_en_attente_ou_defavorable"
+            elif (current != fallback and validated is None
+                  and (saved.get("validated") or {}).get("energy") == "provisoire"
+                  and circuit_c.comparable(saved["validated"].get("context"),context)):
+                veto = "comparaison_energetique_en_attente"
+            elif not circuit_c.independent_room_reports(rooms,recent,now):
+                veto = "rapports_independants_des_pieces_insuffisants"
+            elif not (all(gap<=-.2 and room in earlier and earlier[room]["reported"] < rooms[room]["reported"]
+                          and earlier[room]["gap"]-gap>=-.20 for room,gap in gaps.items())
+                      or stable_lowering and (current == fallback or validated is not None)):
+                veto = ("autre_piece_sous_la_cible" if any(gap>0 for gap in gaps.values())
+                        else "stabilite_ou_marge_collective_non_etablie")
+            elif not ((forecast is not None and forecast>=water["outside"]-.5)
+                      or water["regime"]=="night" and abs(water["outside"]-history[0][2])<=.5):
+                veto = "perspective_exterieure_incompatible"
+            else:
+                veto = None
+                goal = current-.5
+            if self.circuit_ambient and veto and status["reason"]=="ok":
+                status["reason"] = veto
         if goal is None or goal<current and report["order"] is not None:
             if status["reason"] == "ok":
-                status["reason"] = "pas_de_palier_justifie_ou_correction_locale_prioritaire"
+                status["reason"] = ("correction_locale_prioritaire" if self.circuit_ambient and report["order"]
+                                    else "pas_de_palier_justifie_ou_correction_locale_prioritaire")
             return
         if any(failure["value"]==goal and circuit_c.comparable(failure["context"],context)
                for failure in saved.get("failures", [])):
@@ -2132,6 +2418,7 @@ class Coordinator:
                              "gate":water["bridge"]["gate"],"context":context,
                              "fallback":fallback,"goals":goals,"gaps":gaps,"votes":votes,"goal":None,
                              "stable_at_target":low_margin,
+                             **({"guard_schedule":config.schedule} if self.circuit_ambient else {}),
                              "reference_start":start,"water_before":median(target for target,_ in water_samples),
                              "supply_before":median(supply for _,supply in water_samples),
                              "outside_before":water["outside"],
@@ -2147,12 +2434,211 @@ class Coordinator:
         expires = now+min(90,order["end"]-now) if phase=="pending" else now+90
         payload = {"id":command,"regime":order["regime"],"before":round(before*10),
                    "target":round(target*10),"owner":owner,"expires":expires,"gate":order["gate"]}
-        self.mark(now,reason,phase=phase,order=order,sent_at=now,circuit_command=command,
+        extra = {}
+        if order.get("supervised_trial"):
+            if phase=="pending":
+                if not self.enabled or self.circuit_c_supervised_trial!="armed" or not self.fresh_trial_permit(now):
+                    self.blocked("essai_unique_deja_consomme_ou_desarme")
+                    return
+                payload.update(operation="trial",return_by=order["end"])
+                extra["supervised_circuit_trial"] = {**self.data["supervised_circuit_trial"],"state":"pending","started_at":now,"deadline":order["end"],
+                                                      "id":command,"gate":order["gate"]}
+            else:
+                extra["supervised_circuit_trial"] = {**self.data["supervised_circuit_trial"],
+                                                     "state":"returning","return_id":command,"return_reason":reason}
+        self.mark(now,reason,phase=phase,order=order,sent_at=now,circuit_command=command,**extra,
                   receipt=None,owned=None,trial_outcome=None,
                   circuit_failure=self.data.get("circuit_failure") if phase=="returning" else None,
                   **boost_observer.on_dispatch(self.data,order,now))
         self.live_dispatch = now
         self.backend.write_circuit(topic,payload)
+
+    def advance_supervised_trial(self, rows, now, reread):
+        order = self.data["order"]
+        permit = self.data.get("supervised_circuit_trial")
+        if (not isinstance(permit,dict) or not valid_circuit_gate(permit.get("id"))
+            or not valid_circuit_gate(permit.get("gate")) or permit["gate"]!=order.get("gate")
+            or type(permit.get("started_at")) not in (float,int) or n(permit["started_at"]) is None
+            or type(permit.get("deadline")) not in (float,int) or permit["deadline"]!=order.get("end")
+            or not permit["started_at"] < permit["deadline"] <= permit["started_at"] + 90*60
+            or not order.get("adaptive_c") or order.get("eid")!=DAY or order.get("regime")!="day"
+            or (order.get("before"),order.get("want"),order.get("fallback"))!=(23.,22.5,23.)
+            or not order.get("guard_schedule")):
+            self.blocked("essai_unique_confirmation_incertaine")
+            return
+        trial_id, gate = permit["id"], permit["gate"]
+        proof_at, proof = modbus_proof(rows,now)
+        proof = proof if (proof_at is not None and permit["started_at"] < proof_at <= now
+                          and not a(rows.get(PROOF,{})).get("restored")) else {}
+        bridge, topic = circuit_channel(proof)
+        owners = proof.get("zone_c_owners")
+        owner = owners.get("day") if isinstance(owners,dict) else None
+        value = n(proof.get("zone_c_day"))
+        displayed = setpoint(rows.get(DAY,{}),DAY)
+        guard = bridge.get("trial_guard")
+        guard = guard if isinstance(guard,dict) else {}
+        same_lease = (type(bridge.get("trial_guard_version")) is int and bridge["trial_guard_version"]==2
+                      and guard.get("id")==trial_id and guard.get("gate")==gate
+                      and guard.get("return_by")==permit["deadline"])
+        source = guard.get("source")
+        returned = guard.get("return_id")
+        stop_id = guard.get("stop_id")
+        stop_state = bridge.get("state") in ("stopping","stopped")
+        historical_at = n(guard.get("confirmed_at"))
+        historical = guard.get("state")=="restored_history" and guard.get("historical") is True
+        matching_stop_id = (valid_circuit_gate(stop_id) and stop_id!=trial_id
+                            and permit.get("stop_id",stop_id)==stop_id)
+        if (same_lease and guard.get("state")=="cancelled" and matching_stop_id and bridge.get("stop_durable") is True
+            and topic==order["topic"] and (bridge.get("id")!=stop_id or bridge.get("state")!="stopped"
+                                           or bridge.get("restoration")=="no_owned_write")):
+            reason = "essai_unique_annule_par_arret_operateur"
+            self.mark(now,reason,phase="idle",order=None,circuit_command=None,last_completed=now,
+                      supervised_circuit_trial={**permit,"state":"cancelled","stop_id":stop_id,
+                          "operator_stop":"accepted","stop_durable":True,"stop_at":permit.get("stop_at",now),"return_reason":reason})
+            return
+        stop_evidence = (same_lease and matching_stop_id and topic==order["topic"] and
+                         (historical or stop_state and bridge.get("gate")!=gate and bridge.get("id")==stop_id))
+        durable = permit.get("stop_durable")
+        if (stop_evidence and stop_state and bridge.get("id")==stop_id
+            and type(bridge.get("stop_durable")) is bool):
+            durable = bridge["stop_durable"]
+        # A STOP may join a previously initiated return. Its own receipt cannot replace
+        # the original return ID, source, or measured readback.
+        matched_return = (valid_circuit_gate(returned) and returned!=trial_id and
+                          (source=="bridge_deadline" or source=="operator_stop" and stop_evidence and returned==stop_id
+                           or source=="controller_return" and returned==permit.get("return_id")
+                           and proof_at is not None and proof_at>self.data["sent_at"]))
+        live_return = (guard.get("state")=="restored" and value==displayed==23
+                       and isinstance(owners,dict) and owner is None and
+                       (stop_evidence and bridge.get("state")=="stopped" and bridge.get("restoration")=="confirmed"
+                        or stop_id is None and bridge.get("gate")==gate and not stop_state))
+        past_return = (historical and historical_at is not None and proof_at is not None
+                       and permit["started_at"]<historical_at<=proof_at and
+                       (source!="controller_return" or historical_at>=self.data["sent_at"]))
+        if (same_lease and topic==order["topic"] and matched_return and guard.get("value")==230
+            and (stop_id is None or stop_evidence) and value is not None and value==displayed
+            and not a(rows.get(DAY,{})).get("restored") and (past_return or live_return)
+            and (past_return or permit.get("state")!="manual")):
+            reason = ("essai_unique_arret_operateur_historique" if past_return else
+                      "essai_unique_arret_operateur_confirme") if stop_evidence else (
+                      "essai_unique_restitution_historique_confirmee" if past_return else "repli_circuit_confirme")
+            finished = {**permit,"state":"restored_history" if past_return else "restored",
+                        "returned_at":historical_at if past_return else now,"return_source":source,
+                        "return_reason":permit.get("return_reason") or (
+                            "essai_unique_arrete_au_pont" if stop_evidence else
+                            "essai_unique_restitution_historique_confirmee" if past_return else
+                            "essai_unique_restitue_par_le_pont")}
+            if stop_evidence:
+                finished.update(operator_stop="confirmed",stop_id=stop_id,stop_durable=durable,
+                                stop_at=permit.get("stop_at",now))
+            self.mark(now,reason,phase="idle",order=None,circuit_command=None,
+                      last_completed=now,supervised_circuit_trial=finished)
+            return
+        if stop_state or same_lease and stop_id is not None:
+            if stop_evidence and bridge.get("state")=="stopping" and guard.get("state") in (
+                    "awaiting_start","active","return_pending","awaiting_return"):
+                if permit.get("operator_stop")!="accepted":
+                    self.mark(now,"essai_unique_arret_operateur_accepte",phase="returning",
+                              supervised_circuit_trial={**permit,"state":"returning","stop_id":stop_id,
+                                  "operator_stop":"accepted","stop_durable":durable,"stop_at":permit.get("stop_at",now)})
+            elif permit.get("state")!="uncertain":
+                self.mark(now,"essai_unique_arret_sans_restitution_attribuee",phase="attention",
+                          supervised_circuit_trial={**permit,"state":"uncertain"})
+            return
+        # With a fresh ready gate, fence even a queued outward operation. The local
+        # STOP is persisted before MQTT; losing the option or restarting cannot undo it.
+        if self.stop_c or permit.get("operator_stop") in ("requested","accepted"):
+            if permit.get("operator_stop") is None:
+                self.mark(now,"essai_unique_arret_operateur_demande",phase=self.data["phase"],
+                          supervised_circuit_trial={**permit,"operator_stop":"requested","stop_at":now})
+                permit = self.data["supervised_circuit_trial"]
+            if (permit.get("operator_stop")=="requested" and topic==order["topic"] and bridge.get("state")=="ready"
+                and type(bridge.get("trial_guard_version")) is int and bridge["trial_guard_version"]==2):
+                previous = self.data.get("circuit_request") or {}
+                foreign_lease = valid_circuit_gate(guard.get("id")) and guard["id"]!=trial_id
+                retry = now>=previous.get("expires",0) and not foreign_lease
+                if not permit.get("stop_id") or previous.get("gate")!=bridge["gate"] or retry:
+                    stop_id = permit.get("stop_id") or uuid4().hex
+                    request = {"operation":"trial_stop","id":stop_id,"gate":bridge["gate"],"expires":now+90,
+                               "trial_id":trial_id,"trial_gate":gate,"return_by":permit["deadline"]}
+                    self.store(supervised_circuit_trial={**permit,"stop_id":stop_id},circuit_request=request)
+                    self.backend.write_circuit(topic,request)
+                if foreign_lease and permit.get("state")!="uncertain":
+                    self.mark(now,"essai_unique_arret_sans_restitution_attribuee",phase="attention",
+                              supervised_circuit_trial={**self.data["supervised_circuit_trial"],"state":"uncertain"})
+            return
+        if permit.get("state")=="manual":
+            return
+        if same_lease and guard.get("state") in ("return_pending","awaiting_return"):
+            if permit.get("state")!="returning":
+                reason = permit.get("return_reason") or "essai_unique_restitution_en_cours_au_pont"
+                self.mark(now,reason,phase="returning",
+                          supervised_circuit_trial={**permit,"state":"returning","return_reason":reason})
+            return
+        if proof and (bridge.get("gate") and bridge["gate"]!=gate or
+                value is not None and value not in (23,22.5) or
+                owner is not None and owner not in (trial_id,permit.get("return_id"))):
+            self.mark(now,"programme_ou_propriete_circuit_modifie",phase="attention",
+                      supervised_circuit_trial={**permit,"state":"manual"})
+            return
+        if permit.get("return_id"):
+            # The controller return, just like the outward write, is sent only once.
+            if now-self.data["sent_at"]>self.confirm_timeout and permit["state"]!="uncertain":
+                self.mark(now,"essai_unique_confirmation_incertaine",phase="attention",
+                          supervised_circuit_trial={**permit,"state":"uncertain"})
+            return
+        phase = self.data["phase"]
+        held = same_lease and guard.get("state")=="active" and guard.get("value")==225 and bridge.get("gate")==gate and (
+            bridge.get("state")=="ready" and topic==order["topic"] and owner==trial_id and value==displayed==22.5
+            and not a(rows.get(DAY,{})).get("restored"))
+        if not held:
+            latched = permit.get("return_reason")
+            if (not self.enabled or self.circuit_c_supervised_trial!="armed" or self.stop_c):
+                latched = latched or "essai_unique_desarme"
+            elif phase=="active" or not proof:
+                latched = latched or "essai_unique_preuves_perdues"
+            if (phase=="active" and proof and isinstance(owners,dict) and owner!=trial_id
+                and value==displayed==22.5):
+                self.mark(now,"programme_ou_propriete_circuit_modifie",phase="attention",
+                          supervised_circuit_trial={**permit,"state":"manual"})
+            elif now-permit["started_at"]>self.confirm_timeout and permit["state"]!="uncertain":
+                self.mark(now,"essai_unique_confirmation_incertaine",phase="attention",
+                          supervised_circuit_trial={**permit,"state":"uncertain",
+                                                   "return_reason":latched or "essai_unique_preuves_perdues"})
+            elif latched and latched!=permit.get("return_reason"):
+                self.store(supervised_circuit_trial={**permit,"return_reason":latched})
+            return
+        if phase!="active":
+            permit = {**permit,"state":"active"}
+            self.mark(now,"palier_circuit_confirme_modbus",phase="active",supervised_circuit_trial=permit)
+        reason = permit.get("return_reason")
+        if not reason:
+            if not self.enabled or self.circuit_c_supervised_trial!="armed" or self.stop_c:
+                reason = "essai_unique_desarme"
+            elif self.live_dispatch!=permit["started_at"]:
+                reason = "essai_unique_redemarre"
+            elif now+self.return_lead>=permit["deadline"]:
+                reason = "essai_unique_echeance"
+            else:
+                config = self.adaptive_c
+                water = circuit_observation(rows,self.last,config,now)[0] if config else None
+                rooms, missing = self.rooms_for_circuit(rows,now,self.last["salon_probe"])
+                if (water is None or self.flow_ready is None or self.wilo_recovery_pending
+                    or self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240
+                    or self.circuit_ambient is None or missing or self.circuit_ambient["ambient_source_status"]!="confirmee"
+                    or not circuit_c.comparable(order["context"], circuit_c.context(water,
+                        {key:r["target"] for key,r in rooms.items()},config,rooms=rooms))
+                    or any(not r["vote"] for r in rooms.values())):
+                    reason = "essai_unique_preuves_perdues"
+                elif any(r["gap"]>0 for r in rooms.values()):
+                    reason = "confort_degrade"
+        if not reason:
+            return
+        if reason!=permit.get("return_reason"):
+            self.store(supervised_circuit_trial={**permit,"return_reason":reason})
+        self.restore_circuit(order,trial_id,reason,now,rows,reread)
+        if self.data["phase"]=="attention" and self.data.get("reason")=="programme_ou_propriete_circuit_modifie":
+            self.store(supervised_circuit_trial={**self.data["supervised_circuit_trial"],"state":"manual"})
 
     def advance_circuit(self, rows, now, reread):
         phase, order = self.data["phase"], self.data["order"]
@@ -2182,7 +2668,7 @@ class Coordinator:
                         and abs(water["outside"]-order["outside_before"])<=2 and water["sun"]==order["sun_before"]
                         and list(water["pump_settings"])==order["wilo_before"]
                         and circuit_c.comparable(order.get("context"),
-                                                 circuit_c.context(water,{eid:room["target"] for eid,room in rooms.items()},config))):
+                                                 circuit_c.context(water,{eid:room["target"] for eid,room in rooms.items()},config,rooms=rooms))):
                         baseline = circuit_c.compared_cycles(self.circuit_cycles,order["reference_start"],sent,
                                                              order["outside_before"])
                         # The pre-command water target must survive confirmation latency.
@@ -2207,28 +2693,175 @@ class Coordinator:
                 reason = "echeance_essai_circuit_sans_validation"
         if reason is None:
             return
+        primary = (order.get("context") or {}).get("comfort_sources",{}).get(SALON)
+        if result is not None and primary == SALON_PROBE:
+            latest = reread()
+            now = self.clock() if self.clock else now
+            ambient = self.observe_circuit_ambient(latest,now)
+            _, final_proof = modbus_proof(latest,now)
+            if final_proof and (circuit_channel(final_proof)[0].get("gate")!=order["gate"]
+                or (final_proof.get("zone_c_owners") or {}).get(regime)!=command
+                or n(final_proof.get("zone_c_"+regime))!=target or setpoint(latest.get(eid,{}),eid)!=target):
+                self.circuit_trial = None
+                self.last["adaptive_circuit"]["recheck"] = {**ambient,"reason":"programme_ou_propriete_circuit_modifie"}
+                self.mark(now,"programme_ou_propriete_circuit_modifie",phase="attention")
+                return
+            self.observe_wilo_recovery(latest,now,qualify=False)
+            latest_report = {**self.last,"hydraulic":wilo_data(latest,now)}
+            latest_water, check = circuit_observation(latest,latest_report,config,now)
+            latest_rooms, missing = self.rooms_for_circuit(latest,now,self.last["salon_probe"])
+            if (latest_water is None or latest_water["owner"]!=command or latest_water["current"]!=target
+                or latest_water["bridge"].get("gate")!=order["gate"] or latest_water["bridge"].get("state")!="ready"
+                or self.wilo_recovery_pending or self.flow_ready is None or missing
+                or not circuit_c.comparable(order["context"], circuit_c.context(latest_water,
+                    {key:r["target"] for key,r in latest_rooms.items()},config,rooms=latest_rooms))
+                or order["want"]<order["before"] and any(
+                    r["gap"]>(0 if order.get("stable_at_target") else .30) for r in latest_rooms.values())
+                or order["want"]>order["before"] and any(r["gap"]<-.5 for r in latest_rooms.values())):
+                reason = "conservation_circuit_non_confirmee_a_la_relecture"
+                self.last["adaptive_circuit"]["recheck"] = {**ambient, "reason":reason if check=="ok" else check}
+                result = None
         if result is not None:
             self.finish_circuit(order,now,target,command,result,"palier_circuit_conserve")
             return
         self.circuit_trial = None
         if reason in ("confort_degrade","energie_defavorable"):
             self.store(circuit_failure=reason)
+        self.restore_circuit(order,command,reason,now,rows,reread)
+
+    def comfort_return_proof(self, order, owner, rows, now):
+        """Keep a verified day's restoration pending across an ordinary night."""
+        proof_at, proof = modbus_proof(rows,now)
+        if proof is None or proof_at>now:
+            self.blocked("repli_circuit_attend_lecture_et_fin_ecs")
+            return None
+        bridge, topic = circuit_channel(proof)
+        if order.get("supervised_trial"):
+            permit = self.data["supervised_circuit_trial"]
+            guard = bridge.get("trial_guard")
+            if (a(rows.get(PROOF,{})).get("restored") or a(rows.get(DAY,{})).get("restored")
+                or type(bridge.get("trial_guard_version")) is not int or bridge["trial_guard_version"]!=2
+                or proof_at<=permit["started_at"] or bridge.get("state") in ("stopping","stopped")
+                or not isinstance(guard,dict) or guard.get("state")!="active" or guard.get("id")!=owner
+                or guard.get("gate")!=order["gate"] or guard.get("return_by")!=permit["deadline"]
+                or guard.get("value")!=225):
+                self.blocked("essai_unique_confirmation_incertaine")
+                return None
+        if (bridge.get("gate")!=order["gate"] or bridge.get("state")!="ready"
+            or (proof.get("zone_c_owners") or {}).get("day")!=owner or n(proof.get("zone_c_day"))!=order["want"]
+            or setpoint(rows.get(DAY,{}),DAY)!=order["want"] or topic!=order["topic"]):
+            self.mark(now,"programme_ou_propriete_circuit_modifie",phase="attention")
+            return None
+        if (proof.get("hot_water_pump")!="off" or proof.get("zone_c_pump")!="on"
+            or proof.get("zone_c_native_regime")!="day" or state(rows,HOUSE_MODE)!="schedule"
+            or state(rows,HOUSE_STATE) not in ("at_home","asleep")
+            or circuit_day_window(rows,order["guard_schedule"],now)[0] is None):
+            self.blocked("repli_circuit_attend_jour_circulation_et_fin_ecs")
+            return None
+        return proof
+
+    def restore_circuit(self, order, command, reason, now, rows, reread):
+        if order.get("guard_schedule") and not self.comfort_return_proof(order,command,rows,now):
+            return
         if not self.legacy_clear() or not self.backend.clear():
             self.blocked("autre_regulateur_ou_journal_actif")
             return
         latest = reread()
         now = self.clock() if self.clock else now
+        if order.get("guard_schedule"):
+            proof = self.comfort_return_proof(order,command,latest,now)
+            if proof:
+                self.dispatch_circuit(order,"returning",now,command,proof["zone_c_command_topic"],reason=reason)
+            return
         _, proof = modbus_proof(latest,now)
         if not proof or proof.get("hot_water_pump")!="off" or proof.get("zone_c_pump")!="on":
             self.blocked("repli_circuit_attend_lecture_et_fin_ecs")
             return
-        if (proof.get("zone_c_native_regime") != regime
-            or circuit_channel(proof)[0].get("gate") != order.get("gate")
+        regime, target = order["regime"], order["want"]
+        bridge, topic = circuit_channel(proof)
+        if (proof.get("zone_c_native_regime") != regime or bridge.get("gate") != order.get("gate")
             or (proof.get("zone_c_owners") or {}).get(regime)!=command
-            or n(proof.get("zone_c_"+regime))!=target or setpoint(latest.get(eid,{}),eid)!=target):
+            or n(proof.get("zone_c_"+regime))!=target or setpoint(latest.get(order["eid"],{}),order["eid"])!=target):
             self.mark(now,"programme_ou_propriete_circuit_modifie",phase="attention")
             return
-        self.dispatch_circuit(order,"returning",now,command,proof.get("zone_c_command_topic"),reason=reason)
+        self.dispatch_circuit(order,"returning",now,command,topic,reason=reason)
+
+    def check_retained_circuit(self, rows, now, reread, *, can_dispatch=True):
+        saved = self.data.get("circuit_c",{}).get("day",{})
+        guard = saved.get("retained_comfort")
+        if not isinstance(guard,dict):
+            return False
+        owner, gate = saved.get("owner"), saved.get("gate")
+        value, previous = saved.get("value"), guard.get("previous")
+        result = saved.get("validated") or {}
+        context = result.get("context") or {}
+        if (not valid_circuit_gate(owner) or not valid_circuit_gate(gate)
+            or guard.get("owner")!=owner or guard.get("gate")!=gate
+            or not isinstance(guard.get("topic"),str) or not isinstance(guard.get("schedule"),str)
+            or not circuit_c.setting(value) or not circuit_c.setting(previous) or previous!=value+.5
+            or result.get("value")!=value or result.get("previous_value")!=previous
+            or context.get("comfort_sources")!={SALON:SALON_PROBE}):
+            return False
+        ambient = self.circuit_ambient or {}
+        status = self.last.setdefault("adaptive_circuit",{})
+        reason = guard.get("return_reason")
+        if not reason:
+            rooms, missing = self.rooms_for_circuit(rows,now,self.last.get("salon_probe",{}))
+            goals = context.get("goals") or {}
+            _, proof = modbus_proof(rows,now)
+            if (ambient.get("ambient_source_status")!="confirmee"
+                or ambient.get("ambient_goal_c")!=goals.get(SALON)):
+                reason = "palier_conserve_source_confort_non_confirmee"
+            elif (missing or rooms.keys()!=goals.keys()
+                  or any(not r["vote"] or r["target"]!=goals[key] or any(
+                      t is None or not 0<=now-t<=ROOM_REPORT_AGE for t in r["reports"].values())
+                         for key,r in rooms.items())):
+                reason = "palier_conserve_couverture_ou_programme_modifie"
+            elif any(r["gap"]>.30 for key,r in rooms.items() if key!=SALON):
+                reason = "palier_conserve_confort_autre_piece_degrade"
+            elif (not proof or proof.get("zone_c_native_regime")!="day"
+                  or circuit_day_window(rows,guard["schedule"],now)[0] is None
+                  or [state(rows,HOUSE_MODE),state(rows,HOUSE_STATE)]!=context.get("policy")):
+                reason = "palier_conserve_regime_ou_mode_modifie"
+            elif self.wilo_recovery_pending or self.flow_ready is None:
+                reason = "palier_conserve_distribution_non_confirmee"
+            else:
+                # Measure a persistent deficit on distinct reports, not elapsed polls.
+                deficit_since = None
+                for reported, temperature in self.circuit_ambient_history:
+                    if ambient["ambient_goal_c"]-temperature < .20-1e-8:
+                        deficit_since = None
+                    elif deficit_since is None:
+                        deficit_since = reported
+                if (ambient["ambient_deficit_c"]>.30 or guard.get("stable") and deficit_since is not None
+                    and ambient["ambient_reported_at"]-deficit_since>=600):
+                    reason = "palier_conserve_confort_degrade"
+            if not reason:
+                return False
+            guard = {**guard,"return_reason":reason}
+            self.store(circuit_c={**self.data["circuit_c"],"day":{**saved,"retained_comfort":guard}})
+        status["reason"] = reason
+        if not can_dispatch:
+            return True
+        order = {"adaptive_c":True,"zone":DAY,"eid":DAY,"regime":"day","gate":gate,"topic":guard["topic"],
+                 "want":value,"before":previous,"fallback":saved["fallback"],"end":now+90,
+                 "retained_owner":owner,"guard_schedule":guard["schedule"]}
+        self.restore_circuit(order,owner,reason,now,rows,reread)
+        return True
+
+    @staticmethod
+    def owned_comfort_record(record, value, owner, gate, fallback):
+        guard = record.get("retained_comfort")
+        result = record.get("validated") or {}
+        if (not isinstance(guard,dict) or not valid_circuit_gate(owner) or record.get("owner")!=owner
+            or record.get("gate")!=gate or record.get("value")!=value or record.get("fallback")!=fallback
+            or guard.get("owner")!=owner or guard.get("gate")!=gate or result.get("value")!=value
+            or not circuit_c.setting(value) or not circuit_c.setting(guard.get("previous"))
+            or result.get("previous_value")!=guard["previous"] or guard["previous"]!=value+.5
+            or (result.get("context") or {}).get("comfort_sources")!={SALON:SALON_PROBE}):
+            return None
+        # At most one predecessor per confirmed half-degree within the circuit limits.
+        return {key: record[key] for key in ("value","owner","gate","fallback","validated","retained_comfort")}
 
     def finish_circuit(self,order,now,value,owner,result,reason):
         records = dict(self.data.get("circuit_c",{}))
@@ -2245,6 +2878,27 @@ class Coordinator:
                            "failures":failures,
                            "retry_after":now if result else now+RETRY_AFTER_POOR_S,
                            "retry_context":order.get("context") if failure else None}
+        prior = self.owned_comfort_record(previous,order["before"],order.get("owner"),
+                                          order["gate"],order["fallback"])
+        if (result and order["want"]<order["before"]
+            and (order.get("context") or {}).get("comfort_sources")=={SALON:SALON_PROBE}):
+            records[regime]["retained_comfort"] = {"owner":owner,"gate":order["gate"],
+                                                  "previous":order["before"],"topic":order["topic"],
+                                                  "schedule":order["guard_schedule"],"stable":order.get("stable_at_target") is True}
+            if prior:
+                records[regime]["retained_comfort"]["prior"] = prior
+        elif reason=="repli_circuit_confirme" and value==order["before"]:
+            # A rejected trial restores the still-recorded prior setting. A later
+            # handback of a retained trial instead restores its proven predecessor.
+            step = self.owned_comfort_record(previous,order["want"],order.get("retained_owner"),
+                                             order["gate"],order["fallback"])
+            if step:
+                old = step["retained_comfort"].get("prior")
+                if isinstance(old,dict):
+                    prior = self.owned_comfort_record(old,value,old.get("owner"),order["gate"],order["fallback"])
+            if prior:
+                records[regime].update(validated=prior["validated"],
+                                       retained_comfort={**prior["retained_comfort"],"owner":owner})
         self.circuit_trial = None
         self.mark(now,reason,phase="idle",order=None,circuit_command=None,circuit_c=records,
                   last_completed=now,circuit_failure=None,last_evaluation={"result":reason,"at":now})
@@ -2612,7 +3266,7 @@ class Coordinator:
             or water["bridge"]["gate"] != saved["gate"] or water["current"] != validated["value"]
             or not circuit_c.comparable(validated["context"],
                                         circuit_c.context(water,{eid:r["target"] for eid,r in rooms.items()},
-                                                          self.adaptive_c))
+                                                          self.adaptive_c,rooms=rooms))
             or any(room["gap"] > .30 for room in rooms.values()) and validated["water_step"] < 0):
             self.end_circuit_comparison(saved,validated,now,"conditions_de_comparaison_modifiees")
             return
@@ -2625,14 +3279,17 @@ class Coordinator:
             self.end_circuit_comparison(saved,validated,now,"consignes_locales_modifiees")
             return
         cycles = circuit_c.compared_cycles(self.circuit_cycles,observed,comparison_end,validated["context"]["outside"])
-        after = circuit_c.metrics(cycles)
-        verdict = circuit_c.energy_verdict(validated["cycles_avant"],after)
+        before, after = circuit_c.comparison_metrics(validated["cycles_avant"],validated.get("energy_reference"),
+                                                      cycles,validated["context"])
+        verdict = circuit_c.energy_verdict(before,after)
         if verdict == "provisoire":
             if now >= deadline:
-                self.end_circuit_comparison(saved,validated,now,"couverture_energie_insuffisante",after)
+                self.end_circuit_comparison(saved,{**validated,"cycles_avant":before},now,
+                                            "couverture_energie_insuffisante",after)
             return
-        result = {**validated,"cycles_apres":after,"energy":verdict,"comparison_complete":True,
-                  "comparison_ended_at":now}
+        result = {**validated,"cycles_avant":before,"cycles_apres":after,"energy":verdict,
+                  "comparison_complete":True,"comparison_ended_at":now}
+        result.pop("energy_reference",None)
         if verdict == "defavorable" and validated["water_step"] < 0:
             # A confirmed downward trial is exactly one half-degree, including old journals.
             result.setdefault("previous_value",validated["value"]+.5)
@@ -2648,6 +3305,7 @@ class Coordinator:
         result = {**validated,"energy":"non_concluant","comparison_complete":True,"comparison_ended_at":now,
                   "comparison_reason":reason,
                   "comparison_interrupted":reason!="couverture_energie_insuffisante" or validated.get("comparison_interrupted",False)}
+        result.pop("energy_reference",None)
         if after is not None:
             result["cycles_apres"] = after
         self.store(circuit_c={**self.data["circuit_c"],"day":{**saved,"validated":result}})
@@ -2661,6 +3319,12 @@ class Coordinator:
         previous = self.data.get("circuit_c",{}).get("day",{})
         active_c = order.get("eid") in CIRCUIT_SETTINGS and self.data["phase"]!="idle"
         if self.stop_c:
+            if self.supervised_trial_locked:
+                # A supervised stop is either a local withdrawal before dispatch,
+                # or a lease-scoped request. A global stop could restore another owner.
+                status["reason"] = "essai_unique_annule_par_arret_operateur" if (
+                    self.data.get("supervised_circuit_trial") or {}).get("state")=="cancelled" else "arret_circuit_demande"
+                return False
             self.circuit_trial = None
             self.circuit_history.clear()
             if not bridge:
@@ -2703,6 +3367,16 @@ class Coordinator:
             status.pop("rearm_gate",None)
             return True
 
+        permit = self.data.get("supervised_circuit_trial")
+        if self.supervised_trial_locked:
+            if (self.circuit_c_supervised_trial is not None or not isinstance(permit,dict)
+                or permit.get("state") not in ("cancelled","expired","restored","restored_history")
+                or self.data["phase"]!="idle" or active_c or proof_at is None or proof_at>now
+                or proof.get("restored") or type(bridge.get("trial_guard_version")) is not int
+                or bridge["trial_guard_version"]!=2):
+                return False
+            if bridge.get("state")!="stopped" and request.get("operation")!="rearm":
+                return False
         if not self.rearm_c or not bridge or not self.adaptive_c:
             return False
         if not isinstance(self.rearm_c,str) or not valid_circuit_gate(bridge.get("gate")):
@@ -2767,28 +3441,101 @@ class Coordinator:
             and circuit_eve_present(rows)):
             self.store(circuit_eve_expected=True)
 
+    def record_circuit_decision(self, rows, now, previous_event):
+        """Keep the observed reason and proposed setting across a change of phase."""
+        if not self.circuit_c_ambient_sources or self.data.get("reason") == "journal_illisible_preserve":
+            return
+        status = self.last.get("adaptive_circuit", {})
+        checked = status.get("recheck") or status
+        probe = rows.get(SALON_PROBE, {})
+        stamp_s = checked.get("ambient_reported_at", stamp(probe.get("last_reported")))
+        room = self.last.get("zones", {}).get(SALON, {})
+        event = (self.data.get("events") or [{}])[-1]
+        order = self.data.get("order") or self.last.get("order") or {}
+        candidate = order.get("want") if order.get("adaptive_c") else None
+        phase = self.data.get("phase")
+        if phase == "returning" and order.get("adaptive_c"):
+            candidate = order.get("before")
+        reason = self.last.get("dispatch_blocker") or status.get("reason")
+        if status.get("recheck"):
+            reason = checked.get("reason") or reason
+        if event is not previous_event and event.get("zone") in CIRCUIT_SETTINGS:
+            reason = event.get("event")
+            returning = phase == "returning" or reason == "repli_circuit_confirme"
+            candidate = event.get("before" if returning else "want")
+        if not reason or reason == "ok":
+            return
+        gains = self.last.get("room_gains", {})
+        rooms = {}
+        for zone, data in self.last.get("zones", {}).items():
+            measured = (checked.get("ambient_temperature_c") if zone == SALON else data.get("t"))
+            goal = data.get("target")
+            action = data.get("action")
+            if None in (measured, goal) or action != "idle" or measured < goal:
+                continue
+            gain = gains.get(zone)
+            rooms[zone] = {"reason": "cible_atteinte_sans_demande",
+                           "local_gain": "equipement_actif_effet_non_quantifie"
+                           if gain and gain[1] == "climatisation_active" else (
+                               "apport_possible_non_quantifie" if (data.get("slope_30m") or 0) > 0
+                               else "inconnu")}
+        entry = {
+            "at": now, "phase": phase, "reason": reason, "candidate_c": candidate,
+            "observed_setting_c": status.get("current"), "source": SALON_PROBE,
+            "source_status": checked.get("ambient_source_status"),
+            "source_age_s": round(now-stamp_s, 1) if stamp_s is not None else None,
+            "temperature_c": checked.get("ambient_temperature_c"),
+            "goal_c": checked.get("ambient_goal_c", room.get("target")),
+            "comfortable_idle_rooms": rooms,
+        }
+        self.last["circuit_decision_trace"] = entry
+        history = self.data.get("circuit_decision_history", [])
+        if not isinstance(history, list):
+            history = []
+        # A repeated veto keeps its first observation on disk. The live view stays current.
+        keys = ("phase", "reason", "candidate_c", "observed_setting_c", "source_status", "goal_c")
+        if history and isinstance(history[-1], dict) and all(history[-1].get(k) == entry[k] for k in keys):
+            return
+        self.store(circuit_decision_history=history[-31:] + [entry])
+
     def step(self,rows,clean,now,reread=None,*,cycles=()):
         def reread_rooms():
             if reread is None:
                 return rows
             latest = reread()
             self.remember_eve(latest)
+            self.observe_supervised_stop(latest,self.clock() if self.clock else now)
             self.recheck_boost_observations(latest, clean, self.clock() if self.clock else now)
             return latest
 
+        previous_event = (self.data.get("events") or [None])[-1]
         self.circuit_cycles = cycles
         try:
             self.error=None
+            self.observe_trial_permit(now)
+            self.observe_supervised_stop(rows,now)
             self.remember_eve(rows)
             self.observe_wilo_recovery(rows,now)
             self.last=self.plan(rows,clean,now)
+            if self.circuit_report_coverage is not None:
+                self.circuit_report_coverage.observe(now, rows.get(SALON), rows.get(SALON_PROBE))
+                self.last["circuit_report_coverage"] = self.circuit_report_coverage.status()
             self.record_boost_policies(rows,now)
             self.observe_boosts(rows,now)
             diverged = self.decision.probe.get("diverged",False)
             if diverged != self.data.get("salon_probe_diverged",False) and self.data.get("reason")!="journal_illisible_preserve":
                 self.store(salon_probe_diverged=diverged)
+            order = self.data.get("order") or {}
+            if order.get("supervised_trial"):
+                self.advance_supervised_trial(rows,now,reread_rooms)
+                self.record_circuit_decision(rows,now,previous_event)
+                return self.reply()
             operator_busy = self.circuit_operator(rows,now)
-            if not self.enabled or operator_busy:
+            retained = self.data.get("circuit_c",{}).get("day",{}).get("retained_comfort")
+            owed = self.supervised_trial_locked and (bool(order) and self.data["phase"]!="idle"
+                                                      or retained or (self.last.get("order") or {}).get("energy_return"))
+            if not self.enabled and not owed or operator_busy:
+                self.record_circuit_decision(rows, now, previous_event)
                 return self.reply()
             self.record_circuit_comparison(rows,now)
             proof,_=modbus_proof(rows,now)
@@ -2797,6 +3544,7 @@ class Coordinator:
             elif proof>self.proof:self.resumed=True;self.proof=proof
             elif proof<self.proof:self.resumed=False;self.proof=proof
             self._step(rows,clean,now,reread_rooms)
+            self.record_circuit_decision(rows, now, previous_event)
         except Exception as e:
             self.error=type(e).__name__
         return self.reply()
@@ -2804,7 +3552,13 @@ class Coordinator:
     def _step(self,rows,clean,now,reread):
         self.observe_incidents(rows,now,reread)
         phase=self.data["phase"];p=self.data.get("order")
+        if phase!="idle" and p and p.get("eid") not in CIRCUIT_SETTINGS:
+            # Remember a loss of comfort during a local session. The existing
+            # actuator keeps its own receipt and return until the journal is idle.
+            self.check_retained_circuit(rows,now,reread,can_dispatch=False)
         if p and p.get("adaptive_c") and phase in ("pending","returning","active"):
+            if self.supervised_trial_locked:
+                self.circuit_trial = None
             self.advance_circuit(rows,now,reread)
             return
         if phase=="attention":
@@ -2876,6 +3630,8 @@ class Coordinator:
                     return
             self.dispatch(p,"returning",now,self.data["owned"],trial_outcome=outcome)
             return
+        if self.check_retained_circuit(rows,now,reread):
+            return
         self.observe_danfoss_after_return(rows,now)
         p=self.last.get("order")
         if not p:
@@ -2911,13 +3667,20 @@ class Coordinator:
             if (latest_life is None or self.wilo_life is None or latest_life<self.wilo_life
                 or new is None or any(new.get(key)!=p.get(key) for key in
                                   ("eid","before","want","owner","topic","gate","goals","votes","stable_at_target"))):
+                self.last["adaptive_circuit"]["recheck"] = {key:value for key,value in latest["adaptive_circuit"].items()
+                                                            if key=="reason" or key.startswith("ambient_")}
                 self.blocked("decision_circuit_modifiee_a_la_relecture")
                 return
+            if bool(p.get("supervised_trial")) != bool(new.get("supervised_trial")):
+                self.blocked("decision_circuit_modifiee_a_la_relecture")
+                return
+            if new.get("supervised_trial"):
+                new["end"] = min(p["end"],new["end"])
             if bool(p.get("energy_return")) != bool(new.get("energy_return")):
                 self.blocked("decision_circuit_modifiee_a_la_relecture")
                 return
             if new.get("energy_return"):
-                original = {**new,"before":new["want"],"want":new["before"]}
+                original = {**new,"before":new["want"],"want":new["before"],"retained_owner":new["owner"]}
                 self.dispatch_circuit(original,"returning",now,new["owner"],new["topic"],
                                       reason="repli_energie_defavorable_differee")
                 return
