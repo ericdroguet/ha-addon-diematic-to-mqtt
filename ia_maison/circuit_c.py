@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import math
 from statistics import median
 
+import circuit_energy_pairs
+
 DAY = "number.zone_c_temp_day"
 NIGHT = "number.zone_c_temp_night"
 REGISTERS = {"day": DAY, "night": NIGHT}
@@ -72,19 +74,28 @@ def metrics(cycles):
     }
 
 
-def context(water, goals, config):
-    return {
+def external_sources(rooms):
+    return {eid: room["comfort_source"] for eid, room in rooms.items() if room.get("comfort_source")}
+
+
+def context(water, goals, config, *, rooms=None):
+    result = {
         "outside": water["outside"], "goals": goals,
         "regime": water["regime"], "sun": water["sun"],
         "hydraulic": list(water["pump_settings"]), "policy": list(water["signature"]),
         "limits": [water["circuit_limit"], water["boiler_limit"], config.minimum, config.maximum],
     }
+    sources = external_sources(rooms or {})
+    if sources:
+        result["comfort_sources"] = sources
+    return result
 
 
 def comparable(saved, current):
     if not isinstance(saved, dict) or type(saved.get("outside")) not in (int, float):
         return False
-    return (abs(saved["outside"]-current["outside"]) <= 2
+    return (saved.get("comfort_sources", {}) == current.get("comfort_sources", {})
+            and abs(saved["outside"]-current["outside"]) <= 2
             and all(saved.get(key) == value for key, value in current.items() if key != "outside"))
 
 
@@ -96,6 +107,13 @@ def energy_verdict(before, after):
                            and after["marche_mediane_s"] < before["marche_mediane_s"] - 30)):
         return "defavorable"
     return "baisse_estimee" if rhs < lhs - .05 else "gain_non_etabli"
+
+
+def comparison_metrics(before, reference, cycles, context):
+    if context.get("comfort_sources"):
+        lhs, rhs = circuit_energy_pairs.paired_cycles(reference or [], cycles, context)
+        return metrics(lhs), metrics(rhs)
+    return before, metrics(cycles)
 
 
 def headroom(water):
@@ -127,7 +145,9 @@ def independent_room_reports(rooms, snapshots, now):
         if not room["vote"] or not reports:
             return False
         for source,current in reports.items():
-            previous = {sample.get(eid,{}).get("reports",{}).get(source) for sample in snapshots}
+            previous = {sample[eid]["reports"].get(source) for sample in snapshots
+                        if eid in sample and sample[eid].get("comfort_source") == room.get("comfort_source")
+                        and sample[eid].get("reports")}
             if (current is None or not 0<=now-current<=COMFORT_WINDOW
                 or not any(t is not None and now-COMFORT_WINDOW<=t<current for t in previous)):
                 return False
@@ -138,7 +158,8 @@ def stable_at_target(rooms, snapshots, now):
     if not independent_room_reports(rooms,snapshots,now) or not snapshots:
         return False
     for eid,room in rooms.items():
-        gaps=[sample[eid]["gap"] for sample in snapshots if eid in sample]
+        gaps=[sample[eid]["gap"] for sample in snapshots if eid in sample
+              and sample[eid].get("comfort_source") == room.get("comfort_source")]
         if (not gaps or max(gaps)>0 or room["gap"]>0
             or room["gap"]-min(gaps)>.100001):
             return False
@@ -147,7 +168,7 @@ def stable_at_target(rooms, snapshots, now):
 
 @dataclass
 class ComfortSource:
-    """Evidence from one reporting source during a downward trial."""
+    """Independent, post-command reports from one source during a trial."""
     command_at: float
     latest: float | None = None
     previous: float | None = None
@@ -191,18 +212,54 @@ class Trial:
         self.room_deficits = dict.fromkeys(rooms, 0.)
         self.last_water_read = water["stamp"]
         self.water_samples = []
+        # The pre-command context selects the thermal source. A source lost
+        # during acknowledgement cannot turn into an ordinary thermostat.
+        self.external = order.get("context", {}).get("comfort_sources", {})
+        self.reference_pairs = circuit_energy_pairs.pack_reference(baseline_cycles) if self.external else None
+        self.last_external = {}
+        self.confirmed_sources = self.check_external(rooms, now)
+        # A later warm report cannot erase a real deficit seen at acknowledgement.
+        self.confirmation_deficit = None
+        if self.confirmed_sources and order["want"] < order["before"]:
+            for eid in self.external:
+                room = rooms[eid]
+                if room["gap"] > .30:
+                    self.confirmation_deficit = ("deficit_present_avant_confirmation"
+                                                 if room["reported"] < now else "confort_degrade")
         self.comfort_sources = {}
-        if order["want"] < order["before"]:
-            for eid, room in rooms.items():
-                if not room["vote"]:
-                    continue
-                sources = {entity: ComfortSource(command_at) for entity in room["reports"]}
-                for entity, source in sources.items():
-                    source.observe(room["reports"][entity], room["thermal_gaps"].get(entity), now, now)
-                self.comfort_sources[eid] = sources
+        for eid, room in rooms.items():
+            if not room["vote"] or (order["want"] >= order["before"] and eid not in self.external):
+                continue
+            sources = {entity: ComfortSource(command_at) for entity in room["reports"]}
+            for entity, source in sources.items():
+                source.observe(room["reports"][entity], room["thermal_gaps"].get(entity), now, now)
+            self.comfort_sources[eid] = sources
+
+    def check_external(self, rooms, now):
+        if self.external != external_sources(rooms):
+            return False
+        for eid, source in self.external.items():
+            room = rooms[eid]
+            reports = room.get("reports", {})
+            gaps = room.get("thermal_gaps", {})
+            if (not room["vote"] or source == eid or reports.keys() != {eid, source}
+                or gaps.keys() != {source} or gaps[source] != room["gap"]
+                or room["reported"] != reports[source]
+                or any(type(t) not in (float,int) or not 0 <= now-t <= COMFORT_WINDOW for t in reports.values())):
+                return False
+            previous = self.last_external.get(eid)
+            if previous:
+                stamps, gap = previous
+                if (any(not 0 <= t-stamps[k] <= COMFORT_WINDOW for k,t in reports.items())
+                    or reports[source] == stamps[source] and room["gap"] != gap):
+                    return False
+            self.last_external[eid] = (dict(reports), room["gap"])
+        return True
 
     def observe(self, now, water, rooms, cycles, max_gap, *, at_deadline=False):
         order = self.order
+        if not self.confirmed_sources or not self.check_external(rooms, now):
+            return "mesure_confort_non_confirmee", None
         if (not 0 < now-self.last <= max_gap or water["regime"] != self.water["regime"]
             or abs(water["outside"]-self.water["outside"]) > 2
             or water["sun"] != self.water["sun"] or water["pump_settings"] != self.water["pump_settings"]
@@ -220,13 +277,15 @@ class Trial:
                 return "mesure_confort_non_confirmee", None
         elif any(not rooms[eid]["vote"] for eid in order["votes"]):
             return "mesure_confort_non_confirmee", None
+        if self.confirmation_deficit:
+            return self.confirmation_deficit, None
         for eid, room in rooms.items():
-            if reduction:
+            if eid in self.comfort_sources:
                 sources = self.comfort_sources[eid]
                 for entity, source in sources.items():
                     source.observe(room["reports"].get(entity), room["thermal_gaps"].get(entity),
                                    now, self.started)
-                    if not source.coherent or source.gap is None:
+                    if not reduction or not source.coherent or source.gap is None:
                         continue
                     if source.gap > .30:
                         if source.latest < self.started:
@@ -253,11 +312,11 @@ class Trial:
         if (now-self.started < PROBE_SECONDS
             or len(self.water_samples) < 3 or any(len(reports) < 3 for reports in self.reports.values())):
             return None, None
-        if reduction:
+        if self.comfort_sources:
             sources = [source for room_sources in self.comfort_sources.values()
                        for source in room_sources.values()]
             unconfirmed = any(not source.recent_pair(now) for source in sources)
-            cooling = order.get("stable_at_target") is True and any(
+            cooling = reduction and order.get("stable_at_target") is True and any(
                 source.deficit_since is not None for source in sources)
             if unconfirmed or cooling:
                 return ("confort_non_confirme_fin_essai", None) if at_deadline else (None,None)
@@ -271,8 +330,9 @@ class Trial:
             gains = [order["gaps"][eid]-rooms[eid]["gap"] for eid in votes]
             if median(gains) < .20 or any(rooms[eid]["gap"] >= order["gaps"][eid]+.20 for eid in votes):
                 return "amelioration_collective_non_confirmee", None
-        after_cycles = metrics(observed)
-        energy = energy_verdict(self.before_cycles, after_cycles)
+        before_cycles, after_cycles = comparison_metrics(
+            self.before_cycles, self.reference_pairs, observed, order["context"])
+        energy = energy_verdict(before_cycles, after_cycles)
         if energy == "provisoire" and not at_deadline:
             return None, None
         if reduction and energy == "defavorable":
@@ -288,6 +348,7 @@ class Trial:
             "water_step": water_step,
             "supply_step": supply_step,
             "confort_deficit_degres_heures": {eid: round(gap, 3) for eid, gap in self.room_deficits.items()},
-            "cycles_avant": self.before_cycles,
+            **({"energy_reference": self.reference_pairs} if self.external and energy == "provisoire" else {}),
+            "cycles_avant": before_cycles,
             "cycles_apres": after_cycles,
         }

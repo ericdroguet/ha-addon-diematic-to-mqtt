@@ -17,6 +17,11 @@ import thermal
 import inertia
 import weather_forecast
 import hydraulic
+import house_control
+import heating_history
+import heating_observations
+import heating_local_decision
+import heating_trial_status
 from house_control import Coordinator, Backend as HouseBackend, legacy_journals_clear, refresh_room_reports
 from circuit_c import Settings as CircuitSettings
 from supervised_transport import _safe_opener
@@ -1818,6 +1823,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             body = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8").replace("__APP_VERSION__",APP_VERSION).replace("</body>", '<p><a href="decision-preview/">Journal IA Maison 2.0 — lecture seule</a></p></body>').encode("utf-8")
             content_type = "text/html; charset=utf-8"
+        elif path == "/chauffage/":
+            from urllib.parse import quote, urlsplit
+            query = quote(urlsplit(self.path).query, safe="=&%:.-_+")
+            self.send_response(308)
+            self.send_header("Location", "../chauffage" + ("?" + query if query else ""))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        elif path in ("/chauffage", "/api/v3/heating-journal"):
+            from heating_dashboard_http import get_journal
+            status, body, content_type = get_journal(self.path, DATA, time.time())
         elif path == "/decision-preview/":
             body=decision_preview_page()
             content_type="text/html; charset=utf-8"
@@ -1887,6 +1903,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         self.send_response(status)
+        if path == "/chauffage":
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
         self.send_header("Content-Type", content_type)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
@@ -1998,6 +2016,15 @@ def room_boost_gains(zone, clean_rows, now, raw_rows):
         conditions.append(min(3, int(opportunity * 4)))
     return False, thermal.signature(conditions)
 
+def parse_circuit_c_ambient_sources(value):
+    if value == []:
+        return {}
+    if value == ["salon_tv_eve"]:
+        return {house_control.SALON: house_control.SALON_PROBE}
+    LOG.error("Option circuit_c_ambient_sources invalide : nouveaux paliers C suspendus")
+    return False
+
+
 def main():
     global KNOWLEDGE,CATALOG,PROFILES
     stopping=threading.Event()
@@ -2013,7 +2040,6 @@ def main():
     forecast_cache=weather_forecast.ForecastCache(
         DATA/"weather_forecast.json",atomic_json,lambda:weather_forecast.fetch(forecast_opener))
     weather_archive=weather_forecast.ArchiveForecasts()
-    threading.Thread(target=forecast_cache.run,args=(stopping,),name="weather-forecast",daemon=True).start()
     house_enabled=options.get("house_control_enabled") is True
     adaptive_c = None
     if options.get("circuit_c_adaptive_enabled") is True:
@@ -2028,32 +2054,51 @@ def main():
         except (ValueError,TypeError,AttributeError):
             adaptive_c = False
             LOG.error("Configuration du circuit C adaptatif invalide")
+    ambient_sources = parse_circuit_c_ambient_sources(options.get("circuit_c_ambient_sources", []))
+    trial_mode = heating_trial_status.selection(options.get("circuit_c_supervised_trial", "disabled"))
     house=Coordinator(DATA/"house_control.json",HouseBackend(os.environ.get("SUPERVISOR_TOKEN","")),
                        enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA),
                        poll_seconds=interval,clock=time.time,adaptive_c=adaptive_c,
+                       circuit_c_ambient_sources=ambient_sources,
+                       circuit_c_supervised_trial=trial_mode,
                        inhibited_boost_rooms=options.get("inhibited_boost_rooms", []), room_gains=room_boost_gains,
                        stop_c=options.get("circuit_c_stop"),rearm_c=options.get("circuit_c_rearm",""))
+    # Anchor the operator window to this start, even if HA remains unreachable.
+    # A failed ledger write stops startup before any controller or reader runs.
+    house.observe_trial_permit(time.time())
+    threading.Thread(target=forecast_cache.run,args=(stopping,),name="weather-forecast",daemon=True).start()
     house.seed(DATA,time.time())
+    passive_inventory = heating_observations.load_passive_inventory(DATA/"heating_emitter_inventory.json", time.time())
     report_opener=_safe_opener()
+    def lost_house_read(failed_at):
+        house.observe_trial_permit(failed_at)
+        house.supervised_data_interrupted(failed_at)
+        active.flow_tracker.interrupt(failed_at)
+        house.circuit_history.clear()
+        house.observe_wilo_recovery({},failed_at)
+        if house.supervised_trial_locked:
+            try:
+                trial = heating_trial_status.capture(house.reply()["session"], {}, failed_at, house_control)
+                heating_history.record(DATA/"heating_journal_v3.sqlite3", {"at": failed_at, "supervised_trial": trial,
+                    "origin":"derived", "decision":{"action":"observe","reason":"lecture_ha_indisponible",
+                                                     "first_veto":"lecture_ha_indisponible"}})
+            except Exception as exc:
+                LOG.warning("Journal du pont indisponible : %s",type(exc).__name__)
+
     def read_house_snapshot():
         try:
             raw=read_states()
         except Exception:
-            failed_at=time.time()
-            active.flow_tracker.interrupt(failed_at)
-            house.circuit_history.clear()
-            house.observe_wilo_recovery({},failed_at)
+            lost_house_read(time.time())
             raise
-        if house.enabled and not stopping.is_set():
+        if (house.enabled or house.supervised_trial_locked) and not stopping.is_set():
             refresh_room_reports(raw,time.time(),os.environ["SUPERVISOR_TOKEN"],report_opener,
-                                 quarantined=house.unresolved_incidents())
+                                 quarantined=house.unresolved_incidents(), ambient_sources=ambient_sources)
         return raw
 
-    house_exclusive=(house_enabled or house.stop_c or adaptive_c is not None
+    house_exclusive=(house_enabled or house.stop_c or adaptive_c is not None or house.supervised_trial_locked
                      or house.data["phase"]!="idle" or bool(house.unresolved_incidents())
                      or bool(house.data.get("circuit_c")) or bool(house.data.get("circuit_operator")))
-    house.alternative_pilot_enabled = not house_exclusive and (
-        options.get("supervised_pilot_enabled") is True or options.get("active_circuit_c_enabled") is True)
     if options.get("supervised_pilot_enabled") is True and not house_exclusive:
         supervisor_token=os.environ.get("SUPERVISOR_TOKEN")
         if supervisor_token:
@@ -2076,6 +2121,15 @@ def main():
     if active.enabled and options.get("supervised_pilot_enabled") is True:
         active.enabled=False
         active.error="desactiver_le_pilote_salon_tv_avant_regulation_c"
+    def apply_circuit_source_scope():
+        # The independent controller uses the historical room measurements.
+        # Finish its own journal before disabling further trials.
+        if ambient_sources != {} and active.state["phase"] not in ("pending", "active"):
+            active.enabled = False
+        house.alternative_pilot_enabled = not house_exclusive and (
+            options.get("supervised_pilot_enabled") is True or active.enabled)
+
+    apply_circuit_source_scope()
     active.seed(DATA,time.time())
     update_status(active_circuit_c=active.view(),house_control=house.reply())
     KNOWLEDGE = load_knowledge(DATA/"human_knowledge.json")
@@ -2157,17 +2211,36 @@ def main():
             now = time.time()
             rows = clean(raw,now)
             if not rows:
+                lost_house_read(now)
                 raise ValueError("no usable entity records")
             forecast_cache.inject(rows,now)
             raw_rows={r["entity_id"]:r for r in raw if r.get("entity_id")}
+            control_at = time.time()
+            control_observed = False
             try:
-                house_view=house.step(raw_rows,rows,time.time(),
+                house_view=house.step(raw_rows,rows,control_at,
                                      lambda:({r["entity_id"]:r for r in read_house_snapshot()} if not stopping.is_set() else {}),
                                      cycles=hydraulic_tracker.cycles)
+                control_observed = not house_view.get("error")
                 update_status(house_control=house_view,autonomous_control=house.enabled or active.enabled,
                               control=house.enabled or active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
             except Exception as exc:
                 LOG.warning("Pilotage maison: %s",type(exc).__name__)
+            try:
+                event = heating_observations.capture(raw_rows, house.last, house.data, time.time(),
+                                                    house=house_control, ambient_enabled=bool(house.circuit_c_ambient_sources),
+                                                    clean_rows=rows, passive_inventory=passive_inventory)
+                trial_session = house_view["session"] if control_observed else house.reply()["session"]
+                event["supervised_trial"] = heating_trial_status.capture(trial_session, raw_rows, event["at"], house_control)
+                if control_observed:
+                    event["cycle_started_at"] = control_at
+                    heating_local_decision.enrich(event, house.last, house.data, enabled=house.enabled,
+                                                  adaptive_enabled=bool(adaptive_c))
+                else:
+                    event["decision"] = {"action": "unknown", "reason": "evaluation_indisponible"}
+                heating_history.record(DATA/"heating_journal_v3.sqlite3", event)
+            except Exception as exc:
+                LOG.warning("Journal d’observation chauffage : %s", type(exc).__name__)
             with KNOWLEDGE_LOCK:
                 CATALOG=make_catalog(rows)
             storage=sum(p.stat().st_size for p in DATA.glob("obs-*.jsonl.gz"))
@@ -2379,8 +2452,10 @@ def main():
                           solar_shadow={"configured_rooms":len(solar_profiles),"context":thermal.solar_context(rows),
                               "predictions":solar_preds,"error":solar_error,"control":False})
             try:
-                active_view=active.step(rows,now,raw_rows=raw_rows) if not stopping.is_set() else active.view()
-                update_status(active_circuit_c=active_view)
+                if not stopping.is_set():
+                    active.step(rows,now,raw_rows=raw_rows)
+                apply_circuit_source_scope()
+                update_status(active_circuit_c=active.view())
             except Exception as exc:
                 LOG.warning("Controle circuit C: %s",type(exc).__name__)
             try:

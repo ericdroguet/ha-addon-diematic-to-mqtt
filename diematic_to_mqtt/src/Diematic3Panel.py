@@ -30,7 +30,7 @@ class Diematic3Panel(Diematic):
 		self.advanced_probe = AdvancedProbe()
 		self.ecs_priority = EcsPriority()
 		self.last_complete_read_at = None
-		self.circuit_commands = CircuitCommands()
+		self.circuit_commands = CircuitCommands(trial_path="/data/circuit_c_trial.json")
 		self.verified_circuit_c = False
 		
 		super().__init__(ip,port,regulatorAddress,0,boilerTimezone,syncTime)
@@ -60,43 +60,49 @@ class Diematic3Panel(Diematic):
 
 #this property is used to get register values from the regulator Diematic3
 	def refreshRegisters(self):
+		# Stage the read. A failed later block must not mix new native words into
+		# a published snapshot carrying the previous successful scan's time.
+		scan = {}
+		self.circuit_scan_complete = False
 		#update registers 1->63
 		reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,1,63);
+		if getattr(self, "verified_circuit_c", False) and isinstance(reg, dict):
+			self.circuit_commands.observe_native_read(reg)
 		if (reg is not None and all(i in reg for i in range(1,64))):
-			self.registers.update(reg);
+			scan.update(reg);
 		else:
 			return(False);
 		#update registers 64->127
 		reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,64,64);
 		if (reg is not None and all(i in reg for i in range(64,128))):
-			self.registers.update(reg);
+			scan.update(reg);
 		else:
 			return(False);
 			
 		#update registers 128->191
 		#reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,128,64);
 		#if (reg is not None):
-		#	self.registers.update(reg);
+		#	scan.update(reg);
 		#else:
 		#	return(False);
 			
 		#update registers 191->255
 		#reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,192,64);
 		#if (reg is not None):
-		#	self.registers.update(reg);
+		#	scan.update(reg);
 		#else:
 		#	return(False);
 			
 		#update registers 384->447
 		reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,384,64);
 		if (reg is not None and all(i in reg for i in range(384,448))):
-			self.registers.update(reg);
+			scan.update(reg);
 		else:
 			return(False);
 		#update registers 448->470
 		reg=self.modBusInterface.masterReadAnalog(self.regulatorAddress,448,23);	
 		if (reg is not None and all(i in reg for i in range(448,471))):
-			self.registers.update(reg);
+			scan.update(reg);
 		else:
 			return(False);
 		
@@ -114,8 +120,12 @@ class Diematic3Panel(Diematic):
 		#		regLine='';
 
 		#print('==========================================')
+		self.registers.update(scan)
 		self.last_complete_read_at = time.time()
+		self.circuit_scan_complete = True
 		self.ecs_priority.observe_poll(self.registers, self.last_complete_read_at)
+		if getattr(self, "verified_circuit_c", False):
+			self.circuit_commands.observe_complete_scan(self.registers, self.last_complete_read_at)
 		return(True);
 
 
@@ -216,11 +226,20 @@ class Diematic3Panel(Diematic):
 				self.refreshRequest=True;					
 
 #this property is used by the Modbus loop to set the Mode C register
+	@Diematic.zoneCMode.setter
+	def zoneCMode(self, value):
+		if (getattr(self, "verified_circuit_c", False)
+				and value in ("AUTO", "TEMP JOUR", "TEMP NUIT", "PERM JOUR", "PERM NUIT", "ANTIGEL")):
+			self.circuit_commands.manual_mode()
+		Diematic.zoneCMode.fset(self, value)
+
 	def modeCUpdate(self):
 		#Keep pending requests until a valid register read succeeds.
 		if self.zoneCModeUpdateRequest.empty():
 			return
 
+		if getattr(self, "verified_circuit_c", False):
+			self.circuit_commands.manual_mode()
 		currentMode = self.modBusInterface.masterReadAnalog(
 			self.regulatorAddress, DDREGISTER.MODE_C.value, 1
 		)

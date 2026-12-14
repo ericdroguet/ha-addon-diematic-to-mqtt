@@ -711,3 +711,86 @@ La décision porte sur le prochain boost qui satisfait déjà les critères du c
 L’option facultative `inhibited_boost_rooms` accepte les identifiants des zones Danfoss et l’identifiant du groupe Ève. Sa valeur par défaut est une liste vide. Ajouter une zone empêche ses nouveaux boosts IA. Retirer cette zone de la liste rend les prochains boosts de nouveau admissibles selon les critères usuels. Toute restitution déjà engagée suit la procédure d’attribution existante. Une liste invalide suspend les nouveaux boosts locaux et signale l’erreur dans le journal applicatif.
 
 Le journal `house_control.json` conserve jusqu’à huit témoins natifs et huit boosts terminés par pièce, ainsi que les changements de décision. Le dernier bilan comparé apparaît sous `last_boost_evaluation` avec le motif et, si un témoin a pu être apparié, les températures mesurées ou interpolées aux horizons de suivi, le dépassement et le déficit cumulé en °C·h pour les deux trajectoires. L’évaluation courte déjà présente pendant la commande continue de servir aux garde-fous existants. L’option `house_control_enabled` continue de conditionner l’émission des commandes. Une comparaison interrompue par une mesure manquante, un changement manuel ou un redémarrage reste non concluante. Les résultats des rejeux synthétiques décrivent le comportement logiciel. Le bénéfice thermique et la consommation dans la maison restent à mesurer.
+
+### Référence d’ambiance du Circuit C adaptatif (candidat local)
+
+L’option facultative `circuit_c_ambient_sources` utilise une liste vide par défaut.
+La seule valeur reconnue dans cette version est `[salon_tv_eve]`. Elle désigne la sonde
+de température d’ambiance du Salon TV. La tête Danfoss garde sa consigne, son programme,
+sa demande et le contrôle du radiateur. La sélection ne démarre aucun pilote.
+Les autres pièces et les boosts locaux gardent leurs règles habituelles.
+
+La baisse du circuit exige des publications HA distinctes sur les sources requises,
+une ambiance qualifiée et la satisfaction des critères collectifs, hydrauliques et de
+planning. Une relecture du même rapport ne valide aucun délai. Si le confort ou sa
+preuve disparaissent pendant la baisse, le retour vérifie le régime, le propriétaire,
+la génération du pont et la consigne courante, puis attend confirmation de Diematic.
+Une comparaison énergétique sans cycles comparables reste non concluante.
+
+Dans le statut du coordinateur, `decision.circuit_decision_trace` explique le cycle
+courant et `session.circuit_decision_history` conserve les changements récents.
+`decision.circuit_report_coverage` compte les publications HA réellement observées
+des deux sources depuis le démarrage, dans les limites de rétention affichées.
+Une pièce à la cible en l'absence de demande peut encore se réchauffer. La cause et la
+puissance de cet apport restent inconnues sans mesure indépendante. La position
+déclarée d’un volet RTS après commande manuelle ne prouve pas sa position physique.
+
+Après appairage de l’Icon, comparer passivement des relevés contemporains de la
+Danfoss et de la sonde étalon pendant des périodes de chauffe et de repos. Vérifier
+que le biais près du radiateur a disparu et que les deux séries sont assez fraîches.
+Une fois la référence Danfoss requalifiée localement, remettre explicitement la liste
+à `[]`. Une relecture ou une annotation seule ne bascule jamais la référence.
+
+### Journal du chauffage (prototype V3 hors production)
+
+Dans IA Maison, **Décisions de chauffage** ouvre l’historique local. Le lien **Rejeu synthétique**
+consulte un jeu synthétique reproductible. L’instant sélectionné borne les
+observations, les décisions et les confirmations affichées. Un ordre envisagé,
+une application observée au pont et une restitution confirmée ont des états distincts.
+
+La route de consultation est `GET /api/v3/heating-journal`. Elle accepte `mode=local`
+ou `mode=replay` et un instant facultatif `at` (horodatage Unix ou ISO avec fuseau).
+L’écran `/chauffage` utilise la même projection. Une base SQLite propre à cet
+écran retient les changements de décision et un relevé toutes les cinq minutes,
+dans la limite de 24 heures et 512 entrées. Le premier démarrage présente les données
+disponibles dans le journal antérieur. La collecte reprend les entrées du cycle
+de l’application et enregistre leur heure de publication ou d’acquisition connue.
+
+Les degrés-heures locaux s’additionnent sur les pièces suivies pendant la fenêtre
+affichée. Deux rapports d’ambiance distincts et rapprochés encadrent chaque
+intervalle intégré. Un changement de consigne, de source ou un trou de mesure
+réduit la couverture. Les durées sont cumulées en secondes-pièce. L’index de
+fioul issu du temps de brûleur donne un volume estimé sur les seules fenêtres
+continues. Une mesure physique et une économie comparable exigent leurs propres
+preuves. Une tête au repos peut coexister avec un émetteur non piloté qui chauffe.
+
+Une vérification locale unique peut documenter l’inventaire des émetteurs
+dans `heating_emitter_inventory.json` du répertoire de données. Le logiciel
+lit ce fichier au démarrage. Chaque entrée de `zones` associe la clé de pièce
+à un emplacement (`room` ou `circulation`), un statut confirmé et une date
+de vérification avec fuseau. Les mesures et les consignes restent indépendantes
+de cette information descriptive. Un inventaire absent garde le statut inconnu.
+
+### Candidat 0.2.4.13 — essai supervisé unique du circuit C
+
+L’option `circuit_c_supervised_trial` prend trois valeurs. `disabled` est la
+valeur par défaut et conserve le pilotage préexistant tant qu’aucun essai
+supervisé n’a été consommé. `disarmed` sélectionne la supervision et bloque
+tout nouveau palier. `armed` ouvre une autorisation unique de 24 heures.
+Pour une baisse de 23 à 22,5 °C, le coordinateur fixe dès l’intention une
+échéance de demande de restitution à 23 °C, au plus tard 90 minutes après cette
+intention. La priorité ECS ou l’absence du bus peut différer l’exécution.
+Le retour physique est confirmé par la relecture attribuée du registre. Après
+une interruption du pont, la propriété peut rester indémontrable.
+L’autorisation requiert les options existantes de pilotage
+maison, de circuit adaptatif et de sonde d’ambiance, ainsi qu’une lecture
+fraîche du pont annonçant `trial_guard_version=2`. Le contrôleur conserve
+les gardes de confort, de distribution, de régime natif et de propriété.
+
+Le journal local de la page Chauffage distingue l’autorisation opérateur,
+l’ordre, sa confirmation, l’échéance et la restitution relue. Il date aussi
+les changements de disponibilité du pont. Une fois l’essai consommé, le
+journal bloque tout second essai, y compris après redémarrage ou retrait
+de l’option. Une restauration conjointe des deux anciens volumes peut effacer la consommation de l’essai ; la procédure prévoit une trace extérieure et un désarmement vérifié avant reconnexion.
+
+[Procédure du premier essai et limites de la restitution](ESSAI_SUPERVISE_C.md)
