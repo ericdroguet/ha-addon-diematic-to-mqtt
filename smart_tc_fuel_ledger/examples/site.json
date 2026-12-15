@@ -1,0 +1,15 @@
+{
+  "site": "secondary-demo",
+  "source": "smart-tc-demo",
+  "day_zone": "Europe/Paris",
+  "anchor": "2026-03-28T00:00:00+01:00",
+  "initial_l": 2500,
+  "kwh_per_l": 10,
+  "order_l": 1000,
+  "critical_l": 500,
+  "reserve_l": 500,
+  "alert_days": 14,
+  "average_days": 2,
+  "publication_delay_hours": 3,
+  "max_age_hours": 36
+}

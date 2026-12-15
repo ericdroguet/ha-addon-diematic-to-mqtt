@@ -1,0 +1,29 @@
+{
+  "appliance_id": "00000000-0000-4000-8000-000000000001",
+  "app_day_zone": "Europe/Paris",
+  "app_rows": [
+    {"period": "daily", "from": "2026-03-28", "until": "2026-03-29", "heating_kwh": 100, "dhw_kwh": 20},
+    {"period": "daily", "from": "2026-03-29", "until": "2026-03-30", "heating_kwh": 80, "dhw_kwh": 0},
+    {"period": "monthly", "from": "2026-03-01", "until": "2026-03-30", "heating_kwh": 500, "dhw_kwh": 200},
+    {"period": "annual", "from": "2026-01-01", "until": "2026-03-30", "heating_kwh": 700, "dhw_kwh": 250}
+  ],
+  "windows": [
+    {
+      "from": "2026-03-28",
+      "until": "2026-03-30",
+      "dashboard": {
+        "status": 200,
+        "payload": {"appliances": [{"applianceId": "00000000-0000-4000-8000-000000000001"}]}
+      },
+      "history": {
+        "status": 200,
+        "payload": {
+          "data": [
+            {"timeStamp": "2026-03-27T23:00:00Z", "heatingEnergyConsumed": 100, "hotWaterEnergyConsumed": 20},
+            {"timeStamp": "2026-03-28T23:00:00Z", "heatingEnergyConsumed": 80, "hotWaterEnergyConsumed": 0}
+          ]
+        }
+      }
+    }
+  ]
+}
