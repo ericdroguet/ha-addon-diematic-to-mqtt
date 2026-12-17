@@ -57,7 +57,7 @@ class SupervisedCircuitMainTest(unittest.TestCase):
                                              source="controller_return")
 
     def run_addon(self, *, mode="armed", scenario="warm", minutes=65, adaptive=True, use_probe=True,
-                  house=True, other_pilots=False):
+                  house=True, other_pilots=False, retry=""):
         """Restart as the add-on does, retaining its data, the native registers and the clock."""
         sim = self.sim
         sim.scenario, self.scenario, sim.last_minute = scenario, scenario, minutes
@@ -66,9 +66,11 @@ class SupervisedCircuitMainTest(unittest.TestCase):
         if other_pilots:
             options.update(active_circuit_c_enabled=True, supervised_pilot_enabled=True)
         if use_probe:
-            options["circuit_c_ambient_sources"] = ["salon_tv_eve"]
+            options["circuit_c_ambient_sources"] = [use_probe if isinstance(use_probe, str) else "salon_tv_eve"]
         if mode is not None:
             options["circuit_c_supervised_trial"] = mode
+        if retry:
+            options["circuit_c_retry_expired_unstarted"] = retry
         path = sim.root / "options.json"
         path.write_text(json.dumps(options))
         with (
@@ -145,6 +147,64 @@ class SupervisedCircuitMainTest(unittest.TestCase):
         # Leaving the same option armed across startup may not buy a second opportunity.
         self.run_addon(minutes=228)
         self.assertEqual(sim.actions, [first, restore])
+
+    def use_icon(self, *, frozen=False, eve_extreme=False, drop_after_start=False):
+        read = self.acquisition
+
+        def read_icon():
+            raw = read()
+            sim = self.sim
+            room = sim.rows[h.SALON]
+            if frozen:
+                room["last_reported"] = lab.iso(lab.T)
+                room["last_updated"] = lab.iso(lab.T)
+            else:
+                # The ambient value need not change for a genuine HA report.
+                room["last_reported"] = lab.iso(sim.now)
+                room["last_updated"] = lab.iso(lab.T)
+            room["attributes"]["current_temperature"] = 21.5
+            if drop_after_start and sim.applied:
+                room["state"] = "unavailable"
+            if eve_extreme:
+                sim.rows[h.SALON_PROBE]["state"] = "12.0"
+            else:
+                raw = [row for row in raw if row.get("entity_id") != h.SALON_PROBE]
+            return raw
+
+        self.acquisition = read_icon
+
+    def test_icon_does_not_use_eve_for_supervised_reduction_or_return(self):
+        self.use_icon(eve_extreme=True)
+        self.run_addon(use_probe="salon_tv_icon", minutes=148)
+        self.assertEqual([(c["before"], c["target"]) for c in self.sim.applied], [(230, 225), (225, 230)])
+        self.assertEqual(self.sim.actions, self.sim.applied)
+        order = self.sim.journals[0]["order"]
+        self.assertEqual(order["context"]["comfort_sources"], {h.SALON: h.SALON})
+        self.assertEqual(self.journal()["supervised_circuit_trial"]["state"], "restored")
+
+    def test_icon_replace_expired_authorization_and_revert_once(self):
+        expired = {"state":"expired","armed_at":lab.T-86401,"arm_expires_at":lab.T-1}
+        (self.sim.root / "house_control.json").write_text(json.dumps({
+            "schema":1,"phase":"idle","events":[],"supervised_circuit_trial":expired}))
+        self.use_icon(eve_extreme=True)
+        self.run_addon(use_probe="salon_tv_icon", minutes=148, retry=str(expired["armed_at"]))
+        self.assertEqual(self.journal()["retired_unstarted_circuit_trial"], expired)
+        self.assertEqual(self.journal()["supervised_circuit_trial"]["state"], "restored")
+        self.assertEqual([(c["before"], c["target"]) for c in self.sim.applied], [(230, 225), (225, 230)])
+        self.run_addon(use_probe="salon_tv_icon", minutes=175, retry=str(expired["armed_at"]))
+        self.assertEqual(len(self.sim.actions), 2)
+
+    def test_icon_rejects_repeated_poll_of_frozen_report_even_with_eve(self):
+        self.use_icon(frozen=True, eve_extreme=True)
+        self.run_addon(use_probe="salon_tv_icon", minutes=65)
+        self.assertEqual(self.sim.actions, [])
+
+    def test_icon_loss_after_start_returns_without_falling_back_to_eve(self):
+        self.use_icon(drop_after_start=True)
+        self.run_addon(use_probe="salon_tv_icon", minutes=148)
+        self.assertEqual([(c["before"], c["target"]) for c in self.sim.applied], [(230, 225), (225, 230)])
+        self.assertEqual(self.journal()["supervised_circuit_trial"]["state"], "restored")
+        self.assertLess(self.command_times[-1] - self.command_times[0], 90 * 60)
 
     def test_no_opt_in_leaves_default_automation_off(self):
         self.run_addon(mode=None, adaptive=False)

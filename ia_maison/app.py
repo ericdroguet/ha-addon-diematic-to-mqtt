@@ -2021,6 +2021,8 @@ def parse_circuit_c_ambient_sources(value):
         return {}
     if value == ["salon_tv_eve"]:
         return {house_control.SALON: house_control.SALON_PROBE}
+    if value == ["salon_tv_icon"]:
+        return {house_control.SALON: house_control.SALON}
     LOG.error("Option circuit_c_ambient_sources invalide : nouveaux paliers C suspendus")
     return False
 
@@ -2061,6 +2063,7 @@ def main():
                        poll_seconds=interval,clock=time.time,adaptive_c=adaptive_c,
                        circuit_c_ambient_sources=ambient_sources,
                        circuit_c_supervised_trial=trial_mode,
+                       retry_expired_unstarted=options.get("circuit_c_retry_expired_unstarted", ""),
                        inhibited_boost_rooms=options.get("inhibited_boost_rooms", []), room_gains=room_boost_gains,
                        stop_c=options.get("circuit_c_stop"),rearm_c=options.get("circuit_c_rearm",""))
     # Anchor the operator window to this start, even if HA remains unreachable.

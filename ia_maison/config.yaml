@@ -1,5 +1,5 @@
 name: "IA Maison - Meylan"
-version: "0.2.4.13"
+version: "0.2.4.14"
 slug: ia_maison
 description: "Régulation de la maison avec apprentissage après commande"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
@@ -23,6 +23,7 @@ options:
   active_circuit_c_enabled: false
   circuit_c_adaptive_enabled: false
   circuit_c_supervised_trial: "disabled"
+  circuit_c_retry_expired_unstarted: ""
   circuit_c_ambient_sources: []
   circuit_c_stop: false
   circuit_c_rearm: ""
@@ -42,8 +43,9 @@ schema:
   active_circuit_c_enabled: bool
   circuit_c_adaptive_enabled: bool
   circuit_c_supervised_trial: "list(disabled|disarmed|armed)"
+  circuit_c_retry_expired_unstarted: "str?"
   circuit_c_ambient_sources:
-    - "list(salon_tv_eve)"
+    - "list(salon_tv_eve|salon_tv_icon)"
   circuit_c_stop: "bool?"
   circuit_c_rearm: "str?"
   circuit_c_minimum: "float(19,25)"
