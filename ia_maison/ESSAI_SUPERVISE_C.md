@@ -30,6 +30,21 @@ L’échéance absolue du palier est fixée au plus tard à 90 minutes de l’in
 
 En cas d’incertitude persistante, conserver les journaux, relever le réglage au tableau local et respecter le choix manuel éventuel. Effacer le marqueur du pont ou rejouer une intention ancienne supprimerait la protection contre un deuxième essai. Le pont sérialise ses commandes. Les lectures Modbus et l’écriture physique sont des transactions distinctes. Au départ, le pont relit les sorties de pompes puis le registre jour et le régime natif avant et après la réservation durable. Au retour, il relit les pompes, puis le réglage et le régime, avant l’écriture. Une lecture complète postérieure aux dernières opérations sur le bus peut aussi constater une perte de propriété. Un changement de consigne ou de régime ainsi observé est mémorisé même si la lecture des pompes échoue ou si la valeur antérieure réapparaît. Un changement au tableau après la dernière lecture native et avant l’écriture reste possible. Le banc reproduit son écrasement dans cette fenêtre. Un aller-retour entièrement entre deux lectures, ou une saisie de la valeur déjà affichée, peut également passer inaperçu.
 
+## Nouvelle autorisation après expiration sans départ
+
+Sur sélection explicite de la référence Danfoss du Salon TV et après sa
+qualification, le champ `circuit_c_retry_expired_unstarted` permet de remplacer une seule
+fois une autorisation expirée dont le journal ne porte aucune intention
+de départ. Saisir le timestamp exact `armed_at` de cette autorisation sous
+forme de chaîne. Vide par défaut, le champ ne désigne aucune autorisation. Elle exige le mode
+`armed`, le coordinateur et le circuit adaptatif actifs, aucun ordre, aucun
+arrêt et aucune procédure de restitution en cours. L’autorisation précédente
+et son remplacement sont écrits ensemble ; la laisser cochée ne permet pas
+de réessayer après une deuxième expiration ni après un redémarrage.
+Ce mécanisme ne réouvre pas un essai commencé, incertain ou annulé et
+ne dispense d’aucune preuve native ou indépendante du pont. Laisser
+le mode désarmé pendant l’installation et la vérification de la source.
+
 ## Retour à une sauvegarde, y compris IA Maison 0.2.4.11
 
 1. **Avant le premier armement**, ouvrir une fiche de campagne datée hors des deux volumes et du périmètre de la sauvegarde, par exemple sur papier. Y inscrire l’autorisation unique, les versions, le réglage et le régime initiaux. Dès le départ, inscrire « consommée », l’heure, l’identifiant d’essai et l’échéance. À la clôture, y reporter l’identifiant de retour, sa source, l’heure de relecture et le réglage constaté au tableau. Un STOP ou une intervention donne lieu à une ligne distincte. Une fiche absente, une chronologie incomplète ou un identifiant contradictoire maintiennent le désarmement.

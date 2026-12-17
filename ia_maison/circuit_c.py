@@ -242,7 +242,8 @@ class Trial:
             room = rooms[eid]
             reports = room.get("reports", {})
             gaps = room.get("thermal_gaps", {})
-            if (not room["vote"] or source == eid or reports.keys() != {eid, source}
+            if (not room["vote"] or (source == eid and room.get("comfort_source_is_native") is not True)
+                or reports.keys() != {eid, source}
                 or gaps.keys() != {source} or gaps[source] != room["gap"]
                 or room["reported"] != reports[source]
                 or any(type(t) not in (float,int) or not 0 <= now-t <= COMFORT_WINDOW for t in reports.values())):
