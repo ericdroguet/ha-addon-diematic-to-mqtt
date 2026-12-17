@@ -715,10 +715,17 @@ Le journal `house_control.json` conserve jusqu’à huit témoins natifs et huit
 ### Référence d’ambiance du Circuit C adaptatif (candidat local)
 
 L’option facultative `circuit_c_ambient_sources` utilise une liste vide par défaut.
-La seule valeur reconnue dans cette version est `[salon_tv_eve]`. Elle désigne la sonde
-de température d’ambiance du Salon TV. La tête Danfoss garde sa consigne, son programme,
-sa demande et le contrôle du radiateur. La sélection ne démarre aucun pilote.
-Les autres pièces et les boosts locaux gardent leurs règles habituelles.
+La valeur historique `[salon_tv_eve]` conserve le comportement précédent. Choisir
+`[salon_tv_icon]` seulement après avoir vérifié que le Link CC utilise l’Icon mural
+comme référence pour la mesure ambiante du Salon TV. Ce mode utilise le
+`current_temperature` de la zone Danfoss, jamais sa consigne ni un capteur HA miroir.
+L’installation est configurée en °C. La même entité fournit l’autorité du programme
+et la température ; elle ne compte qu’une fois dans les mesures de confort.
+L’Ève du Salon TV reste dans les diagnostics, mais ne participe ni au vote du circuit C
+ni aux nouvelles corrections locales du Salon TV dans ce mode. Il n’y a pas de repli sur
+l’Ève si la donnée Danfoss manque. La tête Danfoss garde sa consigne, son programme,
+sa demande et le contrôle du radiateur. La sélection ne démarre aucun essai supervisé.
+Les autres pièces gardent leurs règles habituelles.
 
 La baisse du circuit exige des publications HA distinctes sur les sources requises,
 une ambiance qualifiée et la satisfaction des critères collectifs, hydrauliques et de
@@ -735,11 +742,14 @@ Une pièce à la cible en l'absence de demande peut encore se réchauffer. La ca
 puissance de cet apport restent inconnues sans mesure indépendante. La position
 déclarée d’un volet RTS après commande manuelle ne prouve pas sa position physique.
 
-Après appairage de l’Icon, comparer passivement des relevés contemporains de la
-Danfoss et de la sonde étalon pendant des périodes de chauffe et de repos. Vérifier
-que le biais près du radiateur a disparu et que les deux séries sont assez fraîches.
-Une fois la référence Danfoss requalifiée localement, remettre explicitement la liste
-à `[]`. Une relecture ou une annotation seule ne bascule jamais la référence.
+Après appairage, comparer des relevés contemporains de l’Icon, du Link CC et de Home
+Assistant. Vérifier le lieu de mesure en chauffe et au repos. Faire la bascule avec
+le circuit C désarmé et sans restitution ni commande en cours. Les publications
+identiques comptent seulement si leur `last_reported` avance réellement ; un
+rafraîchissement du statut ou un capteur miroir ne fournit pas une nouvelle mesure.
+Les garde-fous du circuit C conservent leurs fenêtres existantes. Pour revenir à
+l’ancienne référence, désarmer et attendre la fin d’une restitution éventuelle avant
+de restaurer `[salon_tv_eve]`. Une liste vide ne retire pas l’Ève de la logique historique.
 
 ### Journal du chauffage (prototype V3 hors production)
 

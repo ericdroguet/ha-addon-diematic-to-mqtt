@@ -2021,6 +2021,8 @@ def parse_circuit_c_ambient_sources(value):
         return {}
     if value == ["salon_tv_eve"]:
         return {house_control.SALON: house_control.SALON_PROBE}
+    if value == ["salon_tv_icon"]:
+        return {house_control.SALON: house_control.SALON}
     LOG.error("Option circuit_c_ambient_sources invalide : nouveaux paliers C suspendus")
     return False
 

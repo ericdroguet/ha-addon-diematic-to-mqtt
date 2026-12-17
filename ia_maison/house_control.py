@@ -39,6 +39,7 @@ DANFOSS = {f"climate.{slug}":f"select.{slug}_mode" for slug in (
     "chambre_octave","chambre_invite","chambre_monique","sdb_valeric")}
 SALON = "climate.salon_tv"
 SALON_PROBE = "sensor.salon_tv_eve_room_b9d2_temperature"
+ICON_BOOST_SOURCE = "danfoss_icon"
 PROBE_CONFIRM_SECONDS = 6 * 60
 DANFOSS["climate.cuisine_2"] = "select.cuisine_mode"
 EVE = "climate.chambre_radiateurs_eve"
@@ -106,12 +107,27 @@ def fresh(rows,eid,now,age=MAX_REPORT):
     return row if t is not None and -5 <= now-t <= age and row.get("state") not in (None,"unknown","unavailable") else {}
 
 
+def icon_report(row, now):
+    """Read published native room temperature, never the thermostat setpoint."""
+    attrs = a(row)
+    t = n(attrs.get("current_temperature"))
+    reported = stamp(row.get("last_reported"))
+    updated = stamp(row.get("last_updated"))
+    if (row.get("state") != "auto" or attrs.get("restored")
+        or attrs.get("temperature_unit", "°C") != "°C" or t is None or not 10 <= t <= 31
+        or reported is None or updated is None or updated > reported
+        or not 0 <= now-reported <= circuit_c.COMFORT_WINDOW):
+        return None, None
+    return t, reported
+
+
 def refresh_room_reports(raw, now, token, opener, *, quarantined=(), ambient_sources=None):
     """Recover live HA State report times with one bounded, read-only render."""
     candidates={}
     for row in raw:
         eid=row.get("entity_id")
-        if ambient_sources == {SALON: SALON_PROBE} and eid in (SALON, SALON_PROBE):
+        if (ambient_sources == {SALON: SALON_PROBE} and eid in (SALON, SALON_PROBE)
+            or ambient_sources == {SALON: SALON} and eid == SALON):
             # HA can omit last_reported from its serialized state. Bind the
             # actual report time to this exact state before admitting a pair.
             reported = stamp(row.get("last_reported"))
@@ -443,8 +459,9 @@ def circuit_rooms(rows, now, probe, *, expect_eve=False, ambient=None):
         if primary:
             vote = True
             reported = ambient["ambient_reported_at"]
-            reports[SALON_PROBE] = reported
-            thermal_gaps = {SALON_PROBE:round(goal-temp,2)}
+            source = ambient.get("ambient_source", SALON_PROBE)
+            reports[source] = reported
+            thermal_gaps = {source:round(goal-temp,2)}
         elif eid == SALON:
             vote = probe.get("representative", False) and probe.get("agrees", False)
             if vote:
@@ -459,7 +476,9 @@ def circuit_rooms(rows, now, probe, *, expect_eve=False, ambient=None):
                       "action":attrs.get("hvac_action"),"reported":reported,"reports":reports,
                       "thermal_gaps":thermal_gaps}
         if primary:
-            rooms[eid]["comfort_source"] = SALON_PROBE
+            rooms[eid]["comfort_source"] = source
+            if source == eid:
+                rooms[eid]["comfort_source_is_native"] = True
     if expect_eve or circuit_eve_present(rows):
         group, lead, follower = (fresh(rows,eid,now,ROOM_REPORT_AGE) for eid in (EVE,LEAD,FOLLOWER))
         target, temp = setpoint(group,EVE), n(a(group).get("current_temperature"))
@@ -535,12 +554,12 @@ class Decision:
         return {**policy, "minutes":minutes}
 
     def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True, quarantined=(), legacy_c=True,
-            inhibited_boost_rooms=(), recommend_boost=None, room_gains=None):
+            inhibited_boost_rooms=(), recommend_boost=None, room_gains=None, salon_icon_ambient=None):
         zones, skipped = zone_data(rows, now)
         probe = salon_probe(rows, now, self.probe, self.probe_history if record else self.probe_history.copy())
         salon = zones.get(SALON)
         cold_since = self.salon_cold_since
-        if (salon and probe.get("representative") and probe.get("agrees")
+        if (salon_icon_ambient is None and salon and probe.get("representative") and probe.get("agrees")
             and min(salon["target"]-salon["t"],salon["target"]-probe["temperature"]) >= .45):
             row = rows[SALON]
             head_report = stamp(row.get("last_reported") or row.get("last_updated"))
@@ -558,7 +577,7 @@ class Decision:
         room_decisions = dict(skipped)
         report = {"zones":zones,"excluded":skipped,"hydraulic":hyd,"weather":wx,
                   "duty":"aucune","reason":reason,"order":None,"room_decisions":room_decisions,
-                  "salon_probe":probe}
+                  "salon_probe":probe, "salon_icon_mode":salon_icon_ambient is not None}
         report["room_gains"] = {zone:room_gains(zone, clean, now, rows) for zone in (*DANFOSS,EVE)} if room_gains else {}
         for z in zones.values():
             z["gap"]=round(z["target"]-z["t"],2)
@@ -581,8 +600,15 @@ class Decision:
         deficit = []
         for e,z in cold:
             slope = z["slope_30m"]
-            probe_blocker = salon_boost_blocker(
-                z, probe, sustained_cold) if e == SALON else None
+            probe_blocker = None
+            if e == SALON:
+                if salon_icon_ambient is None:
+                    probe_blocker = salon_boost_blocker(z, probe, sustained_cold)
+                elif (salon_icon_ambient.get("ambient_source_status") != "confirmee"
+                      or salon_icon_ambient.get("ambient_goal_c") != z["target"]
+                      or salon_icon_ambient.get("ambient_temperature_c") != z["t"]
+                      or not salon_icon_ambient.get("icon_deficit_confirmed")):
+                    probe_blocker = "deficit_salon_icon_non_confirme"
             if probe_blocker:
                 room_decisions[e] = probe_blocker
             elif z["action"] != "heating":
@@ -605,7 +631,7 @@ class Decision:
                 deferred[zone] = "delai_entre_commandes"
                 return False
             last = (learning or {}).get(trial_key(zone, target), {})
-            context = boost_context(rows, zone, probe, now)
+            context = boost_context(rows, zone, probe, now, icon=salon_icon_ambient is not None)
             if any(comparable_failure(failure, p, goal, wx, now, context)
                    for failure in last.get("failures", [last])):
                 deferred[zone] = "essai_precedent_defavorable"
@@ -654,7 +680,7 @@ class Decision:
                           order={"zone":e,"eid":z["eid"],"before":z["target"],"want":target,
                                  "refs":z["refs"],"end":min(z["end"]-60,now+policy["minutes"]*60),
                                  "goal":z["target"],"start_temp":z["t"], "boost_policy":policy,
-                                 "comfort_context":boost_context(rows,e,probe,now)})
+                                 "comfort_context":boost_context(rows,e,probe,now,icon=salon_icon_ambient is not None)})
             return report
         if len(cold)>=3 and low_flow:
             report.update(duty="Wilo",reason="debit_faible_pour_plusieurs_zones_passerelle_lecture_seule")
@@ -1318,9 +1344,11 @@ def trial_key(zone, target):
     return f"{zone}:{target:.1f}"
 
 
-def boost_context(rows, zone, probe, now):
+def boost_context(rows, zone, probe, now, *, icon=False):
     _, proof = modbus_proof(rows,now)
-    source = "sonde_et_tete" if zone == SALON and probe.get("representative") else "thermostat"
+    source = "thermostat"
+    if zone == SALON:
+        source = ICON_BOOST_SOURCE if icon else ("sonde_et_tete" if probe.get("representative") else source)
     return {"source":source, "house":state(rows,HOUSE_STATE),
             "regime":(proof or {}).get("zone_c_native_regime") or state(rows,"select.zone_c_mode")}
 
@@ -1355,7 +1383,8 @@ class Trial:
             or abs(circuit["outside"]-self.circuit["outside"]) > 2
             or sunlight(report["weather"]) != self.sunlight or not same_policy(rows,order,now)
             or order.get("comfort_context") is not None
-            and boost_context(rows,order["zone"],report.get("salon_probe",{}),now)!=order["comfort_context"]):
+            and boost_context(rows,order["zone"],report.get("salon_probe",{}),now,
+                              icon=report.get("salon_icon_mode") is True)!=order["comfort_context"]):
             return None, False
         elapsed = now-self.started
         local = order["eid"] != DAY
@@ -1374,6 +1403,10 @@ class Trial:
                     return None, False
                 t = probe["temperature"]
                 reported = probe["reported"]
+            if eid == SALON and (order.get("comfort_context") or {}).get("source") == ICON_BOOST_SOURCE:
+                t, reported = icon_report(row, now)
+                if t is None:
+                    return None, False
             changes.append(t-initial["temperature"])
             if not local and report["zones"].get(eid,{}).get("target") != initial["goal"]:
                 return None, False
@@ -1463,9 +1496,12 @@ class Coordinator:
         self.wilo_life_changed_at=None
         self.wilo_recovery_sample=None
         self.isolation_reports={}
-        # Only one sensor has a verified role as primary circuit comfort source.
+        # Select a single source. The native Danfoss room report is also the
+        # authority report in Icon mode, not a second independent temperature.
         self.circuit_c_ambient_sources = ({} if circuit_c_ambient_sources in (None, {}) else
-            {SALON:SALON_PROBE} if circuit_c_ambient_sources == {SALON:SALON_PROBE} else False)
+            dict(circuit_c_ambient_sources) if circuit_c_ambient_sources in
+            ({SALON:SALON_PROBE}, {SALON:SALON}) else False)
+        self.salon_icon_mode = self.circuit_c_ambient_sources == {SALON:SALON}
         self.circuit_report_coverage = ReportCoverage() if self.circuit_c_ambient_sources else None
         self.circuit_ambient_history = collections.deque(maxlen=256)
         self.circuit_ambient_floor = None
@@ -1840,7 +1876,13 @@ class Coordinator:
                 or (zone == EVE and head.get("state") != "heat")
                 or (c.get("user_id") or c.get("parent_id")) and ctx(head) not in own_contexts):
                 return None
-        if zone == SALON:
+        if zone == SALON and self.salon_icon_mode:
+            temp, reported = icon_report(row, now)
+            if temp is None:
+                return None
+            reports = [reported]
+            source = ICON_BOOST_SOURCE
+        elif zone == SALON:
             probe = report.get("salon_probe", {})
             if not probe.get("representative") or not probe.get("agrees"):
                 return None
@@ -1993,10 +2035,13 @@ class Coordinator:
                                 "pairs":saved["pairs"], "evidence":saved.get("evidence", []), "held_for_recovery":True}
             return policy
 
+        if self.circuit_c_ambient_sources:
+            self.observe_circuit_ambient(rows, now)
         report = self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),
                                    record=record,quarantined=self.unresolved_incidents(),
                                    inhibited_boost_rooms=self.inhibited_boost_rooms,recommend_boost=recommend_boost,
                                    room_gains=self.room_gains,
+                                   salon_icon_ambient=self.circuit_ambient if self.salon_icon_mode else None,
                                    legacy_c=(not self.supervised_trial_locked and self.adaptive_c is None
                                              and self.circuit_c_ambient_sources == {}
                                              and not self.stop_c
@@ -2004,8 +2049,6 @@ class Coordinator:
                                              and not self.data.get("circuit_operator")))
         if ((report.get("order") or {}).get("eid") in CIRCUIT_SETTINGS and self.flow_ready is None):
             report.update(order=None, duty="aucune", reason="preuve_debit_wilo_non_confirmee")
-        if self.circuit_c_ambient_sources:
-            self.observe_circuit_ambient(rows, now)
         if self.circuit_c_ambient_sources is False:
             saved = self.data.get("circuit_c",{}).get("day",{})
             if self.adaptive_c and not self.stop_c and (saved.get("validated") or {}).get("delayed_reversal"):
@@ -2102,11 +2145,12 @@ class Coordinator:
 
     def observe_circuit_ambient(self, rows, now):
         """Use the source's report clock, including on the final reread before dispatch."""
-        probe = fresh(rows,SALON_PROBE,now,circuit_c.COMFORT_WINDOW)
+        source = SALON if self.salon_icon_mode else SALON_PROBE
+        probe = fresh(rows,source,now,circuit_c.COMFORT_WINDOW)
         head = fresh(rows,SALON,now,ROOM_REPORT_AGE)
         mode = rows.get(DANFOSS[SALON],{})
         attrs = a(head)
-        temperature = n(probe.get("state"))
+        temperature = n(a(probe).get("current_temperature") if self.salon_icon_mode else probe.get("state"))
         reported = stamp(probe.get("last_reported"))
         head_at = stamp(head.get("last_reported"))
         probe_updated = stamp(probe.get("last_updated"))
@@ -2115,13 +2159,14 @@ class Coordinator:
         schedule = attrs.get("schedule")
         goal = n(attrs.get("at_home_setpoint" if window(schedule,now) else "away_setpoint"))
         history = self.circuit_ambient_history
-        status = {"ambient_source":SALON_PROBE,"ambient_goal_c":goal}
+        status = {"ambient_source":source,"ambient_goal_c":goal}
         code = None
         if (not probe or a(probe).get("restored") or temperature is None or not 10<=temperature<=31
             or reported is None or probe_updated is None or probe_updated>reported
             or not 0<=now-reported<=circuit_c.COMFORT_WINDOW):
             code = "source_ambiante_indisponible"
-        elif a(probe).get("device_class")!="temperature" or a(probe).get("unit_of_measurement")!="°C":
+        elif (a(probe).get("temperature_unit", "°C") != "°C" if self.salon_icon_mode
+              else a(probe).get("device_class")!="temperature" or a(probe).get("unit_of_measurement")!="°C"):
             code = "unite_ou_classe_source_ambiante_non_confirmee"
         elif (head_at is None or not 0<=now-head_at<=ROOM_REPORT_AGE or head_updated is None
               or head_updated>head_at or not ctx(head) or attrs.get("restored")
@@ -2160,6 +2205,15 @@ class Coordinator:
             stable = (len(history)>=2 and reported-history[0][0]>=PROBE_CONFIRM_SECONDS
                       and max(t for _,t in history)-min(t for _,t in history)<=.6)
             code = "confirmee" if stable else "deux_rapports_ambiants_attendus"
+        if self.salon_icon_mode:
+            cold_since = None
+            for report_at, value in history:
+                if goal-value < .45-1e-8:
+                    cold_since = None
+                elif cold_since is None:
+                    cold_since = report_at
+            status["icon_deficit_confirmed"] = (code == "confirmee" and cold_since is not None
+                                                and reported-cold_since >= PROBE_CONFIRM_SECONDS)
         status["ambient_source_status"] = code
         self.circuit_ambient = status
         return status
@@ -2694,7 +2748,7 @@ class Coordinator:
         if reason is None:
             return
         primary = (order.get("context") or {}).get("comfort_sources",{}).get(SALON)
-        if result is not None and primary == SALON_PROBE:
+        if result is not None and primary in (SALON_PROBE, SALON):
             latest = reread()
             now = self.clock() if self.clock else now
             ambient = self.observe_circuit_ambient(latest,now)
@@ -2800,7 +2854,7 @@ class Coordinator:
             or not isinstance(guard.get("topic"),str) or not isinstance(guard.get("schedule"),str)
             or not circuit_c.setting(value) or not circuit_c.setting(previous) or previous!=value+.5
             or result.get("value")!=value or result.get("previous_value")!=previous
-            or context.get("comfort_sources")!={SALON:SALON_PROBE}):
+            or context.get("comfort_sources") not in ({SALON:SALON_PROBE}, {SALON:SALON})):
             return False
         ambient = self.circuit_ambient or {}
         status = self.last.setdefault("adaptive_circuit",{})
@@ -2810,6 +2864,7 @@ class Coordinator:
             goals = context.get("goals") or {}
             _, proof = modbus_proof(rows,now)
             if (ambient.get("ambient_source_status")!="confirmee"
+                or ambient.get("ambient_source", SALON_PROBE)!=context["comfort_sources"][SALON]
                 or ambient.get("ambient_goal_c")!=goals.get(SALON)):
                 reason = "palier_conserve_source_confort_non_confirmee"
             elif (missing or rooms.keys()!=goals.keys()
@@ -2858,7 +2913,7 @@ class Coordinator:
             or guard.get("owner")!=owner or guard.get("gate")!=gate or result.get("value")!=value
             or not circuit_c.setting(value) or not circuit_c.setting(guard.get("previous"))
             or result.get("previous_value")!=guard["previous"] or guard["previous"]!=value+.5
-            or (result.get("context") or {}).get("comfort_sources")!={SALON:SALON_PROBE}):
+            or (result.get("context") or {}).get("comfort_sources") not in ({SALON:SALON_PROBE}, {SALON:SALON})):
             return None
         # At most one predecessor per confirmed half-degree within the circuit limits.
         return {key: record[key] for key in ("value","owner","gate","fallback","validated","retained_comfort")}
@@ -2881,7 +2936,7 @@ class Coordinator:
         prior = self.owned_comfort_record(previous,order["before"],order.get("owner"),
                                           order["gate"],order["fallback"])
         if (result and order["want"]<order["before"]
-            and (order.get("context") or {}).get("comfort_sources")=={SALON:SALON_PROBE}):
+            and (order.get("context") or {}).get("comfort_sources") in ({SALON:SALON_PROBE}, {SALON:SALON})):
             records[regime]["retained_comfort"] = {"owner":owner,"gate":order["gate"],
                                                   "previous":order["before"],"topic":order["topic"],
                                                   "schedule":order["guard_schedule"],"stable":order.get("stable_at_target") is True}
@@ -3090,8 +3145,12 @@ class Coordinator:
         report = fresh(rows,eid,now,ROOM_REPORT_AGE)
         reported = stamp(report.get("last_reported") or report.get("last_updated"))
         temp = n(a(report).get("current_temperature"))
+        lost_icon = False
+        if (order.get("comfort_context") or {}).get("source") == ICON_BOOST_SOURCE:
+            temp, reported = icon_report(report, now)
+            lost_icon = temp is None
         independent = self.independent_local_allowed(rows,eid,now,order.get("isolated_from",()))
-        due = (now+self.return_lead>=order["end"] or not self.last.get("circuit") or not independent
+        due = (now+self.return_lead>=order["end"] or not self.last.get("circuit") or not independent or lost_icon
                or (reported is not None and reported>confirmed_at and temp is not None
                    and 10<=temp<=31 and temp>=order["goal"]-.05))
         if not independent:
@@ -3447,7 +3506,8 @@ class Coordinator:
             return
         status = self.last.get("adaptive_circuit", {})
         checked = status.get("recheck") or status
-        probe = rows.get(SALON_PROBE, {})
+        source = SALON if self.salon_icon_mode else SALON_PROBE
+        probe = rows.get(source, {})
         stamp_s = checked.get("ambient_reported_at", stamp(probe.get("last_reported")))
         room = self.last.get("zones", {}).get(SALON, {})
         event = (self.data.get("events") or [{}])[-1]
@@ -3481,7 +3541,7 @@ class Coordinator:
                                else "inconnu")}
         entry = {
             "at": now, "phase": phase, "reason": reason, "candidate_c": candidate,
-            "observed_setting_c": status.get("current"), "source": SALON_PROBE,
+            "observed_setting_c": status.get("current"), "source": source,
             "source_status": checked.get("ambient_source_status"),
             "source_age_s": round(now-stamp_s, 1) if stamp_s is not None else None,
             "temperature_c": checked.get("ambient_temperature_c"),
@@ -3493,7 +3553,7 @@ class Coordinator:
         if not isinstance(history, list):
             history = []
         # A repeated veto keeps its first observation on disk. The live view stays current.
-        keys = ("phase", "reason", "candidate_c", "observed_setting_c", "source_status", "goal_c")
+        keys = ("phase", "reason", "candidate_c", "observed_setting_c", "source", "source_status", "goal_c")
         if history and isinstance(history[-1], dict) and all(history[-1].get(k) == entry[k] for k in keys):
             return
         self.store(circuit_decision_history=history[-31:] + [entry])
@@ -3518,8 +3578,12 @@ class Coordinator:
             self.observe_wilo_recovery(rows,now)
             self.last=self.plan(rows,clean,now)
             if self.circuit_report_coverage is not None:
+                # The Eve comparison remains diagnostic. Never duplicate the
+                # Danfoss entity as two independent measurements in Icon mode.
                 self.circuit_report_coverage.observe(now, rows.get(SALON), rows.get(SALON_PROBE))
                 self.last["circuit_report_coverage"] = self.circuit_report_coverage.status()
+                if self.salon_icon_mode:
+                    self.last["circuit_report_coverage"]["role"] = "danfoss_icon_vs_eve_diagnostic_only"
             self.record_boost_policies(rows,now)
             self.observe_boosts(rows,now)
             diverged = self.decision.probe.get("diverged",False)
