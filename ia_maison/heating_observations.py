@@ -18,7 +18,7 @@ OUTDOOR = "sensor.ext_temp"
 # never leave the controller registry.
 ROOM_LABELS = {"entree": "Entrée", "cuisine_2": "Cuisine", "sejour": "Séjour",
                "salon_tv": "Salon TV", "buanderie": "Buanderie", "bureau": "Bureau",
-               "chambre_invite": "Chambre d’amis", "chambre_radiateurs_eve": "Chambre (groupe Ève)"}
+               "chambre_invite": "Chambre d’amis", "chambre_valeric": "Chambre Valéric", "chambre_radiateurs_eve": "Chambre (groupe Ève)"}
 
 
 def room_label(eid, index):
@@ -236,7 +236,7 @@ def circuit_power(rows, house, now):
     return power
 
 
-def capture(rows, report, data, now, *, house, ambient_enabled, clean_rows=None, passive_inventory=None):
+def capture(rows, report, data, now, *, house, ambient_enabled, clean_rows=None, passive_inventory=None, valeric_danfoss=False):
     """No reads or writes, no executable action, no room or entity IDs from HA in the event."""
     # All live evidence is taken from raw, time-stamped source states. Reports
     # and controller journals may describe older cycles or proposed actions.
@@ -270,8 +270,8 @@ def capture(rows, report, data, now, *, house, ambient_enabled, clean_rows=None,
     pump = p.get("zone_c_pump")
     pump = pump if pump in ("on", "off") else "unknown"
     rooms = []
-    grouped = data.get("circuit_eve_expected") is True or house.circuit_eve_present(rows)
-    observed_zones = tuple(house.DANFOSS)
+    grouped = not valeric_danfoss and (data.get("circuit_eve_expected") is True or house.circuit_eve_present(rows))
+    observed_zones = tuple(eid for eid in house.DANFOSS if valeric_danfoss or eid != getattr(house, "VALERIC", None))
     group_ok = False
     if grouped:
         observed_zones += (house.EVE,)

@@ -812,3 +812,22 @@ journal bloque tout second essai, y compris après redémarrage ou retrait
 de l’option. Une restauration conjointe des deux anciens volumes peut effacer la consommation de l’essai ; la procédure prévoit une trace extérieure et un désarmement vérifié avant reconnexion.
 
 [Procédure du premier essai et limites de la restitution](ESSAI_SUPERVISE_C.md)
+
+### Chambre Valéric : retour aux deux têtes Danfoss
+
+Par défaut (`chambre_valeric_danfoss: false`), la configuration Ève reste
+inchangée. Activer explicitement l'option pour utiliser uniquement la pièce
+Danfoss `climate.chambre_valeric` et le mode `select.chambre_valeric_mode`.
+Les deux têtes sont pilotées ensemble via cette pièce native, non directement.
+Les anciennes entités Ève peuvent rester visibles pour diagnostic ; elles ne
+sont plus candidates aux commandes, à l'apprentissage en direct ni au vote C.
+
+Avant la bascule, vérifier que les deux têtes sont dans la pièce native, que
+la température et la consigne sont cohérentes et que le mode est Programme.
+Vérifier l'absence de commande locale ou de palier C en cours. Désactiver
+l'ancien programme dédié aux têtes Ève, sans désactiver le mode Absence Link.
+L'option ne réarme pas d'essai C et ne change pas sa consigne. Si un ordre
+Ève non soldé est encore journalisé, la régulation IA attend une
+réconciliation explicite sans écrire sur ces têtes. Pour revenir en arrière,
+terminer toute commande ouverte et remettre d'abord le montage et le
+programme natif voulus, puis revenir à l'option par défaut.

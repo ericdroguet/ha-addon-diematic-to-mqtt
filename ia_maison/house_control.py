@@ -42,6 +42,8 @@ SALON_PROBE = "sensor.salon_tv_eve_room_b9d2_temperature"
 ICON_BOOST_SOURCE = "danfoss_icon"
 PROBE_CONFIRM_SECONDS = 6 * 60
 DANFOSS["climate.cuisine_2"] = "select.cuisine_mode"
+VALERIC = "climate.chambre_valeric"
+DANFOSS[VALERIC] = "select.chambre_valeric_mode"
 EVE = "climate.chambre_radiateurs_eve"
 LEAD, FOLLOWER = "climate.eve_thermo_20ebp1701_2", "climate.eve_thermo_20ebp1701"
 EVE_PLAN = "schedule.chambre_eve_plages_de_reduction"
@@ -121,9 +123,12 @@ def icon_report(row, now):
     return t, reported
 
 
-def refresh_room_reports(raw, now, token, opener, *, quarantined=(), ambient_sources=None):
+def refresh_room_reports(raw, now, token, opener, *, quarantined=(), ambient_sources=None, valeric_danfoss=False):
     """Recover live HA State report times with one bounded, read-only render."""
     candidates={}
+    report_zones = set(danfoss_rooms(valeric_danfoss))
+    if not valeric_danfoss:
+        report_zones.update((EVE, LEAD, FOLLOWER))
     for row in raw:
         eid=row.get("entity_id")
         if (ambient_sources == {SALON: SALON_PROBE} and eid in (SALON, SALON_PROBE)
@@ -135,7 +140,7 @@ def refresh_room_reports(raw, now, token, opener, *, quarantined=(), ambient_sou
                 and row.get("state") not in (None, "unavailable", "unknown")
                 and (reported is None or now - reported > circuit_c.COMFORT_WINDOW)):
                 candidates[eid] = row
-        if (eid in DANFOSS or eid in (EVE,LEAD,FOLLOWER)) and row.get("state") in ("auto","heat"):
+        if eid in report_zones and row.get("state") in ("auto","heat"):
             age=MAX_REPORT if eid in quarantined else ROOM_REPORT_AGE
             if ctx(row) and stamp(row.get("last_updated")) is not None and not fresh({eid:row},eid,now,age):
                 candidates[eid]=row
@@ -212,9 +217,17 @@ def window(schedule,now):
         if start<=minute<end:return (mid+dt.timedelta(minutes=end)).timestamp()
     return None
 
-def zone_data(rows,now):
-    result={}; rejected={"climate.chambre_valeric":"ancien_thermostat_remplace_par_eve_a_ne_pas_commander"}
-    for eid,mode in DANFOSS.items():
+def danfoss_rooms(valeric_danfoss=False):
+    return {eid: mode for eid, mode in DANFOSS.items() if eid != VALERIC or valeric_danfoss}
+
+
+def controlled_rooms(valeric_danfoss=False):
+    return (*danfoss_rooms(valeric_danfoss), *((EVE,) if not valeric_danfoss else ()))
+
+
+def zone_data(rows,now,*,valeric_danfoss=False):
+    result={}; rejected={} if valeric_danfoss else {VALERIC:"ancien_thermostat_remplace_par_eve_a_ne_pas_commander"}
+    for eid,mode in danfoss_rooms(valeric_danfoss).items():
         r=fresh(rows,eid,now,ROOM_REPORT_AGE); attr=a(r)
         # Registry anchored to known radiators; detect replacement/missing mode, never treat a split as a radiator.
         expected=n(attr.get("at_home_setpoint")); current=n(attr.get("current_temperature"))
@@ -241,6 +254,8 @@ def zone_data(rows,now):
         result[eid]={"kind":"Danfoss","eid":eid,"t":current,"target":expected,"end":end,
                      "action":attr.get("hvac_action"),"refs":{eid:ctx(r)},
                      "report_source":r.get("ia_report_source","ha_rest")}
+    if valeric_danfoss:
+        return result,rejected
     group=fresh(rows,EVE,now,ROOM_REPORT_AGE)
     lead=fresh(rows,LEAD,now,ROOM_REPORT_AGE);follower=fresh(rows,FOLLOWER,now,ROOM_REPORT_AGE)
     transition=stamp(a(rows.get(EVE_PLAN,{})).get("next_event"))
@@ -432,10 +447,10 @@ def circuit_eve_present(rows):
     return any(eid in rows for eid in (EVE,LEAD,FOLLOWER,EVE_PLAN,EVE_AUTOMATION))
 
 
-def circuit_rooms(rows, now, probe, *, expect_eve=False, ambient=None):
+def circuit_rooms(rows, now, probe, *, expect_eve=False, ambient=None, valeric_danfoss=False):
     rooms, missing = {}, []
     local_day = DAYS[dt.datetime.fromtimestamp(now,PARIS).weekday()]
-    for eid, mode in DANFOSS.items():
+    for eid, mode in danfoss_rooms(valeric_danfoss).items():
         row = fresh(rows,eid,now,ROOM_REPORT_AGE)
         attrs = a(row)
         schedule = attrs.get("schedule")
@@ -479,7 +494,7 @@ def circuit_rooms(rows, now, probe, *, expect_eve=False, ambient=None):
             rooms[eid]["comfort_source"] = source
             if source == eid:
                 rooms[eid]["comfort_source_is_native"] = True
-    if expect_eve or circuit_eve_present(rows):
+    if not valeric_danfoss and (expect_eve or circuit_eve_present(rows)):
         group, lead, follower = (fresh(rows,eid,now,ROOM_REPORT_AGE) for eid in (EVE,LEAD,FOLLOWER))
         target, temp = setpoint(group,EVE), n(a(group).get("current_temperature"))
         schedule = rows.get(EVE_PLAN,{})
@@ -503,7 +518,8 @@ def circuit_rooms(rows, now, probe, *, expect_eve=False, ambient=None):
 
 
 class Decision:
-    def __init__(self, poll_seconds=60):
+    def __init__(self, poll_seconds=60, *, valeric_danfoss=False):
+        self.valeric_danfoss = valeric_danfoss is True
         self.history=collections.deque(maxlen=150)
         self.max_gap=max(180,poll_seconds+30)
         self.probe_history = collections.deque()
@@ -518,7 +534,7 @@ class Decision:
                         j=json.loads(line);t=n(j.get("ts"))
                         if t is None or not now-2700<t<now:continue
                         values={}
-                        for e in (*DANFOSS,EVE):
+                        for e in controlled_rooms(self.valeric_danfoss):
                             r=j.get("entities",{}).get(e,{})
                             if r.get("q")!="ok" or n(r.get("age")) is None or not -5<=n(r["age"])<=ROOM_REPORT_AGE:continue
                             ar=r.get("a",{});temp=n(ar.get("current_temperature"));goal=n(ar.get("temperature"))
@@ -555,7 +571,7 @@ class Decision:
 
     def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True, quarantined=(), legacy_c=True,
             inhibited_boost_rooms=(), recommend_boost=None, room_gains=None, salon_icon_ambient=None):
-        zones, skipped = zone_data(rows, now)
+        zones, skipped = zone_data(rows, now, valeric_danfoss=self.valeric_danfoss)
         probe = salon_probe(rows, now, self.probe, self.probe_history if record else self.probe_history.copy())
         salon = zones.get(SALON)
         cold_since = self.salon_cold_since
@@ -578,7 +594,7 @@ class Decision:
         report = {"zones":zones,"excluded":skipped,"hydraulic":hyd,"weather":wx,
                   "duty":"aucune","reason":reason,"order":None,"room_decisions":room_decisions,
                   "salon_probe":probe, "salon_icon_mode":salon_icon_ambient is not None}
-        report["room_gains"] = {zone:room_gains(zone, clean, now, rows) for zone in (*DANFOSS,EVE)} if room_gains else {}
+        report["room_gains"] = {zone:room_gains(zone, clean, now, rows) for zone in controlled_rooms(self.valeric_danfoss)} if room_gains else {}
         for z in zones.values():
             z["gap"]=round(z["target"]-z["t"],2)
         blocker = home_blocker(rows)
@@ -1469,15 +1485,16 @@ def fuel_state(rows, now):
 
 class Coordinator:
     """Persist before I/O and never replay a pending write."""
-    def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None,adaptive_c=None,stop_c=False,rearm_c="",inhibited_boost_rooms=(),room_gains=None,circuit_c_ambient_sources=None,circuit_c_supervised_trial=None, retry_expired_unstarted=""):
+    def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None,adaptive_c=None,stop_c=False,rearm_c="",inhibited_boost_rooms=(),room_gains=None,circuit_c_ambient_sources=None,circuit_c_supervised_trial=None, retry_expired_unstarted="",valeric_danfoss=False):
         self.path=Path(path);self.backend=backend;self.enabled=enabled is True
         self.legacy_clear=legacy_clear or (lambda:True)
-        self.decision=Decision(poll_seconds);self.last={};self.error=None;self.proof=None;self.resumed=False
+        self.valeric_danfoss = valeric_danfoss is True
+        self.decision=Decision(poll_seconds,valeric_danfoss=self.valeric_danfoss);self.last={};self.error=None;self.proof=None;self.resumed=False
         self.clock=clock
         self.room_gains = room_gains or (lambda zone, clean, now, rows: (False, "aucun_apport_local_cartographie"))
-        local_rooms = {*DANFOSS, EVE}
+        local_rooms = set(controlled_rooms(self.valeric_danfoss))
         if isinstance(inhibited_boost_rooms, (list, tuple)) and all(
-            isinstance(room, str) and room in local_rooms for room in inhibited_boost_rooms
+            isinstance(room, str) and (room in local_rooms or self.valeric_danfoss and room == EVE) for room in inhibited_boost_rooms
         ):
             self.inhibited_boost_rooms = frozenset(inhibited_boost_rooms)
         else:
@@ -1521,7 +1538,9 @@ class Coordinator:
             if not validated_record(self.data):raise ValueError()
         except FileNotFoundError:self.data={"schema":1,"phase":"idle","cooldown":{},"events":[]}
         except Exception:self.data={"schema":1,"phase":"attention","reason":"journal_illisible_preserve"}
-        self.boost_journal_dirty = boost_observer.sanitize_journal(self.data, {*DANFOSS,EVE})
+        # Keep valid historical episodes for both configurations; active
+        # frames and recommendations use only controlled_rooms().
+        self.boost_journal_dirty = boost_observer.sanitize_journal(self.data, {*DANFOSS, EVE})
         self.wilo_hydraulic_pending=self.data.get("wilo_recovery_pending") is True
         self.wilo_interrupted_at=self.data.get("wilo_interrupted_at")
         self.wilo_pending_at_restart=self.wilo_hydraulic_pending
@@ -1564,7 +1583,7 @@ class Coordinator:
         # An absent start-of-recovery history after a restart is never fresh
         # evidence for a new boost. Keep only a veto or an upper duration bound
         # for this occurrence of the native program, never an old command.
-        for zone in {*stored, *policies} & {*DANFOSS, EVE}:
+        for zone in {*stored, *policies} & set(controlled_rooms(self.valeric_danfoss)):
             saved = stored.get(zone)
             policy = policies.get(zone) or {}
             minutes = policy.get("minutes", BOOST_MINUTES)
@@ -1741,6 +1760,7 @@ class Coordinator:
                 if k not in {"receipt","owned","order","cooldown","danfoss_incidents","circuit_c","circuit_command",
                              "circuit_request", "boost_observations", "boost_episodes", "boost_restrictions"}}
         status["supervised_circuit_trial"] = self.supervised_trial_status()
+        status["chambre_valeric_source"] = VALERIC if self.valeric_danfoss else EVE
         status["circuit_c"] = {regime:{k:v for k,v in rec.items() if k not in {"owner","gate","retained_comfort"}}
                                for regime,rec in self.data.get("circuit_c",{}).items()}
         for rec in status["circuit_c"].values():
@@ -1808,7 +1828,7 @@ class Coordinator:
                                 "Wilo":"mesure_et_orientation_pas_de_service_volatil","ECS":"lecture"}}
     def boost_frame(self, rows, report, zone, now):
         """One coherent reading, including the native goal while a boost is applied."""
-        if home_blocker(rows) or zone not in (*DANFOSS, EVE):
+        if home_blocker(rows) or zone not in controlled_rooms(self.valeric_danfoss):
             return None
         order = self.data.get("order") or {}
         phase = self.data["phase"]
@@ -1945,7 +1965,7 @@ class Coordinator:
         order = self.data.get("order") or {}
         exclusive = self.boost_observation_exclusive()
         idle = phase == "idle" and exclusive
-        rooms = (*DANFOSS, EVE)
+        rooms = controlled_rooms(self.valeric_danfoss)
         frames = {zone: self.boost_frame(rows,self.last,zone,now) if exclusive and (idle or
                   (phase in ("active","returning") and order.get("zone") == zone)) else None
                   for zone in rooms}
@@ -2066,6 +2086,7 @@ class Coordinator:
                                    salon_icon_ambient=self.circuit_ambient if self.salon_icon_mode else None,
                                    legacy_c=(not self.supervised_trial_locked and self.adaptive_c is None
                                              and self.circuit_c_ambient_sources == {}
+                                             and not self.valeric_danfoss
                                              and not self.stop_c
                                              and not self.data.get("circuit_c")
                                              and not self.data.get("circuit_operator")))
@@ -2242,7 +2263,7 @@ class Coordinator:
 
     def rooms_for_circuit(self, rows, now, probe):
         return circuit_rooms(rows,now,probe,expect_eve=self.data.get("circuit_eve_expected") is True,
-                             ambient=self.circuit_ambient)
+                             ambient=self.circuit_ambient,valeric_danfoss=self.valeric_danfoss)
 
     def observe_wilo_recovery(self, rows, now, *, qualify=True):
         """Requalify circulation via two distinct readings after an observed gap."""
@@ -3518,7 +3539,7 @@ class Coordinator:
         self.backend.write_circuit(topic,request)
 
     def remember_eve(self, rows):
-        if (not self.data.get("circuit_eve_expected") and self.data.get("reason")!="journal_illisible_preserve"
+        if (not self.valeric_danfoss and not self.data.get("circuit_eve_expected") and self.data.get("reason")!="journal_illisible_preserve"
             and circuit_eve_present(rows)):
             self.store(circuit_eve_expected=True)
 
@@ -3599,6 +3620,11 @@ class Coordinator:
             self.remember_eve(rows)
             self.observe_wilo_recovery(rows,now)
             self.last=self.plan(rows,clean,now)
+            if self.valeric_danfoss and (self.data.get("order") or {}).get("eid") == LEAD:
+                # The retired heads must not be written. Preserve the journal
+                # for explicit reconciliation; never silently drop ownership.
+                self.last.update(order=None,duty="aucune",reason="ancien_ordre_eve_a_reconcilier")
+                return self.reply()
             if self.circuit_report_coverage is not None:
                 # The Eve comparison remains diagnostic. Never duplicate the
                 # Danfoss entity as two independent measurements in Icon mode.
