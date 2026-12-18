@@ -88,8 +88,8 @@ def use_synthetic_entities(testcase):
         read_again = (lambda: LabStates(reread())) if reread is not None else None
         return step(coordinator, LabStates(rows), LabStates(normalized), now, read_again, cycles=cycles)
 
-    def zones_lab(rows, now):
-        available, rejected = zones(rows, now)
+    def zones_lab(rows, now, **kwargs):
+        available, rejected = zones(rows, now, **kwargs)
         # The exclusion for a retired head has no register. Translate its
         # display key only, leaving the actual rejection and decision intact.
         rejected = {

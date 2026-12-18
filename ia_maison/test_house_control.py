@@ -71,11 +71,18 @@ class Fake:
 class DecisionTest(unittest.TestCase):
     def pick(self,r):return h.Decision().run(r,{},T)
     def test_selects_any_eligible_danfoss(self):
-        for eid in h.DANFOSS:
+        for eid in h.danfoss_rooms():
             with self.subTest(eid=eid):
                 r=snapshot();cold(r,eid)
                 d=self.pick(r)
                 self.assertEqual((d["duty"],d["order"]["eid"],d["order"]["want"]),("Danfoss",eid,22.))
+    def test_valeric_opt_in_selects_danfoss_never_the_colder_eve(self):
+        r=snapshot();eve(r);cold(r,h.VALERIC)
+        r[h.EVE]["attributes"]["current_temperature"] = 18.
+        d=h.Decision(valeric_danfoss=True).run(r,{},T)
+        self.assertEqual((d["duty"],d["order"]["eid"],d["order"]["want"]),("Danfoss",h.VALERIC,22.))
+        self.assertNotIn(h.EVE, d["zones"])
+
     def test_excludes_mitsubishi_old_valeric_and_manual(self):
         r=snapshot();e="climate.chambre_invite";cold(r,e)
         r[h.DANFOSS[e]]["state"]="manual"
@@ -484,6 +491,15 @@ class CoordinatorTest(unittest.TestCase):
         self.r = snapshot()
         eve(self.r)
         self.start()
+        self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5)])
+
+    def test_valeric_cutover_preserves_open_eve_order_without_writing(self):
+        self.start_eve()
+        self.c = h.Coordinator(self.path, self.f, True, valeric_danfoss=True)
+        status = self.c.step(self.r, {}, T+1200)
+        self.assertIsNone(status["error"])
+        self.assertEqual(status["decision"]["reason"], "ancien_ordre_eve_a_reconcilier")
+        self.assertEqual(status["session"]["order"]["eid"], h.LEAD)
         self.assertEqual(self.f.actions, [(h.LEAD, 22., 21.5)])
 
     def test_eve_restores_both_heads_when_home_switches_to_night(self):

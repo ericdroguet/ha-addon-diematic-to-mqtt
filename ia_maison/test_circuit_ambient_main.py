@@ -59,6 +59,10 @@ class CircuitAmbientMainTest(unittest.TestCase):
     def read_states(self):
         self.reads_this_minute += 1
         lab.advance(self.rows, self.now)
+        if self.scenario.startswith("valeric"):
+            for eid, value in (("sensor.ext_temp", 4.5), ("sensor.zone_c_departure_temp", 52.),
+                               ("binary_sensor.zone_c_pump", "on"), ("binary_sensor.hot_water_pump", "off")):
+                lab.put(self.rows, eid, value, self.now)
         lab.put_flow_proof(self.rows, self.now, self.minute + 1)
         self.rows[h.WILO+"compteur_vie_module"]["state"] = str(30000 + self.minute)
         # Four comparable burner cycles per 40 minutes, observed by the real
@@ -162,7 +166,7 @@ class CircuitAmbientMainTest(unittest.TestCase):
         self.rows[h.DAY]["state"] = "24.0"
         self.proof["zone_c_owners"].pop("day", None)
 
-    def replay(self, scenario, *, configured=True, minutes=62):
+    def replay(self, scenario, *, configured=True, minutes=62, valeric_danfoss=False):
         self.scenario, self.last_minute = scenario, minutes
         opts = {"house_control_enabled": True, "circuit_c_adaptive_enabled": True,
                 "circuit_c_schedule": SCHEDULE}
@@ -170,6 +174,20 @@ class CircuitAmbientMainTest(unittest.TestCase):
         if scenario == "mixed_rooms":
             profiles["rooms"][lab.ROOM_A] = {"covers": ["cover.lab_shade"]}
         (self.root/"thermal_profiles.json").write_text(json.dumps(profiles))
+        if valeric_danfoss:
+            opts["chambre_valeric_danfoss"] = True
+        if scenario.startswith("valeric"):
+            (self.root/"house_control.json").write_text(json.dumps(
+                {"schema": 1, "phase": "idle", "circuit_eve_expected": True}))
+            lab.add_paired_room(self.rows, self.now, temp=18.)
+            self.rows[h.EVE]["state"] = "unavailable"
+            self.rows[h.EVE_AUTOMATION]["state"] = "off"
+            lab.put(self.rows, app.VALERIC_EVE_PROBE, 18., self.now, device_class="temperature")
+            self.enterContext(patch.dict(h.DANFOSS, {h.VALERIC: "select.lab_valeric_mode"}))
+            attrs = dict(self.rows[lab.ROOM_A]["attributes"], away_setpoint=19.)
+            lab.put(self.rows, h.VALERIC, "auto", self.now, **attrs)
+            lab.put(self.rows, h.DANFOSS[h.VALERIC],
+                    "manual" if scenario == "valeric_manual" else "schedule", self.now)
         if configured:
             opts["circuit_c_ambient_sources"] = ["salon_tv_eve"]
         path = self.root/"options.json"
@@ -193,6 +211,8 @@ class CircuitAmbientMainTest(unittest.TestCase):
             app.main()
             dns.assert_not_called()
             network.assert_not_called()
+            self.addon_status = dict(app.STATUS)
+            self.addon_catalog = dict(app.CATALOG)
             return app.STATUS["house_control"]
 
     def test_configured_source_allows_one_step_and_attributed_return(self):
@@ -212,6 +232,38 @@ class CircuitAmbientMainTest(unittest.TestCase):
         self.assertEqual((done["phase"], done["reason"]), ("idle", "repli_circuit_confirme"))
         self.assertEqual((done["circuit_c"]["day"]["value"], done["circuit_c"]["day"]["owner"]),
                          (23., restore["id"]))
+
+    def test_valeric_danfoss_replaces_even_latched_eve_at_app_entry(self):
+        view = self.replay("valeric", valeric_danfoss=True)
+        self.assertIsNone(view["error"])
+        self.assertEqual(view["session"]["chambre_valeric_source"], h.VALERIC)
+        self.assertIn(h.VALERIC, view["decision"]["zones"])
+        self.assertIn(h.VALERIC, self.addon_status["room_predictions"])
+        self.assertNotIn(h.EVE, self.addon_status["room_predictions"])
+        self.assertNotIn(app.VALERIC_EVE_PROBE, self.addon_catalog)
+        self.assertNotIn(h.EVE, view["decision"]["zones"])
+        self.assertNotIn(h.EVE, view["decision"]["room_gains"])
+        self.assertNotIn(h.EVE, view["decision"]["adaptive_circuit"]["rooms_missing"])
+        self.assertEqual([(c["before"], c["target"]) for c in self.actions], [(230, 225)])
+        self.assertEqual(self.journals[0]["order"]["context"]["goals"][h.VALERIC], 21.5)
+        self.assertNotIn(h.EVE, self.journals[0]["order"]["context"]["goals"])
+
+    def test_valeric_opt_in_respects_native_manual_mode_at_app_entry(self):
+        view = self.replay("valeric_manual", valeric_danfoss=True)
+        self.assertIsNone(view["error"])
+        self.assertEqual(self.actions, [])
+        self.assertEqual(view["decision"]["excluded"][h.VALERIC], "manuel_preserve")
+        self.assertIn(h.VALERIC, view["decision"]["adaptive_circuit"]["rooms_missing"])
+        self.assertNotIn(h.EVE, view["decision"]["adaptive_circuit"]["rooms_missing"])
+
+    def test_valeric_no_opt_in_still_requires_eve(self):
+        view = self.replay("valeric")
+        self.assertIsNone(view["error"])
+        self.assertEqual(view["session"]["chambre_valeric_source"], h.EVE)
+        self.assertEqual(self.actions, [])
+        self.assertNotIn(h.VALERIC, view["decision"]["zones"])
+        self.assertNotIn(h.VALERIC, self.addon_status["room_predictions"])
+        self.assertIn(h.EVE, view["decision"]["adaptive_circuit"]["rooms_missing"])
 
     def test_default_requires_agreement(self):
         self.replay("warm", configured=False)

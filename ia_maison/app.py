@@ -56,6 +56,17 @@ EXCLUDE_ROOMS = {"climate.zone_c_climate", "climate.hot_water_climate", "climate
                  "climate.chambre_valeric", "climate.chambre", "climate.cuisine",
                  "climate.eve_thermo_20ebp1701", "climate.eve_thermo_20ebp1701_2",
                  "climate.droguet"}
+VALERIC_EVE_PROBE = "sensor.eve_thermo_control_20eck9901_temperature"
+
+
+def excluded_room(eid, row):
+    # This provenance can only be written by the app after clean(), not by
+    # a raw entity attribute. Old archives have no marker and stay unchanged.
+    if eid == house_control.VALERIC:
+        return row.get("room_source") != "danfoss_valeric"
+    return eid in EXCLUDE_ROOMS
+
+
 HORIZON = 1800
 BOOT = uuid.uuid4().hex[:10]
 def installed_version():
@@ -258,7 +269,7 @@ def features(rows):
         return {}
     out = {}
     for eid, r in rows.items():
-        if not eid.startswith("climate.") or eid in EXCLUDE_ROOMS or r["q"] != "ok":
+        if not eid.startswith("climate.") or excluded_room(eid, r) or r["q"] != "ok":
             continue
         a = r["a"]
         t, target = number(a.get("current_temperature")), number(a.get("temperature"))
@@ -384,7 +395,7 @@ def journal_flag(rows, eid):
 def journal_metrics(rows):
     rooms = []
     for eid, r in rows.items():
-        if not eid.startswith("climate.") or eid in EXCLUDE_ROOMS or r.get("q") != "ok":
+        if not eid.startswith("climate.") or excluded_room(eid, r) or r.get("q") != "ok":
             continue
         a = r.get("a", {})
         temp, target = number(a.get("current_temperature")), number(a.get("temperature"))
@@ -598,7 +609,7 @@ def energy_row(now, rows):
     j = journal_metrics(rows)
     targets = []
     for eid,r in rows.items():
-        if eid.startswith("climate.") and eid not in EXCLUDE_ROOMS and r.get("q")=="ok":
+        if eid.startswith("climate.") and not excluded_room(eid, r) and r.get("q")=="ok":
             a=r.get("a",{})
             t,sp=number(a.get("current_temperature")),number(a.get("temperature"))
             if t is not None and sp is not None and 5<=t<=35 and 5<=sp<=35:
@@ -2062,6 +2073,7 @@ def main():
                        enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA),
                        poll_seconds=interval,clock=time.time,adaptive_c=adaptive_c,
                        circuit_c_ambient_sources=ambient_sources,
+                       valeric_danfoss=options.get("chambre_valeric_danfoss") is True,
                        circuit_c_supervised_trial=trial_mode,
                        retry_expired_unstarted=options.get("circuit_c_retry_expired_unstarted", ""),
                        inhibited_boost_rooms=options.get("inhibited_boost_rooms", []), room_gains=room_boost_gains,
@@ -2096,10 +2108,11 @@ def main():
             raise
         if (house.enabled or house.supervised_trial_locked) and not stopping.is_set():
             refresh_room_reports(raw,time.time(),os.environ["SUPERVISOR_TOKEN"],report_opener,
-                                 quarantined=house.unresolved_incidents(), ambient_sources=ambient_sources)
+                                 quarantined=house.unresolved_incidents(), ambient_sources=ambient_sources,
+                                 valeric_danfoss=house.valeric_danfoss)
         return raw
 
-    house_exclusive=(house_enabled or house.stop_c or adaptive_c is not None or house.supervised_trial_locked
+    house_exclusive=(house_enabled or house.valeric_danfoss or house.stop_c or adaptive_c is not None or house.supervised_trial_locked
                      or house.data["phase"]!="idle" or bool(house.unresolved_incidents())
                      or bool(house.data.get("circuit_c")) or bool(house.data.get("circuit_operator")))
     if options.get("supervised_pilot_enabled") is True and not house_exclusive:
@@ -2213,6 +2226,13 @@ def main():
             if stopping.is_set():break
             now = time.time()
             rows = clean(raw,now)
+            if house.valeric_danfoss:
+                # The retired heads remain in HA, but must not feed current
+                # thermal learners through the generic climate collection.
+                for eid in (house_control.EVE, house_control.LEAD, house_control.FOLLOWER, VALERIC_EVE_PROBE):
+                    rows.pop(eid, None)
+                if house_control.VALERIC in rows:
+                    rows[house_control.VALERIC]["room_source"] = "danfoss_valeric"
             if not rows:
                 lost_house_read(now)
                 raise ValueError("no usable entity records")
@@ -2232,6 +2252,7 @@ def main():
             try:
                 event = heating_observations.capture(raw_rows, house.last, house.data, time.time(),
                                                     house=house_control, ambient_enabled=bool(house.circuit_c_ambient_sources),
+                                                    valeric_danfoss=house.valeric_danfoss,
                                                     clean_rows=rows, passive_inventory=passive_inventory)
                 trial_session = house_view["session"] if control_observed else house.reply()["session"]
                 event["supervised_trial"] = heating_trial_status.capture(trial_session, raw_rows, event["at"], house_control)
