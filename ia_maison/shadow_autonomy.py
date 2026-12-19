@@ -6,13 +6,15 @@ import circuit_c
 import inertia
 from uuid import uuid4
 from shadow_coordination import Coordination
+from shadow_pump import PumpReplay
 from shadow_schedule import emitter_profiles, outlook
 import house_control as h
 from circuit_shadow import Reference
 
 
 class SimulatedBridge:
-    def __init__(self):
+    def __init__(self, collective=False):
+        self.collective = collective
         self.commands = []
 
     def clear(self):
@@ -33,8 +35,11 @@ class SimulatedBridge:
         return None
 
     def write_circuit(self, topic, payload):
+        pairs = {(230, 225), (225, 230), (235, 230)}
+        if self.collective:
+            pairs.add((230, 235))
         if (payload["regime"] != "day" or
-                (payload["before"], payload["target"]) not in ((230, 225), (225, 230))):
+                (payload["before"], payload["target"]) not in pairs):
             raise ValueError("outside replay bounds")
         self.commands.append(dict(payload))
 
@@ -42,13 +47,15 @@ class SimulatedBridge:
 class AutonomousReplay(h.Coordinator):
     """Use a dedicated simulation ledger, never an installed trial permission."""
 
-    def __init__(self, directory, schedule, *, memory=None, inventory=None):
+    def __init__(self, directory, schedule, *, memory=None, inventory=None, collective=False, pump=False):
+        self.pump = PumpReplay() if pump is True else None
+        self.collective = collective is True
         self.profiles = emitter_profiles(inventory) if inventory is not None else {}
         self.inertia = inertia.Inertia()
         self.outlook = {}
         self.protected = {}
-        config = circuit_c.Settings(minimum=22.5, maximum=23., schedule=schedule)
-        super().__init__(Path(directory) / "offline-autonomy.json", SimulatedBridge(),
+        config = circuit_c.Settings(minimum=22.5, maximum=23.5 if self.collective else 23., schedule=schedule)
+        super().__init__(Path(directory) / "offline-autonomy.json", SimulatedBridge(self.collective),
                          enabled=False, adaptive_c=config, valeric_danfoss=True,
                          circuit_c_ambient_sources={h.SALON: h.SALON})
         self.reference = Reference(memory=memory)
@@ -98,6 +105,9 @@ class AutonomousReplay(h.Coordinator):
             report["adaptive_circuit"]["reason"] = report["reason"]
             self.explanation.update(reason=report["reason"], candidate=None)
         selection = self.coordination.choose(self, rows, report, now, record)
+        pump_phase = self.data.get("pump_experiment", {}).get("phase")
+        if pump_phase in ("trial", "returning", "uncertain") and not order.get("energy_return"):
+            selection.update(lever="wilo", reason="verification_palier_wilo", allow=False, target=None)
         if record:
             self.explanation["coordination"] = selection
         elif not selection["allow"]:
@@ -116,8 +126,13 @@ class AutonomousReplay(h.Coordinator):
             # original baseline. It cannot append or qualify another sample.
             return
         self.explanation = self.reference.compare(
-            self, rows, before, now, planner_reason=report["adaptive_circuit"]["reason"])
-        if self.explanation["candidate"] != 22.5:
+            self, rows, before, now, collective=self.collective, planner_reason=report["adaptive_circuit"]["reason"])
+        order = report.get("order") or {}
+        if (self.collective and order.get("eid") == h.DAY and order.get("before") == 23.5
+                and order.get("want") == 23 and order.get("regime") == "day"):
+            self.explanation.update(candidate=23, reason=report["reason"])
+            return
+        if self.explanation["candidate"] is None:
             if (report.get("order") or {}).get("eid") == h.DAY:
                 report.update(order=None, reason=self.explanation["reason"])
             return
@@ -155,7 +170,7 @@ class AutonomousReplay(h.Coordinator):
         return [c for c in cycles if not any(c["start"] < end and c["next_start"] > start
                                              for start, end in self.baseline_gaps)]
 
-    def step(self, rows, clean, now, reread=None, *, cycles=()):
+    def step(self, rows, clean, now, reread=None, *, cycles=(), pump_level=None):
         self.explanation = {}
         previous_count = len(self.backend.commands)
         self.inertia.observe(now, clean, self.profiles)
@@ -167,6 +182,19 @@ class AutonomousReplay(h.Coordinator):
             self.circuit_trial = None
         result = super().step(rows, clean, now, reread, cycles=cycles)
         self.refresh_mode()
+        state = self.data.get("pump_experiment", {})
+        if ((self.pump or state.get("phase") in ("trial", "returning"))
+                and not self.error and self.data.get("reason") != "journal_illisible_preserve"):
+            if self.pump is None:
+                self.pump = PumpReplay()
+            result_pump = self.pump.observe(self, rows, now, pump_level)
+            self.explanation["pump"] = result_pump
+            if result_pump != state:
+                self.store(pump_experiment=result_pump)
+                if result_pump["phase"] in ("trial", "returning", "uncertain", "closed"):
+                    self.reference.reset()
+                    if result_pump["phase"] != "trial":
+                        self.circuit_history.clear()
         decision = self.explanation.get("coordination")
         if decision and not self.error and self.data.get("reason") != "journal_illisible_preserve":
             sent = len(self.backend.commands) > previous_count

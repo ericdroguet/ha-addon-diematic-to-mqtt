@@ -190,3 +190,48 @@ les propositions et les commandes envoyées au pont fictif. La phase indique
 si une relecture est attendue. Une confirmation de consigne ne prouve pas
 l'ouverture mécanique de la vanne ou une économie. Le banc ne fabrique pas
 d'historique Danfoss pour récupérer une commande dont la propriété est perdue.
+
+## Expériences de hausse collective et de réduction de circulation
+
+Base 91cfcd327ebf8a31b16b2c1f3cf0ba5379d9ee6c. Les diagnostics précédents
+restent le comportement par défaut. Les deux options de `AutonomousReplay`
+sont réservées à un répertoire neuf de simulation, après `activate(now)`.
+Aucun changement du conteneur, de sa configuration ou des interfaces réelles.
+
+- `collective=True` dans `shadow_autonomy.py` et `circuit_shadow.py` ouvre
+  uniquement le demi-degré supplémentaire de jour de 23 à 23,5 °C sur le
+  pont fictif. La consigne des pièces reste celle de leur programme.
+  La référence impose 45 minutes observées, trois cycles admissibles et
+  la reprise après interruption. Le coordinateur exige trois demandes
+  persistantes avec déficit d'au moins 0,45 °C, sans surchauffe au-delà
+  de 0,35 °C, avec marge chaudière et circuit. Un départ déjà chaud donne
+  priorité à la distribution locale sauf échecs locaux documentés.
+  Le délai après une baisse défavorable concerne seulement cette baisse.
+  Les contrôles natifs de relecture, propriété, effet et repli restent actifs.
+- `pump=True` et `step(..., pump_level="base")` alimentent `shadow_pump.py`.
+  Un niveau inférieur abstrait est proposé dans `pump.commands` après
+  30 minutes à 23 °C avec au moins 0,2 °C de marge partout et 2 m³/h.
+  Fournir le niveau simulé observé à chaque acquisition. Aucun lien entre
+  `lower` et une valeur Modbus, une hauteur en mètres ou un mode matériel.
+  Le réglage bus doit rester inchangé dans le jeu de données. Le banc
+  compare deux séries d'entrée, il ne modélise pas la réponse de la pompe.
+  Les autres essais sont suspendus pendant la comparaison.
+- Après 45 minutes confirmées à `lower`, le banc demande toujours `base`.
+  Une baisse d'au moins 5 % de la puissance électrique moyenne pondérée par
+  la durée est favorable si les cibles restent atteintes et le débit atteint
+  au moins 1,3 m³/h. Une perte de confort ou de débit interrompt l'essai.
+  Une priorité sanitaire, un changement de contexte ou une preuve manquante
+  empêchent de conclure. Ces seuils sont des hypothèses de simulation.
+  Aucun gain de fioul ne peut en être déduit.
+- Un seul essai de pompe par journal. Voir `pump_experiment` pour le résultat
+  et la confirmation de retour. En cas d'incertitude, aucun renvoi aveugle.
+  Conserver le journal et reprendre dans un nouveau répertoire pour un autre
+  scénario. Pour le repli logiciel utiliser la base ci-dessus ou une instance
+  neuve sans les options. Aucune opération sur la maison.
+
+Validation synthétique avec `python -m unittest test_shadow_collective test_shadow_pump`.
+Le premier scénario propose 23,5 °C à la minute 51, vérifie la hausse puis
+la conserve après amélioration collective ou revient à 23 °C sans réponse.
+Le second compare des entrées fictives de 37 W et 30 W puis confirme le
+retour. Les tests couvrent aussi deux votes, la surchauffe, la réserve,
+les données manquantes, l'arrêt pour inconfort, un gain nul et le redémarrage.

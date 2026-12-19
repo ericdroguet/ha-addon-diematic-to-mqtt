@@ -41,7 +41,7 @@ class Reference:
         while self.holes and self.samples[0][0] >= self.holes[0][1]:
             self.holes.popleft()
 
-    def compare(self, controller, rows, before, now, *, planner_reason=None):
+    def compare(self, controller, rows, before, now, *, planner_reason=None, collective=False):
         evidence = {}
         if controller.supervised_trial_locked:
             status = controller.supervised_trial_status()
@@ -115,7 +115,8 @@ class Reference:
             remaining = ended + RETRY_AFTER_POOR_S - now
             if remaining > 0:
                 evidence["retry_remaining_s"] = remaining
-                return hold("energie_defavorable_dans_un_contexte_comparable")
+                if not collective:
+                    return hold("energie_defavorable_dans_un_contexte_comparable")
 
         cycles = controller.circuit_cycles
         unknown = fresh_remaining = 0
@@ -163,7 +164,14 @@ class Reference:
         if not probe.enabled:
             return hold("regulation_desactivee")
         order = report.get("order") or {}
+        if collective and evidence.get("retry_remaining_s", 0) > 0 and order.get("want") == 22.5:
+            return hold("energie_defavorable_dans_un_contexte_comparable")
         candidate = (order.get("regime") == "day" and order.get("before") == 23
                      and order.get("want") == 22.5 and not order.get("energy_return"))
+        if (collective and order.get("regime") == "day" and order.get("before") == 23
+                and order.get("want") == 23.5 and len(order.get("votes", [])) >= 3
+                and not order.get("energy_return")):
+            return dict(evidence, reason=report["adaptive_circuit"]["reason"],
+                        candidate=23.5, votes=order["votes"])
         return dict(evidence, reason=report["adaptive_circuit"]["reason"],
                     candidate=22.5 if candidate else None)
