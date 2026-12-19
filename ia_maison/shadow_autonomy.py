@@ -3,6 +3,8 @@ from collections import deque
 from pathlib import Path
 
 import circuit_c
+import inertia
+from shadow_schedule import emitter_profiles, outlook
 import house_control as h
 from circuit_shadow import Reference
 
@@ -24,10 +26,14 @@ class SimulatedBridge:
 class AutonomousReplay(h.Coordinator):
     """Use a dedicated simulation ledger, never an installed trial permission."""
 
-    def __init__(self, directory, schedule, *, memory=None):
+    def __init__(self, directory, schedule, *, memory=None, inventory=None):
+        self.profiles = emitter_profiles(inventory) if inventory is not None else {}
+        self.inertia = inertia.Inertia()
+        self.outlook = {}
+        self.protected = {}
         config = circuit_c.Settings(minimum=22.5, maximum=23., schedule=schedule)
         super().__init__(Path(directory) / "offline-autonomy.json", SimulatedBridge(),
-                         enabled=False, adaptive_c=config,
+                         enabled=False, adaptive_c=config, valeric_danfoss=True,
                          circuit_c_ambient_sources={h.SALON: h.SALON})
         self.reference = Reference(memory=memory)
         self.refresh_mode()
@@ -63,7 +69,18 @@ class AutonomousReplay(h.Coordinator):
 
     def plan(self, rows, clean, now, *, record=True):
         report = super().plan(rows, clean, now, record=record)
+        rates = self.inertia.report() if h.sunlight(report.get("weather", {})) == "nuit" else {}
+        predictions = outlook(rows, now, self.profiles, night_rates=rates)
+        protected = {eid: item for eid, item in predictions.items() if item["protect"]}
+        if record:
+            self.outlook, self.protected = predictions, protected
+            self.explanation["upcoming"] = protected
         order = report.get("order") or {}
+        if protected and order.get("eid") == h.DAY and order.get("want") == 22.5 and not order.get("energy_return"):
+            report.update(order=None, reason="remontee_programmee_a_preserver")
+            report["adaptive_circuit"]["reason"] = report["reason"]
+            self.explanation.update(reason=report["reason"], candidate=None)
+            return report
         if not self.authorized and not order.get("energy_return"):
             report.update(order=None, reason="simulation_desactivee")
         elif order and order.get("eid") != h.DAY:
@@ -92,11 +109,31 @@ class AutonomousReplay(h.Coordinator):
         report.update(before)
         super().plan_circuit(rows, report, now, False)
 
+    def check_retained_circuit(self, rows, now, reread, *, can_dispatch=True):
+        records = self.data.get("circuit_c", {})
+        day = records.get("day", {})
+        guard = day.get("retained_comfort")
+        if self.protected and guard and not guard.get("return_reason"):
+            guard = dict(guard, return_reason="remontee_programmee_a_preserver")
+            self.store(circuit_c=dict(records, day=dict(day, retained_comfort=guard)))
+        return super().check_retained_circuit(rows, now, reread, can_dispatch=can_dispatch)
+
+    def advance_circuit(self, rows, now, reread):
+        order = self.data.get("order") or {}
+        if (self.protected and self.data.get("phase") == "active"
+                and order.get("before") == 23 and order.get("want") == 22.5):
+            self.circuit_trial = None
+            self.restore_circuit(order, self.data["circuit_command"],
+                                 "remontee_programmee_a_preserver", now, rows, reread)
+            return
+        super().advance_circuit(rows, now, reread)
+
     def filtered_cycles(self, cycles):
         return [c for c in cycles if not any(c["start"] < end and c["next_start"] > start
                                              for start, end in self.baseline_gaps)]
 
     def step(self, rows, clean, now, reread=None, *, cycles=()):
+        self.inertia.observe(now, clean, self.profiles)
         # Do not let the next poll reintroduce a disqualified cycle on confirmation.
         if self.data.get("phase") in ("pending", "active"):
             cycles = self.filtered_cycles(cycles)

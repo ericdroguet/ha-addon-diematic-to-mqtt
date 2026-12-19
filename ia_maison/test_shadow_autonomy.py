@@ -134,3 +134,40 @@ class AutonomousTest(CircuitFixture, unittest.TestCase):
         self.assertFalse(self.house.enabled)
         self.reopen()
         self.assertFalse(self.house.enabled)
+
+    def prepare_later_comfort(self, start="13:30", temperature=20.):
+        self.test_zone = next(eid for eid in h.DANFOSS if eid != h.SALON)
+        room = self.rows[self.test_zone]["attributes"]
+        room.update(temperature=19., away_setpoint=19., current_temperature=temperature,
+                    schedule={d: [start+"-22:00"] for d in h.DAYS})
+        self.house.activate(self.origin)
+        return room
+
+    def test_upcoming_comfort_prevents_reduction_without_changing_targets(self):
+        room = self.prepare_later_comfort()
+        self.assertIsNone(self.advance_to(0, 60))
+        self.assertEqual(self.house.explanation["reason"], "remontee_programmee_a_preserver")
+        self.assertEqual(self.house.protected[self.test_zone]["deficit"], 1.5)
+        self.assertEqual(room["temperature"], 19.)
+        self.assertEqual(room["at_home_setpoint"], 21.5)
+
+    def test_future_target_already_reached_does_not_veto(self):
+        self.prepare_later_comfort(temperature=21.6)
+        self.assertEqual(self.advance_to(0, 60), 51)
+
+    def test_imminent_comfort_restores_confirmed_step_before_program_change(self):
+        self.prepare_later_comfort(start="14:30")
+        self.assertEqual(self.advance_to(0, 55), 51)
+        self.pending = self.actions[0]
+        self.apply_command()
+        for minute in range(52, 60):
+            self.tick(minute)
+            self.assertEqual(len(self.actions), 1)
+        self.tick(60)
+        self.assertEqual([a["target"] for a in self.actions], [225, 230])
+        self.assertEqual(self.house.data["reason"], "remontee_programmee_a_preserver")
+        self.assertEqual(self.actions[1]["owner"], self.actions[0]["id"])
+        self.pending = self.actions[-1]
+        self.apply_command()
+        self.tick(61)
+        self.assertEqual(self.house.data["phase"], "idle")

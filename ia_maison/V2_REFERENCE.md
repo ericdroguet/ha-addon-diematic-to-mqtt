@@ -123,3 +123,35 @@ qu'enregistrer les commandes en mémoire. Il ne faut jamais y copier un journal 
 La correction du journal est testée avec une valeur Ève contradictoire et une
 source Icon absente, périmée ou invalide. Une température affichable ne suffit
 pas à établir les deux rapports indépendants requis pour la décision.
+
+## Rejeu des prochaines plages de confort
+
+Base c2766232be35d1a6b5b961a8b23de2d204cc9da8. Ajout limité au simulateur.
+Les fichiers privés et les historiques restent hors du dépôt. Depuis `ia_maison`,
+lancer `python -m unittest -v test_shadow_schedule test_shadow_autonomy`.
+
+Le paramètre facultatif `inventory` de `AutonomousReplay` reçoit un dictionnaire de
+schéma 1. Sa section `rooms` contient les identifiants Danfoss et les nombres
+`manual_emitters` et `controlled_emitters` connus. Les notes descriptives et les
+autres zones ne sont jamais interprétées comme des puissances.
+
+La présence d'un émetteur manuel et la circulation confirmée indiquent seulement
+une émission possible. Un nombre inconnu ne vaut pas zéro. Le programme Danfoss est lu séparément pour chaque zone.
+La projection par pièce est accessible dans `outlook` et les pièces qui motivent
+le maintien du palier dans `explanation["upcoming"]`.
+
+Hypothèse à évaluer sur davantage de journées : si la température est inférieure
+à la prochaine cible et que la plage commence dans les 90 minutes de l'essai,
+le simulateur évite une nouvelle baisse. Il peut aussi demander le retour du
+palier dont il détient la commande en respectant les contrôles du coordinateur.
+À cible déjà atteinte, cette règle ne s'oppose plus à une baisse. Les autres
+contrôles restent nécessaires, y compris à la dernière relecture.
+
+La nuit, avec au moins trois fenêtres de chauffe du modèle d'inertie, le délai
+indicatif est le déficit divisé par la vitesse moyenne positive de remontée.
+Il peut étendre la protection jusqu'à trois heures. Le modèle apprend uniquement
+à partir de données nettoyées fournies au fil du rejeu. Sa vitesse n'est ni
+validée pour la journée, ni une garantie de confort. La version actuelle ne
+commande pas les têtes, ne change pas les horaires et ne relève pas la consigne
+du circuit au-dessus de 23 °C. Pour revenir au comportement antérieur dans le
+banc, utiliser le commit de base avec un nouveau répertoire de simulation.
