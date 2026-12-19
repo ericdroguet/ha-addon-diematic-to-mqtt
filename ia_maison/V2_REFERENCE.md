@@ -155,3 +155,38 @@ validée pour la journée, ni une garantie de confort. La version actuelle ne
 commande pas les têtes, ne change pas les horaires et ne relève pas la consigne
 du circuit au-dessus de 23 °C. Pour revenir au comportement antérieur dans le
 banc, utiliser le commit de base avec un nouveau répertoire de simulation.
+
+## Coordination en simulation
+
+Base a1201001e0b2c141df1a99fedd1db31fd17e6876. Depuis `ia_maison`, lancer
+`python -m unittest -v test_shadow_coordination test_shadow_autonomy`.
+Extension hors image Docker, sans accès à HA. Aucun changement de version
+de l'add-on. Revenir au commit de base pour reproduire le banc précédent.
+
+Le banc reprend l'ordre choisi par le coordinateur existant et filtre les
+propositions avant la relecture. Le suivi d'une commande en cours et les
+restitutions attribuées passent avant une nouvelle correction.
+
+- Danfoss. Si le départ atteint 43 °C et que les contrôles du coordinateur
+  autorisent une correction locale, une seule zone peut recevoir un essai
+  de +0,5 °C, limité à 20 minutes et à la fin de la plage de confort. La cible
+  de confort reste celle du programme. Une réponse simulée au service ne prouve
+  pas le changement. Le relevé suivant doit confirmer la valeur, son horodatage
+  et le contexte. Un retour manuel est préservé. En l'absence de confirmation,
+  le coordinateur conserve l'incident après redémarrage.
+- Circuit C. L'essai de baisse reste borné à 23 vers 22,5 °C et à la
+  restitution correspondante. Trois zones en demande et en déficit d'au
+  moins 0,45 °C avec un départ sous 43 °C motivent un diagnostic du circuit.
+  Il ne s'agit pas d'une autorisation de dépasser 23 °C.
+- Wilo. Le test recherche un débit quasi nul (au plus 0,15 m³/h) ou un débit
+  sous 1,3 m³/h avec au moins trois zones en déficit et un écart départ-retour
+  d'au moins 5 °C. Trois acquisitions distinctes sur au moins 90 secondes
+  avec un compteur de vie qui progresse motivent une vérification de la
+  distribution. Ces seuils sont expérimentaux. La signature ne prouve pas
+  un défaut du circulateur et ne modifie aucun réglage de pompe.
+
+Le journal privé `offline_decisions` conserve les 120 dernières transitions,
+les propositions et les commandes envoyées au pont fictif. La phase indique
+si une relecture est attendue. Une confirmation de consigne ne prouve pas
+l'ouverture mécanique de la vanne ou une économie. Le banc ne fabrique pas
+d'historique Danfoss pour récupérer une commande dont la propriété est perdue.

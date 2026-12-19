@@ -4,6 +4,8 @@ from pathlib import Path
 
 import circuit_c
 import inertia
+from uuid import uuid4
+from shadow_coordination import Coordination
 from shadow_schedule import emitter_profiles, outlook
 import house_control as h
 from circuit_shadow import Reference
@@ -15,6 +17,20 @@ class SimulatedBridge:
 
     def clear(self):
         return True
+
+    def write(self, eid, target, baseline):
+        if eid not in h.DANFOSS or target not in (baseline, round(baseline+.5, 1)) or not 5 <= target <= 24:
+            raise ValueError("outside replay bounds")
+        receipt = uuid4().hex
+        self.commands.append(dict(eid=eid, target=target, baseline=baseline, id=receipt))
+        return {eid: receipt}
+
+    def read_confirmation(self, eid):
+        # The next independent snapshot must confirm both context and value.
+        return {}
+
+    def danfoss_history(self, eid, start, end):
+        return None
 
     def write_circuit(self, topic, payload):
         if (payload["regime"] != "day" or
@@ -36,6 +52,7 @@ class AutonomousReplay(h.Coordinator):
                          enabled=False, adaptive_c=config, valeric_danfoss=True,
                          circuit_c_ambient_sources={h.SALON: h.SALON})
         self.reference = Reference(memory=memory)
+        self.coordination = Coordination()
         self.refresh_mode()
         self.explanation = {}
         self.baseline_gaps = ()
@@ -80,11 +97,13 @@ class AutonomousReplay(h.Coordinator):
             report.update(order=None, reason="remontee_programmee_a_preserver")
             report["adaptive_circuit"]["reason"] = report["reason"]
             self.explanation.update(reason=report["reason"], candidate=None)
-            return report
-        if not self.authorized and not order.get("energy_return"):
-            report.update(order=None, reason="simulation_desactivee")
-        elif order and order.get("eid") != h.DAY:
-            report.update(order=None, reason="correction_locale_hors_simulation")
+        selection = self.coordination.choose(self, rows, report, now, record)
+        if record:
+            self.explanation["coordination"] = selection
+        elif not selection["allow"]:
+            self.explanation["recheck_reason"] = selection["reason"]
+        if not selection["allow"] and report.get("order"):
+            report.update(order=None, duty="aucune", reason=selection["reason"])
         return report
 
     def plan_circuit(self, rows, report, now, record, *, return_only=False):
@@ -118,6 +137,10 @@ class AutonomousReplay(h.Coordinator):
             self.store(circuit_c=dict(records, day=dict(day, retained_comfort=guard)))
         return super().check_retained_circuit(rows, now, reread, can_dispatch=can_dispatch)
 
+    def independent_local_allowed(self, rows, eid, now, required=()):
+        # Loss of authority makes an owned local correction due for return.
+        return self.authorized and super().independent_local_allowed(rows, eid, now, required)
+
     def advance_circuit(self, rows, now, reread):
         order = self.data.get("order") or {}
         if (self.protected and self.data.get("phase") == "active"
@@ -133,6 +156,8 @@ class AutonomousReplay(h.Coordinator):
                                              for start, end in self.baseline_gaps)]
 
     def step(self, rows, clean, now, reread=None, *, cycles=()):
+        self.explanation = {}
+        previous_count = len(self.backend.commands)
         self.inertia.observe(now, clean, self.profiles)
         # Do not let the next poll reintroduce a disqualified cycle on confirmation.
         if self.data.get("phase") in ("pending", "active"):
@@ -142,6 +167,19 @@ class AutonomousReplay(h.Coordinator):
             self.circuit_trial = None
         result = super().step(rows, clean, now, reread, cycles=cycles)
         self.refresh_mode()
+        decision = self.explanation.get("coordination")
+        if decision and not self.error and self.data.get("reason") != "journal_illisible_preserve":
+            sent = len(self.backend.commands) > previous_count
+            decision.update(phase=self.data["phase"], sent=sent,
+                            blocker=self.explanation.get("recheck_reason") or self.last.get("dispatch_blocker"))
+            if sent:
+                cmd = self.backend.commands[-1]
+                decision["sent_to"] = cmd.get("eid", h.DAY)
+                decision["sent_target_c"] = cmd["target"] if "eid" in cmd else cmd["target"]/10
+            records = self.data.get("offline_decisions", [])
+            keys = ("lever", "reason", "phase", "sent", "room", "target", "blocker", "demand_rooms")
+            if sent or not records or any(records[-1].get(k) != decision.get(k) for k in keys):
+                self.store(offline_decisions=(records + [dict(decision, at=now)])[-120:])
         if self.reference.memory is not None:
             day = self.data.get("circuit_c", {}).get("day", {})
             self.reference.memory.record(day.get("validated"), now)
