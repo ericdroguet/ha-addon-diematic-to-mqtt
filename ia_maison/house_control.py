@@ -2449,7 +2449,7 @@ class Coordinator:
         forecast = n(report["weather"].get("outside_30m"))
         recent=[sample[3] for sample in history if start<=sample[0] and 0<=now-sample[0]<=15*60]
         stable_lowering = circuit_c.stable_at_target(rooms,recent,now)
-        if len(votes)>=3 and all(gap>=-.35 for gap in gaps.values()):
+        if len(votes)>=3 and not any(circuit_c.blocks_raise(r, .35) for r in rooms.values()):
             if report["order"] is not None:
                 status["reason"] = "correction_locale_prioritaire_eau_disponible"
                 return
@@ -2814,7 +2814,7 @@ class Coordinator:
                     {key:r["target"] for key,r in latest_rooms.items()},config,rooms=latest_rooms))
                 or order["want"]<order["before"] and any(
                     r["gap"]>(0 if order.get("stable_at_target") else .30) for r in latest_rooms.values())
-                or order["want"]>order["before"] and any(r["gap"]<-.5 for r in latest_rooms.values())):
+                or order["want"]>order["before"] and any(circuit_c.blocks_raise(r, .5) for r in latest_rooms.values())):
                 reason = "conservation_circuit_non_confirmee_a_la_relecture"
                 self.last["adaptive_circuit"]["recheck"] = {**ambient, "reason":reason if check=="ok" else check}
                 result = None

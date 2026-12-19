@@ -47,7 +47,12 @@ class SimulatedBridge:
 class AutonomousReplay(h.Coordinator):
     """Use a dedicated simulation ledger, never an installed trial permission."""
 
-    def __init__(self, directory, schedule, *, memory=None, inventory=None, collective=False, pump=False):
+    def __init__(self, directory, schedule, *, memory=None, inventory=None, collective=False, pump=False,
+                 secondary=()):
+        self.secondary = frozenset(secondary)
+        if not self.secondary.issubset(set(h.DANFOSS) - {h.SALON}):
+            raise ValueError("zone secondaire inconnue ou source principale")
+        self.surplus_history = {eid: deque(maxlen=400) for eid in self.secondary}
         self.pump = PumpReplay() if pump is True else None
         self.collective = collective is True
         self.profiles = emitter_profiles(inventory) if inventory is not None else {}
@@ -63,6 +68,60 @@ class AutonomousReplay(h.Coordinator):
         self.refresh_mode()
         self.explanation = {}
         self.baseline_gaps = ()
+
+    def idle_reading(self, rows, eid, now):
+        row = h.fresh(rows, eid, now, circuit_c.COMFORT_WINDOW)
+        attrs = h.a(row)
+        at = h.stamp(row.get("last_reported"))
+        temp = h.n(attrs.get("current_temperature"))
+        goal = h.n(attrs.get("temperature"))
+        plan = h.danfoss_schedule(rows, eid, now)
+        if (not plan or plan[1] != goal or not self.collective or not self.authorized or at is None or not 0 <= now-at <= 900
+                or attrs.get("restored") or attrs.get("temperature_unit", "°C") != "°C"
+                or row.get("state") != "auto" or attrs.get("room_state") != "Normal"
+                or h.state(rows, h.DANFOSS[eid]) != "schedule" or attrs.get("hvac_action") != "idle"
+                or (row.get("context") or {}).get("user_id")
+                or self.profiles.get(eid, {}).get("manual_emitters")
+                or goal is None or temp is None or not 16 <= goal <= 19 or not goal < temp <= 20):
+            return None
+        return at, goal, temp
+
+    def track_surplus(self, rows, now):
+        for eid, history in self.surplus_history.items():
+            value = self.idle_reading(rows, eid, now)
+            if value is None:
+                history.clear()
+                continue
+            if history:
+                last, at, goal, temp = history[-1]
+                if (not 0 < now-last <= 90 or value[0] < at or value[1] != goal
+                        or value[0] == at and value[2] != temp):
+                    history.clear()
+            history.append((now, *value))
+            while len(history) > 1 and history[1][0] <= now-900:
+                history.popleft()
+
+    def rooms_for_circuit(self, rows, now, probe):
+        rooms, missing = super().rooms_for_circuit(rows, now, probe)
+        order = self.data.get("order") or {}
+        for eid, history in self.surplus_history.items():
+            room = rooms.get(eid)
+            if not room or room["gap"] >= -.35:
+                continue
+            if order.get("want") == 23.5 and (order.get("gaps") or {}).get(eid, 0) < -.35:
+                room["stable_idle_surplus"] = False
+            value = self.idle_reading(rows, eid, now)
+            if (not value or not history or history[0][0] > now-900
+                    or history[-1][0] != now or history[-1][1:] != value
+                    or len({at for _, at, _, _ in history if at >= now-900}) < 2
+                    or value[2] > min(v[3] for v in history)+.100001):
+                continue
+            if order.get("want") == 23.5:
+                initial = (order.get("gaps") or {}).get(eid)
+                if initial is None or initial >= -.35 or room["gap"] < initial-.100001:
+                    continue
+            room["stable_idle_surplus"] = True
+        return rooms, missing
 
     def refresh_mode(self):
         day = self.data.get("circuit_c", {}).get("day", {})
@@ -105,6 +164,12 @@ class AutonomousReplay(h.Coordinator):
             report["adaptive_circuit"]["reason"] = report["reason"]
             self.explanation.update(reason=report["reason"], candidate=None)
         selection = self.coordination.choose(self, rows, report, now, record)
+        if self.secondary and self.collective:
+            rooms, missing = self.rooms_for_circuit(rows, now, report["salon_probe"])
+            selection["stable_idle"] = sorted(e for e,r in rooms.items() if r.get("stable_idle_surplus"))
+            selection["excess_veto"] = sorted(e for e,r in rooms.items() if circuit_c.blocks_raise(r, .35))
+            if missing and order.get("want") == 23.5:
+                selection.update(lever="hold", reason="couverture_collective_incomplete", allow=False, target=None)
         pump_phase = self.data.get("pump_experiment", {}).get("phase")
         if pump_phase in ("trial", "returning", "uncertain") and not order.get("energy_return"):
             selection.update(lever="wilo", reason="verification_palier_wilo", allow=False, target=None)
@@ -172,6 +237,7 @@ class AutonomousReplay(h.Coordinator):
 
     def step(self, rows, clean, now, reread=None, *, cycles=(), pump_level=None):
         self.explanation = {}
+        self.track_surplus(rows, now)
         previous_count = len(self.backend.commands)
         self.inertia.observe(now, clean, self.profiles)
         # Do not let the next poll reintroduce a disqualified cycle on confirmation.
@@ -205,7 +271,8 @@ class AutonomousReplay(h.Coordinator):
                 decision["sent_to"] = cmd.get("eid", h.DAY)
                 decision["sent_target_c"] = cmd["target"] if "eid" in cmd else cmd["target"]/10
             records = self.data.get("offline_decisions", [])
-            keys = ("lever", "reason", "phase", "sent", "room", "target", "blocker", "demand_rooms")
+            keys = ("lever", "reason", "phase", "sent", "room", "target", "blocker", "demand_rooms",
+                    "stable_idle", "excess_veto")
             if sent or not records or any(records[-1].get(k) != decision.get(k) for k in keys):
                 self.store(offline_decisions=(records + [dict(decision, at=now)])[-120:])
         if self.reference.memory is not None:

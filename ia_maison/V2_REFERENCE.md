@@ -235,3 +235,35 @@ la conserve après amélioration collective ou revient à 23 °C sans réponse.
 Le second compare des entrées fictives de 37 W et 30 W puis confirme le
 retour. Les tests couvrent aussi deux votes, la surchauffe, la réserve,
 les données manquantes, l'arrêt pour inconfort, un gain nul et le redémarrage.
+
+## Chambre secondaire déjà au-dessus de sa cible
+
+Base b349aa910102e5448a693abbcf7bde4b793cc81d. Auparavant un excédent
+de plus de 0,35 °C suffisait à bloquer une hausse collective. Dans le
+simulateur uniquement, passer `collective=True, secondary=[...]` à
+`AutonomousReplay` avec les identifiants locaux explicitement choisis.
+La liste est vide par défaut. La source principale reste exclue. Utiliser
+un nouveau répertoire de simulation sans ces options pour le repli.
+
+`shadow_autonomy.py` vérifie le programme, l'absence de demande et une
+consigne de 16 à 19 °C, sans émetteur manuel connu dans la zone. Il faut
+15 minutes de suivi continu (90 secondes maximum entre observations),
+au moins deux rapports distincts dans les 15 dernières minutes et une
+température au plus égale à 20 °C, au plus 0,1 °C au-dessus du minimum
+récent. Ce plafond et cette tolérance sont expérimentaux. La chaleur
+peut provenir d'autres pièces. La cause reste indéterminée.
+
+`house_control.py` et `circuit_c.py` consultent le même contrôle au départ,
+pendant l'essai et à la relecture. Seul le simulateur fournit l'exception.
+La température et l'écart réels restent utilisés, notamment pour la baisse,
+les demandes et les bilans. Une pièce encore en excédent qui perd son
+exception pendant l'essai reprend son veto. La hausse de température est
+aussi limitée à 0,1 °C par rapport au début de l'essai. Les autres critères
+de hausse restent nécessaires. Le journal indique `stable_idle` et
+`excess_veto`. Aucune dérogation liée au seul nom d'une pièce.
+
+`python -m unittest test_shadow_collective` vérifie notamment un excédent
+stable de 0,6 °C, le maintien du vrai écart, la demande à la relecture,
+le dépassement du plafond, la perte de stabilité et un horodatage figé.
+Les scénarios sont synthétiques. Aucun changement de programme, d'image
+installée ou d'autorisation sur la maison.
