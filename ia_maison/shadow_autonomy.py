@@ -7,6 +7,7 @@ import inertia
 from uuid import uuid4
 from shadow_coordination import Coordination
 from shadow_pump import PumpReplay
+from shadow_reports import Publications
 from shadow_schedule import emitter_profiles, outlook
 import house_control as h
 from circuit_shadow import Reference
@@ -53,6 +54,7 @@ class AutonomousReplay(h.Coordinator):
         if not self.secondary.issubset(set(h.DANFOSS) - {h.SALON}):
             raise ValueError("zone secondaire inconnue ou source principale")
         self.surplus_history = {eid: deque(maxlen=400) for eid in self.secondary}
+        self.publications = Publications()
         self.pump = PumpReplay() if pump is True else None
         self.collective = collective is True
         self.profiles = emitter_profiles(inventory) if inventory is not None else {}
@@ -104,6 +106,10 @@ class AutonomousReplay(h.Coordinator):
     def rooms_for_circuit(self, rows, now, probe):
         rooms, missing = super().rooms_for_circuit(rows, now, probe)
         order = self.data.get("order") or {}
+        for eid, status in self.publications.check(rows, now, False).items():
+            if status["issue"] and eid in rooms:
+                del rooms[eid]
+                missing.append(eid)
         for eid, history in self.surplus_history.items():
             room = rooms.get(eid)
             if not room or room["gap"] >= -.35:
@@ -151,6 +157,8 @@ class AutonomousReplay(h.Coordinator):
         self.reference.reset()
 
     def plan(self, rows, clean, now, *, record=True):
+        clocks = self.publications.check(rows, now, record)
+        issues = {eid:item["issue"] for eid,item in clocks.items() if item["issue"]}
         report = super().plan(rows, clean, now, record=record)
         rates = self.inertia.report() if h.sunlight(report.get("weather", {})) == "nuit" else {}
         predictions = outlook(rows, now, self.profiles, night_rates=rates)
@@ -158,6 +166,7 @@ class AutonomousReplay(h.Coordinator):
         if record:
             self.outlook, self.protected = predictions, protected
             self.explanation["upcoming"] = protected
+            self.explanation["publications"] = clocks
         order = report.get("order") or {}
         if protected and order.get("eid") == h.DAY and order.get("want") == 22.5 and not order.get("energy_return"):
             report.update(order=None, reason="remontee_programmee_a_preserver")
@@ -170,6 +179,11 @@ class AutonomousReplay(h.Coordinator):
             selection["excess_veto"] = sorted(e for e,r in rooms.items() if circuit_c.blocks_raise(r, .35))
             if missing and order.get("want") == 23.5:
                 selection.update(lever="hold", reason="couverture_collective_incomplete", allow=False, target=None)
+        if issues and self.data.get("phase") == "idle" and not order.get("energy_return"):
+            selection["report_issues"] = issues
+            if order.get("eid") in issues or order.get("eid") == h.DAY:
+                selection.update(lever="hold", reason="publication_danfoss_non_confirmee",
+                                 allow=False, target=None)
         pump_phase = self.data.get("pump_experiment", {}).get("phase")
         if pump_phase in ("trial", "returning", "uncertain") and not order.get("energy_return"):
             selection.update(lever="wilo", reason="verification_palier_wilo", allow=False, target=None)
@@ -189,6 +203,32 @@ class AutonomousReplay(h.Coordinator):
         if not record:
             # Final read is the native coordinator's own check against the
             # original baseline. It cannot append or qualify another sample.
+            return
+        # A missing publication alone is an unknown interval. A change in
+        # programme, actuator state or water context still invalidates evidence.
+        issues = {eid:item["issue"] for eid,item in self.publications.check(rows, now, False).items()
+                  if item["issue"]}
+        water = h.circuit_observation(rows, report, self.adaptive_c, now)[0] if issues else None
+        prior = self.reference.samples[-1] if self.reference.samples else None
+        if (issues and prior and water and self.authorized and not before.get("order")
+                and 0 < now-prior[0] <= self.reference.max_break
+                and (water["current"], water["owner"], water["bridge"]["gate"]) == prior[1][:3]
+                and list(water["pump_settings"]) == prior[1][3]["hydraulic"]
+                and list(water["signature"]) == prior[1][3]["policy"]
+                and water["sun"] == prior[1][3]["sun"] and abs(water["outside"]-prior[2]) <= 2
+                and not self.stop_c and not self.wilo_hydraulic_pending and self.data["phase"] == "idle"
+                and set(issues.values()) <= {"missing_or_invalid_last_reported", "stale_report"}
+                and report["adaptive_circuit"]["reason"] in ("attente_reference_confort_eau_et_cycles",
+                    "couverture_pieces_ou_fin_du_regime", "source_ambiante_indisponible",
+                    "reference_de_circuit_a_reconstituer", "couverture_des_pieces_incomplete")
+                and all((h.danfoss_schedule(rows, eid, now) or (None,None))[1] == room["target"]
+                        and h.setpoint(rows.get(eid,{}), eid) == room["target"]
+                        for eid,room in prior[3].items())):
+            self.reference.interrupted = True
+            self.explanation = dict(candidate=None, reason="publication_danfoss_absente",
+                                    unknown_s=now-self.reference.samples[-1][0])
+            if (report.get("order") or {}).get("eid") == h.DAY:
+                report.update(order=None, reason=self.explanation["reason"])
             return
         self.explanation = self.reference.compare(
             self, rows, before, now, collective=self.collective, planner_reason=report["adaptive_circuit"]["reason"])
@@ -272,7 +312,7 @@ class AutonomousReplay(h.Coordinator):
                 decision["sent_target_c"] = cmd["target"] if "eid" in cmd else cmd["target"]/10
             records = self.data.get("offline_decisions", [])
             keys = ("lever", "reason", "phase", "sent", "room", "target", "blocker", "demand_rooms",
-                    "stable_idle", "excess_veto")
+                    "stable_idle", "excess_veto", "report_issues")
             if sent or not records or any(records[-1].get(k) != decision.get(k) for k in keys):
                 self.store(offline_decisions=(records + [dict(decision, at=now)])[-120:])
         if self.reference.memory is not None:

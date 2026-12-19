@@ -267,3 +267,41 @@ stable de 0,6 °C, le maintien du vrai écart, la demande à la relecture,
 le dépassement du plafond, la perte de stabilité et un horodatage figé.
 Les scénarios sont synthétiques. Aucun changement de programme, d'image
 installée ou d'autorisation sur la maison.
+
+## Publications Danfoss à température constante
+
+Base 63c216b845e3903f4910a14dd97404bc6be6966e. La collecte de
+`house_control.py` récupérait déjà des heures de publication dans le cache
+Home Assistant. Une date de changement récente pouvait cependant empêcher
+cette récupération lorsque la réponse REST omettait `last_reported`.
+Dans la configuration Danfoss avec Icon et remplacement des anciennes têtes,
+les horloges absentes sont désormais demandées ensemble dans le même rendu
+local, même si `last_updated` est récent. Aucune interrogation directe des
+thermostats. Le contexte, la valeur d'état et la date de mise à jour doivent
+correspondre exactement, sans doublon ni date future. Dans `app.py`, les
+nouvelles observations distinguent la source et gardent les deux dates
+en secondes Unix, sans déduire une publication de l'âge arrondi. Les
+anciennes archives restent inchangées.
+
+Dans `shadow_autonomy.py`, le simulateur vérifie les horloges par zone
+avec `shadow_reports.py`. Le nombre de publications distinctes sur 15 minutes,
+leur provenance, leur âge et les anomalies sont dans `explanation["publications"]`.
+Les transitions de blocage figurent dans `offline_decisions`. Les relectures
+ne créent aucune preuve supplémentaire. Un changement de valeur sous le
+même horodatage ou un retour en arrière invalide la série. Une date de
+changement seule ne suffit pas à autoriser un nouvel ordre sur la pièce
+concernée ou un palier collectif. Les restitutions restent sous contrôle
+du coordinateur. Une interruption brève compatible suit la même règle de
+reprise que la référence du circuit. La durée inconnue et les cycles qui
+la traversent sont exclus.
+
+Lancer `python -m unittest test_shadow_reports`. Avec des publications toutes
+les cinq minutes et des cycles de dix minutes, l'essai synthétique démarre
+à 55 minutes. Une date absente au passage de la minute 54 donne deux minutes
+inconnues et une décision à 70 minutes. Une horloge figée interdit le départ.
+Ces cas diffèrent du scénario à cycles de 17 minutes. Une publication HA
+atteste l'activité de l'intégration, sans certifier une acquisition physique
+indépendante. Le simulateur reste hors image. Les changements de collecte et
+d'archivage nécessiteraient une construction et une installation distinctes.
+Pour comparer au comportement antérieur, rejouer depuis la base indiquée
+avec un répertoire séparé. Aucun déploiement associé.

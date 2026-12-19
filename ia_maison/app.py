@@ -22,7 +22,7 @@ import heating_history
 import heating_observations
 import heating_local_decision
 import heating_trial_status
-from house_control import Coordinator, Backend as HouseBackend, legacy_journals_clear, refresh_room_reports
+from house_control import DANFOSS, Coordinator, Backend as HouseBackend, legacy_journals_clear, refresh_room_reports
 from circuit_c import Settings as CircuitSettings
 from supervised_transport import _safe_opener
 from active_control import Controller as ActiveController, Backend as ActiveBackend
@@ -197,6 +197,11 @@ def clean(raw, now):
         elif state is None and not attrs:
             quality = "unsupported_state"
         out[eid] = {"s": state, "a": attrs, "age": age, "q": quality}
+        if eid in DANFOSS:
+            # Preserve exact clocks. Rounded age cannot distinguish publications.
+            out[eid]["report_source"] = "last_reported" if r.get("last_reported") else "last_updated_fallback"
+            out[eid]["reported_at"] = timestamp(r.get("last_reported"))
+            out[eid]["updated_at"] = timestamp(r.get("last_updated"))
         if r.get("ia_report_source")=="ha_live_state":
             out[eid]["report_source"]="ha_live_state"
         if eid in ("sensor.boiler_max_temp","number.boiler_max_temp_set","switch.chauffe_eau","sensor.chauffe_eau_puissance","sensor.fioul_remplissage_cuve_corrige","sensor.fioul_stock_physique_estime"):
