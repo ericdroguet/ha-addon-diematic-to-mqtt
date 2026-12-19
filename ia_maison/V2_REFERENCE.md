@@ -305,3 +305,41 @@ indépendante. Le simulateur reste hors image. Les changements de collecte et
 d'archivage nécessiteraient une construction et une installation distinctes.
 Pour comparer au comportement antérieur, rejouer depuis la base indiquée
 avec un répertoire séparé. Aucun déploiement associé.
+
+## Anticipation du confort du matin en simulation
+
+Base 718d56041c3ff57bf17bf3bb8b7f1bf17a05442b. La prévision existante protège
+la remontée en refusant certaines baisses du circuit. Dans `shadow_autonomy.py`,
+une option ajoute une cible locale virtuelle avant le début du programme.
+Pour chaque zone choisie, passer ses changements HA ordonnés à
+`shadow_morning.mornings(events)`, puis le dictionnaire des séries par entité à
+`AutonomousReplay(..., mornings=series)`. Utiliser un répertoire de simulation
+séparé et activer le rejeu. Omettre cette option sur un nouveau rejeu pour
+retrouver le comportement précédent. Aucun transport ni modification HA.
+
+`shadow_morning.py` retient les reprises automatiques du matin entre 4 h et
+10 h proches du début déclaré, sans changement de consigne avant le premier
+relevé à la cible. Une montée inachevée ne fournit pas de durée. Comparer
+uniquement les matins terminés avant la décision dans les 30 jours précédents,
+à consignes identiques et température initiale à 0,3 °C près. Trois jours
+distincts au minimum, médiane plafonnée à trois heures. Le nombre de jours,
+la médiane et le plafonnement figurent dans `explanation["morning"]`.
+Les matinées sans atteinte sont exclues, ce qui peut sous-estimer le délai.
+La météo, le soleil et les apports internes des jours passés ne sont pas
+normalisés. L'heure calculée est une hypothèse à évaluer.
+
+Le banc exige notamment des publications fraîches, une tendance sur au
+moins 15 minutes, la nuit, la circulation confirmée et un départ d'au moins
+43 °C. Une montée spontanée d'au moins 0,2 °C diffère le départ sauf dans
+les 15 dernières minutes. La cible virtuelle est celle du programme dans
+la limite de 21,5 °C. Elle cesse à l'atteinte de la cible, à la transition
+horaire ou sur perte des conditions. Une dérogation est prioritaire.
+Le banc ne relance pas le même créneau et suspend les autres essais pendant
+la cible virtuelle. `morning_replay` conserve les 100 derniers événements
+et l'écart sur la première publication admissible dans les dix minutes
+suivant l'horaire, ou un constat non concluant. `virtual_targets` est une
+sortie de simulation. Le banc ne fabrique aucune réponse thermique et ne
+déduit aucun gain de l'évolution historique observée.
+
+Exécuter `python -m unittest test_shadow_morning` pour vérifier départ,
+interruption, relais du programme, données futures et plafonnement.

@@ -8,6 +8,7 @@ from uuid import uuid4
 from shadow_coordination import Coordination
 from shadow_pump import PumpReplay
 from shadow_reports import Publications
+from shadow_morning import Morning
 from shadow_schedule import emitter_profiles, outlook
 import house_control as h
 from circuit_shadow import Reference
@@ -49,7 +50,8 @@ class AutonomousReplay(h.Coordinator):
     """Use a dedicated simulation ledger, never an installed trial permission."""
 
     def __init__(self, directory, schedule, *, memory=None, inventory=None, collective=False, pump=False,
-                 secondary=()):
+                 secondary=(), mornings=None):
+        self.morning = Morning(mornings or {})
         self.secondary = frozenset(secondary)
         if not self.secondary.issubset(set(h.DANFOSS) - {h.SALON}):
             raise ValueError("zone secondaire inconnue ou source principale")
@@ -162,10 +164,12 @@ class AutonomousReplay(h.Coordinator):
         report = super().plan(rows, clean, now, record=record)
         rates = self.inertia.report() if h.sunlight(report.get("weather", {})) == "nuit" else {}
         predictions = outlook(rows, now, self.profiles, night_rates=rates)
+        forecasts = self.morning.forecast(rows, predictions, clocks, now, record)
         protected = {eid: item for eid, item in predictions.items() if item["protect"]}
         if record:
             self.outlook, self.protected = predictions, protected
             self.explanation["upcoming"] = protected
+            self.explanation["morning"] = forecasts
             self.explanation["publications"] = clocks
         order = report.get("order") or {}
         if protected and order.get("eid") == h.DAY and order.get("want") == 22.5 and not order.get("energy_return"):
@@ -184,6 +188,8 @@ class AutonomousReplay(h.Coordinator):
             if order.get("eid") in issues or order.get("eid") == h.DAY:
                 selection.update(lever="hold", reason="publication_danfoss_non_confirmee",
                                  allow=False, target=None)
+        if self.data.get("morning_replay", {}).get("active") and not order.get("energy_return"):
+            selection.update(lever="morning", reason="anticipation_en_cours", allow=False, target=None)
         pump_phase = self.data.get("pump_experiment", {}).get("phase")
         if pump_phase in ("trial", "returning", "uncertain") and not order.get("energy_return"):
             selection.update(lever="wilo", reason="verification_palier_wilo", allow=False, target=None)
@@ -288,6 +294,12 @@ class AutonomousReplay(h.Coordinator):
             self.circuit_trial = None
         result = super().step(rows, clean, now, reread, cycles=cycles)
         self.refresh_mode()
+        if (self.morning.history or self.data.get("morning_replay", {}).get("active")) and not self.error:
+            self.morning.advance(self, rows, now, self.explanation.get("morning", {}))
+            self.explanation["virtual_targets"] = self.morning.targets
+            if self.morning.targets:
+                self.reference.reset()
+                self.circuit_history.clear()
         state = self.data.get("pump_experiment", {})
         if ((self.pump or state.get("phase") in ("trial", "returning"))
                 and not self.error and self.data.get("reason") != "journal_illisible_preserve"):
