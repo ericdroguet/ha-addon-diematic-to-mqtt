@@ -12,12 +12,12 @@ class Reference:
         self.samples = deque(maxlen=400)
         self.cadence = cadence
         self.max_break = max_break
-        self.hole = None
+        self.holes = deque()
         self.interrupted = False
 
     def reset(self):
         self.samples.clear()
-        self.hole = None
+        self.holes.clear()
         self.interrupted = False
 
     def add(self, sample):
@@ -29,17 +29,27 @@ class Reference:
                     or abs(outside - self.samples[0][2]) > 2):
                 self.reset()
             elif self.interrupted or dt > self.cadence * 1.5:
-                if self.hole:
-                    self.reset()
-                else:
-                    self.hole = (last[0], now)
+                self.holes.append((last[0], now))
+                # Retain at most two short gaps. A third retires only the
+                # evidence before the oldest recovery, never a partial interval.
+                if len(self.holes) > 2:
+                    _, cutoff = self.holes.popleft()
+                    while self.samples and self.samples[0][0] < cutoff:
+                        self.samples.popleft()
         self.interrupted = False
         self.samples.append(sample)
-        if self.hole and self.samples[0][0] >= self.hole[1]:
-            self.hole = None
+        while self.holes and self.samples[0][0] >= self.holes[0][1]:
+            self.holes.popleft()
 
     def compare(self, controller, rows, before, now, *, planner_reason=None):
         evidence = {}
+        if controller.supervised_trial_locked:
+            status = controller.supervised_trial_status()
+            permit = controller.data.get("supervised_circuit_trial")
+            evidence.update(trial_mode=status["enabled_mode"],
+                            trial_state=status["state"] if permit is not None else "absent",
+                            trial_expires_at=status.get("arm_expires_at"),
+                            trial_permit_fresh=controller.fresh_trial_permit(now))
         saved = controller.data.get("circuit_c", {}).get("day", {})
         previous = saved.get("validated") or {}
         if self.memory is not None:
@@ -109,17 +119,17 @@ class Reference:
 
         cycles = controller.circuit_cycles
         unknown = fresh_remaining = 0
-        if self.hole and self.hole[1] > start:
-            left, right = self.hole
+        holes = [(left, right) for left, right in self.holes if right > start]
+        for left, right in holes:
             # A completed cycle may reveal a change invisible at both endpoints.
-            overlap = [c for c in cycles if c["start"] < right and left < c["next_start"] <= now]
+            overlap = [c for c in controller.circuit_cycles if c["start"] < right and left < c["next_start"] <= now]
             if any(c.get("context") != "heating_only" or c.get("electric_ecs_context") != "off"
                    or c.get("room_target_changes") != 0 or c.get("wilo_settings_changed") is not False
                    for c in overlap):
                 self.reset()
                 self.add(sample)
                 return hold("changement_pendant_interruption")
-            unknown = right - max(left, start)
+            unknown += right - max(left, start)
             cycles = [c for c in cycles if c["next_start"] <= left or c["start"] >= right]
             fresh_remaining = max(0, circuit_c.COMFORT_WINDOW - (now - right))
 
@@ -127,7 +137,7 @@ class Reference:
         eligible = circuit_c.compared_cycles(cycles, start, now, sample[2])
         if new_reference and context.get("comfort_sources"):
             eligible = reference_in_context(eligible, context)
-        evidence.update(observed_s=observed, unknown_s=unknown, fresh_remaining_s=fresh_remaining,
+        evidence.update(observed_s=observed, unknown_s=unknown, gaps=len(holes), fresh_remaining_s=fresh_remaining,
                         observation_remaining_s=max(0, 2700 - observed),
                         cycles=len(eligible), cycles_required=circuit_c.MIN_CYCLES)
         if fresh_remaining:
@@ -144,6 +154,14 @@ class Reference:
         probe.circuit_cycles = cycles
         report = dict(before)
         type(probe).plan_circuit(probe, rows, report, now, record=False)
+        if probe.supervised_trial_locked:
+            evidence["thermal_reason"] = report["adaptive_circuit"]["reason"]
+            probe.limit_supervised_trial(report, now)
+            if (report.get("reason") == "essai_unique_deja_consomme"
+                    and evidence["trial_state"] == "expired"):
+                return hold("autorisation_essai_unique_expiree")
+        if not probe.enabled:
+            return hold("regulation_desactivee")
         order = report.get("order") or {}
         candidate = (order.get("regime") == "day" and order.get("before") == 23
                      and order.get("want") == 22.5 and not order.get("energy_return"))

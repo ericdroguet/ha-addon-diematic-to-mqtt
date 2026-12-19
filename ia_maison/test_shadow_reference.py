@@ -256,3 +256,73 @@ class Replay(CircuitFixture, unittest.TestCase):
         self.assertEqual(self.ref.memory.recall(result["context"], self.last_tick)["energy"],
                          "gain_non_etabli")
         self.assertEqual(self.ref.memory.db.execute("SELECT COUNT(*) FROM trials").fetchone()[0], 1)
+
+    def test_two_gaps_count_neither_time_nor_crossing_cycles(self):
+        self.losses = {15, 25}
+        for minute in range(52):
+            self.tick(minute)
+        self.assertFalse(self.actions)
+        self.assertEqual(self.results[49]["cycles"], 2)
+        self.assertEqual(self.results[50]["cycles"], 3)
+        self.assertEqual(self.results[50]["observation_remaining_s"], 60)
+        self.assertEqual(self.results[51]["unknown_s"], 360)
+        self.assertEqual(self.results[51]["observed_s"], 2700)
+        self.assertEqual(self.results[51]["candidate"], 22.5)
+        self.assertFalse(any(r["candidate"] for m,r in self.results.items() if m < 51))
+
+    def test_freshness_starts_after_last_gap(self):
+        self.losses = {15, 42}
+        for minute in range(60):
+            self.tick(minute)
+        self.assertEqual(self.results[58]["fresh_remaining_s"], 60)
+        self.assertIsNone(self.results[58]["candidate"])
+        self.assertEqual(self.results[59]["candidate"], 22.5)
+
+    def test_third_gap_discards_oldest_segment_only(self):
+        self.losses = {15, 25, 35}
+        for minute in range(61):
+            self.tick(minute)
+        self.assertEqual(self.results[60]["unknown_s"], 360)
+        self.assertEqual(self.results[60]["observed_s"], 37*60)
+        self.assertIsNone(self.results[60]["candidate"])
+
+    def test_late_change_in_first_gap_invalidates_both(self):
+        self.losses = {15, 25}
+        for minute in range(52):
+            if minute == 31:
+                self.cycles[1]["wilo_settings_changed"] = True
+            self.tick(minute)
+        self.assertEqual(self.results[31]["reason"], "changement_pendant_interruption")
+        self.assertEqual(self.results[51]["observed_s"], 20*60)
+        self.assertIsNone(self.results[51]["candidate"])
+
+    def test_supervised_disarmed_is_not_a_candidate(self):
+        self.house.circuit_c_supervised_trial = "disarmed"
+        for minute in range(49):
+            self.tick(minute)
+        self.assertFalse(self.actions)
+        self.assertIsNone(self.results[48]["candidate"])
+        self.assertEqual(self.results[48]["reason"], "essai_unique_desarme")
+        self.assertEqual(self.results[48]["thermal_reason"], "marge_confort")
+
+    def test_expired_permit_is_distinct_from_consumed_even_with_armed_option(self):
+        self.house.circuit_c_supervised_trial = "armed"
+        self.house.data["supervised_circuit_trial"] = dict(
+            state="armed", armed_at=self.origin-86400+30*60, arm_expires_at=self.origin+30*60)
+        for minute in range(49):
+            self.tick(minute)
+        self.assertTrue(self.results[29]["trial_permit_fresh"])
+        self.assertFalse(self.results[30]["trial_permit_fresh"])
+        self.assertEqual(self.results[48]["trial_state"], "expired")
+        self.assertEqual(self.results[48]["trial_mode"], "armed")
+        self.assertEqual(self.results[48]["reason"], "autorisation_essai_unique_expiree")
+        self.assertIsNone(self.results[48]["candidate"])
+        self.assertFalse(self.actions)
+
+    def test_long_gap_after_short_one_restarts_reference(self):
+        self.losses = {15, *range(25, 32)}
+        for minute in range(52):
+            self.tick(minute)
+        self.assertEqual(self.results[51]["gaps"], 0)
+        self.assertLess(self.results[51]["observed_s"], 20*60)
+        self.assertIsNone(self.results[51]["candidate"])

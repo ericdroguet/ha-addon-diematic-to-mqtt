@@ -32,9 +32,9 @@ sur le délai simulé. La consommation réelle reste à mesurer.
 - Le rapport de comparaison expose le motif, la proposition éventuelle, les secondes
   observées, inconnues et encore nécessaires, ainsi que les cycles admis et requis.
   Le banc transmet le motif du planificateur pour distinguer une priorité ECS d’une perte de preuve.
-- Hypothèses à valider sur archives anonymisées avant intégration — une interruption
-  de six minutes au maximum, 15 minutes fraîches, 45 minutes observées, trois cycles
-  complets. Une deuxième interruption, une priorité connue ou un changement de contexte
+- Hypothèses à valider sur archives anonymisées avant intégration — deux interruptions
+  de six minutes chacune au maximum, 15 minutes fraîches, 45 minutes observées, trois cycles
+  complets. Une priorité connue ou un changement de contexte
   invalide la référence. Un cycle révélant après coup une dérogation, une intervention
   Wilo ou une production ECS pendant le trou invalide aussi la reprise.
 - Le journal persistant du coordinateur conserve le dernier résultat et sa cause.
@@ -71,5 +71,24 @@ lève jamais un refus natif. Les tests couvrent notamment un contexte intermédi
 différent, la persistance après réouverture et l'absence de double comptage.
 
 Aucun stockage n'est ajouté au Raspberry Pi. La comparaison fonctionne hors ligne
-uniquement. Le seuil de six minutes comprend la requalification et une seconde
-coupure dans la référence conservée entraîne toujours sa reconstruction.
+uniquement. Le seuil de six minutes comprend la requalification.
+
+## Interruptions rapprochées et autorisation
+
+Le prototype conserve au maximum deux intervalles inconnus, soit douze minutes
+au plus. À la troisième interruption brève, il retire seulement les observations
+antérieures à la première reprise. Chaque intervalle est déduit du temps observé.
+Tous les cycles qui touchent un intervalle inconnu sont écartés. Le délai de
+quinze minutes fraîches repart de la dernière reprise. Une coupure de plus
+de six minutes invalide toujours la référence.
+
+Dans le scénario synthétique à cycles de dix minutes, les pertes aux minutes
+15 et 25 représentent six minutes inconnues. À 50 minutes, trois cycles sont
+admissibles mais il manque une minute observée. La proposition arrive à 51
+minutes si tous les autres contrôles passent.
+
+En mode supervisé, le rapport distingue le mode configuré, l'état enregistré,
+l'échéance et la validité temporelle du permis. Il conserve le motif thermique
+et applique le filtre du coordinateur avant d'afficher une proposition. Le
+simulateur ne renouvelle aucune autorisation. Il ne valide ni la relecture
+finale avant écriture ni l'effet réel du palier.
