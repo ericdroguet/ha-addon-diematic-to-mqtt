@@ -2223,6 +2223,18 @@ def main():
     consecutive = 0
     total_cycles = 0
     failures = 0
+    # Keep comparison optional, isolated from the installed controller and its permits.
+    comparison = None
+    update_status(v2_observation={"enabled": False, "control": False})
+    if options.get("v2_observation_enabled") is True:
+        try:
+            import shadow_observation
+            comparison = shadow_observation.start(DATA, options, PROFILES, update_status,
+                                                  interval, adaptive_c, ambient_sources)
+        except Exception as exc:
+            LOG.warning("Comparaison V2 indisponible (%s)", type(exc).__name__)
+            update_status(v2_observation=dict(enabled=True, control=False, state="unavailable",
+                                               message="Configuration ou initialisation V2 à vérifier."))
     while not stopping.is_set():
         start = time.monotonic()
         now = time.time()
@@ -2254,6 +2266,8 @@ def main():
                               control=house.enabled or active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
             except Exception as exc:
                 LOG.warning("Pilotage maison: %s",type(exc).__name__)
+            if comparison is not None:
+                comparison.submit(control_at, raw_rows, rows, hydraulic_tracker.cycles, house, control_observed)
             try:
                 event = heating_observations.capture(raw_rows, house.last, house.data, time.time(),
                                                     house=house_control, ambient_enabled=bool(house.circuit_c_ambient_sources),
@@ -2497,6 +2511,8 @@ def main():
                 LOG.info("Collecte: %s entites, qualite=%s, modeles=%s, archive=%s octets",
                          len(rows),q,len(preds),size)
         except Exception as exc:
+            if comparison is not None:
+                comparison.fail()
             DECISION_PREVIEW.fail()
             phase_memory.reset()
             consecutive=0
@@ -2518,6 +2534,8 @@ def main():
             LOG.warning("Observation interrompue: %s",type(exc).__name__)
         stopping.wait(max(interval-(time.monotonic()-start),10))
     LOG.info("Arrêt demandé; aucune nouvelle commande. Journal de dérogation conservé.")
+    if comparison is not None:
+        comparison.close()
     server.shutdown()
     server.server_close()
 

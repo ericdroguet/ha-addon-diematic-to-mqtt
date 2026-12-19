@@ -20,6 +20,17 @@ class Publications:
             attrs = h.a(row)
             value = (temp, attrs.get("temperature"), attrs.get("hvac_action"))
             previous = self.last.get(eid)
+            floor = self.floor.get(eid)
+            if reason == "invalid_last_updated" and floor is not None and previous:
+                # The missing snapshot may have updated last_updated alone.
+                # A cached pre-fault timestamp with unchanged values is unusable but
+                # is still part of that outage, never a new measurement.
+                reported = h.stamp(row.get("last_reported"))
+                updated = h.stamp(row.get("last_updated"))
+                cached = (h.n(attrs.get("current_temperature")), *value[1:])
+                if (reported >= previous[0] and cached == previous[1] and updated is not None
+                        and reported <= updated <= floor):
+                    reason = "awaiting_new_report"
             if not reason and attrs.get("temperature_unit", "°C") != "°C":
                 reason = "invalid_unit"
             if not reason and previous:
@@ -27,7 +38,7 @@ class Publications:
                     reason = "regressed_report"
                 elif at == previous[0] and value != previous[1]:
                     reason = "conflicting_duplicate"
-            if not reason and at <= self.floor.get(eid, float("-inf")):
+            if not reason and floor is not None and at <= floor:
                 reason = "awaiting_new_report"
             times = self.times.setdefault(eid, deque(maxlen=256))
             if record:
@@ -35,8 +46,12 @@ class Publications:
                     times.popleft()
                 if reason:
                     times.clear()
-                    self.floor[eid] = max(now, self.floor.get(eid, now))
+                    if reason in ("missing_or_invalid_last_reported", "stale_report", "awaiting_new_report"):
+                        self.floor.setdefault(eid, now)
+                    else:
+                        self.floor[eid] = max(now, self.floor.get(eid, now))
                 elif not previous or at > previous[0]:
+                    self.floor.pop(eid, None)
                     times.append(at)
                     self.last[eid] = (at, value)
             status[eid] = dict(issue=reason, reports=len(times),

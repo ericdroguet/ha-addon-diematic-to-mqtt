@@ -14,18 +14,39 @@ class Reference:
         self.max_break = max_break
         self.holes = deque()
         self.interrupted = False
+        self.icon_wait = None
 
     def reset(self):
         self.samples.clear()
         self.holes.clear()
         self.interrupted = False
+        self.icon_wait = None
+
+    def wait_for_icon_pair(self, now, first_report):
+        # A first fresh reading ends the outage but cannot qualify the Icon
+        # pair. Keep the entire requalification interval out of the evidence.
+        if not self.samples or not self.interrupted:
+            return False
+        if self.icon_wait is None:
+            if not 0 < now-self.samples[-1][0] <= self.max_break:
+                return False
+        else:
+            first, last = self.icon_wait
+            if (first != first_report or not 0 < now-last <= self.cadence*1.5
+                    or now-first > circuit_c.COMFORT_WINDOW):
+                return False
+        self.icon_wait = (first_report, now)
+        return True
 
     def add(self, sample):
         now, key, outside = sample[:3]
         if self.samples:
             last = self.samples[-1]
             dt = now - last[0]
-            if (not 0 < dt <= self.max_break or key != last[1]
+            pair = (self.icon_wait is not None
+                    and 0 < now-self.icon_wait[1] <= self.cadence*1.5
+                    and 0 < now-self.icon_wait[0] <= circuit_c.COMFORT_WINDOW)
+            if (not (0 < dt <= self.max_break or pair) or key != last[1]
                     or abs(outside - self.samples[0][2]) > 2):
                 self.reset()
             elif self.interrupted or dt > self.cadence * 1.5:
@@ -37,6 +58,7 @@ class Reference:
                     while self.samples and self.samples[0][0] < cutoff:
                         self.samples.popleft()
         self.interrupted = False
+        self.icon_wait = None
         self.samples.append(sample)
         while self.holes and self.samples[0][0] >= self.holes[0][1]:
             self.holes.popleft()

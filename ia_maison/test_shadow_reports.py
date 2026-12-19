@@ -115,3 +115,93 @@ class PublicationTest(CircuitFixture, unittest.TestCase):
         self.rows[self.eid]["attributes"]["current_temperature"] += .2
         self.tick(21)
         self.assertEqual(self.house.explanation["publications"][self.eid]["issue"], "conflicting_duplicate")
+
+    def new_replay(self, key):
+        directory = self.path.parent/key
+        directory.mkdir()
+        self.house = AutonomousReplay(directory, SCHEDULE)
+        self.house.activate(self.origin)
+        self.actions = self.house.backend.commands
+        self.rows[self.eid]["last_updated"] = iso(self.origin)
+        self.cycles.clear()
+
+    def test_loss_on_every_minute_of_the_publication_period(self):
+        for missing in range(50, 56):
+            with self.subTest(missing=missing):
+                self.new_replay(str(missing))
+                self.omit = {missing}
+                recovery = 60 if missing == 55 else 55
+                self.assertEqual(self.simulate(110), recovery+15)
+                evidence = self.house.explanation
+                self.assertEqual(evidence["unknown_s"], (recovery-missing+1)*60)
+                self.assertEqual(evidence["fresh_remaining_s"], 0)
+                self.assertEqual(evidence["gaps"], 1)
+                self.assertEqual(self.actions[0]["target"], 225)
+                for cycle in self.house.circuit_cycles:
+                    self.assertTrue(cycle["next_start"] <= self.origin+(missing-1)*60
+                                    or cycle["start"] >= self.origin+recovery*60)
+
+    def test_wait_does_not_move_the_fault_time(self):
+        self.omit.add(55)
+        self.assertIsNone(self.simulate(59))
+        self.assertEqual(self.house.publications.floor[self.eid], self.origin+55*60)
+        self.assertEqual(len(self.house.reference.samples), 45)
+        self.assertEqual(self.house.explanation["publications"][self.eid]["reports"], 0)
+        self.tick(60)
+        self.assertEqual(self.house.explanation["publications"][self.eid]["reports"], 1)
+        self.assertEqual(self.house.explanation["fresh_remaining_s"], 900)
+        self.assertFalse(self.actions)
+
+    def test_cached_clock_slightly_before_or_after_poll(self):
+        for offset, missing, recovery in ((-5,55,60), (5,51,56), (5,55,56)):
+            with self.subTest(offset=offset, missing=missing):
+                self.new_replay(f"{missing}-{offset}")
+                self.omit = {missing}
+
+                def shifted(now):
+                    self.publish(now)
+                    if "last_reported" in self.rows[self.eid]:
+                        at = self.origin+300*((now-self.origin-offset)//300)+offset
+                        self.rows[self.eid]["last_reported"] = iso(max(self.origin, at))
+
+                self.deliver_flow = shifted
+                self.assertEqual(self.simulate(115), recovery+15)
+                self.assertEqual(self.house.explanation["unknown_s"], (recovery-missing+1)*60)
+
+    def test_icon_requires_a_new_native_pair_and_then_fresh_window(self):
+        self.eid = h.SALON
+        self.omit.add(55)
+        self.assertIsNone(self.simulate(69))
+        self.assertEqual(self.house.explanation["reason"], "requalification_icon")
+        self.tick(70)
+        self.assertEqual(self.house.explanation["unknown_s"], 16*60)
+        self.assertEqual(self.house.explanation["fresh_remaining_s"], 15*60)
+        for minute in range(71, 85):
+            self.tick(minute)
+        self.assertFalse(self.actions)
+        self.tick(85)
+        self.assertEqual([cmd["target"] for cmd in self.actions], [225])
+
+    def test_late_recovery_discards_old_segment(self):
+        self.omit = set(range(54, 60))
+        self.assertEqual(self.simulate(115), 105)
+        self.assertEqual(self.house.explanation["unknown_s"], 0)
+
+    def test_transient_manual_mode_while_waiting_discards_old_segment(self):
+        self.omit.add(55)
+        self.assertIsNone(self.simulate(55))
+        self.rows[h.DANFOSS[self.eid]]["state"] = "manual"
+        self.tick(56)
+        self.assertFalse(self.house.reference.samples)
+        self.rows[h.DANFOSS[self.eid]]["state"] = "schedule"
+        for minute in range(57,105):
+            self.tick(minute)
+        self.assertFalse(self.actions)
+
+    def test_torn_snapshot_with_changed_temperature_is_not_a_cached_reading(self):
+        self.omit.add(51)
+        self.assertIsNone(self.simulate(51))
+        self.rows[self.eid]["attributes"]["current_temperature"] += .2
+        self.tick(52)
+        self.assertEqual(self.house.explanation["publications"][self.eid]["issue"], "invalid_last_updated")
+        self.assertFalse(self.house.reference.samples)

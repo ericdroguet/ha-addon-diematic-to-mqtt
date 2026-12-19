@@ -1,5 +1,5 @@
 name: "IA Maison - Meylan"
-version: "0.2.4.15-phase.1"
+version: "0.2.4.15-phase.2"
 slug: ia_maison
 description: "Régulation de la maison avec apprentissage après commande"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
@@ -18,6 +18,8 @@ panel_icon: mdi:brain
 panel_title: IA Maison
 options:
   house_control_enabled: false
+  v2_observation_enabled: false
+  v2_secondary_rooms: []
   chambre_valeric_danfoss: false
   inhibited_boost_rooms: []
   supervised_pilot_enabled: false
@@ -38,6 +40,9 @@ options:
   max_storage_gib: 5
 schema:
   house_control_enabled: bool
+  v2_observation_enabled: "bool?"
+  v2_secondary_rooms:
+    - str
   chambre_valeric_danfoss: "bool?"
   inhibited_boost_rooms:
     - str

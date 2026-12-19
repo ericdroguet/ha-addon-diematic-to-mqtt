@@ -201,6 +201,49 @@ class AutonomousReplay(h.Coordinator):
             report.update(order=None, duty="aucune", reason=selection["reason"])
         return report
 
+    def hold_publication_gap(self, rows, report, before, now):
+        """Keep valid evidence only while the same heating context is observed."""
+        ref = self.reference
+        status = report["adaptive_circuit"]
+        reason = status["reason"]
+        if (not ref.samples or not self.authorized or self.stop_c or self.data["phase"] != "idle"
+                or before.get("order") or before.get("reason") == "boosts_locaux_suspendus"
+                or self.flow_ready is None or self.wilo_hydraulic_pending or self.unresolved_incidents()):
+            return False
+        issues = {eid:item["issue"] for eid,item in self.publications.check(rows, now, False).items()
+                  if item["issue"]}
+        waiting_pair = (reason == "deux_rapports_ambiants_attendus" and not issues
+                        and self.salon_icon_mode and self.circuit_ambient_history)
+        if not waiting_pair:
+            if (not issues or ref.icon_wait or not 0 < now-ref.samples[-1][0] <= ref.max_break
+                    or set(issues.values()) - {"missing_or_invalid_last_reported", "stale_report",
+                                               "awaiting_new_report"}
+                    or set(status.get("rooms_missing", ())) - issues.keys()
+                    or reason not in ("attente_reference_confort_eau_et_cycles",
+                                      "couverture_pieces_ou_fin_du_regime", "source_ambiante_indisponible",
+                                      "reference_de_circuit_a_reconstituer", "couverture_des_pieces_incomplete",
+                                      "deux_rapports_ambiants_attendus")):
+                return False
+        prior = ref.samples[-1]
+        water, _ = h.circuit_observation(rows, report, self.adaptive_c, now)
+        if (not water or water["bridge"]["state"] != "ready"
+                or (water["current"], water["owner"], water["bridge"]["gate"]) != prior[1][:3]
+                or abs(water["outside"]-ref.samples[0][2]) > 2):
+            return False
+        goals = {}
+        for eid, room in prior[3].items():
+            row = rows.get(eid, {})
+            plan = h.danfoss_schedule(rows, eid, now)
+            if (not plan or plan[1] != room["target"] or h.setpoint(row, eid) != room["target"]
+                    or (row.get("context") or {}).get("user_id")
+                    or h.a(row).get("temperature_unit", "°C") != "°C"):
+                return False
+            goals[eid] = plan[1]
+        context = circuit_c.context(water, goals, self.adaptive_c, rooms=prior[3])
+        if not circuit_c.comparable(dict(prior[1][3], outside=prior[2]), context):
+            return False
+        return not waiting_pair or ref.wait_for_icon_pair(now, self.circuit_ambient_history[0][0])
+
     def plan_circuit(self, rows, report, now, record, *, return_only=False):
         before = dict(report)
         super().plan_circuit(rows, report, now, record, return_only=return_only)
@@ -210,28 +253,11 @@ class AutonomousReplay(h.Coordinator):
             # Final read is the native coordinator's own check against the
             # original baseline. It cannot append or qualify another sample.
             return
-        # A missing publication alone is an unknown interval. A change in
-        # programme, actuator state or water context still invalidates evidence.
-        issues = {eid:item["issue"] for eid,item in self.publications.check(rows, now, False).items()
-                  if item["issue"]}
-        water = h.circuit_observation(rows, report, self.adaptive_c, now)[0] if issues else None
-        prior = self.reference.samples[-1] if self.reference.samples else None
-        if (issues and prior and water and self.authorized and not before.get("order")
-                and 0 < now-prior[0] <= self.reference.max_break
-                and (water["current"], water["owner"], water["bridge"]["gate"]) == prior[1][:3]
-                and list(water["pump_settings"]) == prior[1][3]["hydraulic"]
-                and list(water["signature"]) == prior[1][3]["policy"]
-                and water["sun"] == prior[1][3]["sun"] and abs(water["outside"]-prior[2]) <= 2
-                and not self.stop_c and not self.wilo_hydraulic_pending and self.data["phase"] == "idle"
-                and set(issues.values()) <= {"missing_or_invalid_last_reported", "stale_report"}
-                and report["adaptive_circuit"]["reason"] in ("attente_reference_confort_eau_et_cycles",
-                    "couverture_pieces_ou_fin_du_regime", "source_ambiante_indisponible",
-                    "reference_de_circuit_a_reconstituer", "couverture_des_pieces_incomplete")
-                and all((h.danfoss_schedule(rows, eid, now) or (None,None))[1] == room["target"]
-                        and h.setpoint(rows.get(eid,{}), eid) == room["target"]
-                        for eid,room in prior[3].items())):
+        if self.hold_publication_gap(rows, report, before, now):
             self.reference.interrupted = True
-            self.explanation = dict(candidate=None, reason="publication_danfoss_absente",
+            self.explanation = dict(candidate=None,
+                                    reason=("requalification_icon" if self.reference.icon_wait
+                                            else "publication_danfoss_absente"),
                                     unknown_s=now-self.reference.samples[-1][0])
             if (report.get("order") or {}).get("eid") == h.DAY:
                 report.update(order=None, reason=self.explanation["reason"])

@@ -1,5 +1,128 @@
 # IA Maison V2 — reprise de l’évaluation du circuit C
 
+## Candidat 0.2.4.15-phase.2 — comparaison en lecture seule
+
+Codex, intégration du 19 décembre 2026 sur la branche `codex/ia-maison-v2-reprise`.
+Base auditée `12379d154f13d073c15a6f8c68bce5a6448b8756`. Les sections historiques
+qui suivent décrivent les prototypes successifs et leur périmètre à chaque étape.
+Ce candidat ajoute le comparateur au paquet et le laisse désactivé par défaut.
+Il ne constitue ni une mise en service ni une mesure d'économie.
+
+### Ce que voit le propriétaire
+
+La page principale de l'application distingue la consigne jour C confirmée par
+Diematic, la situation du pilote installé et la proposition de la V2. Une
+autorisation expirée interdit toujours un nouvel essai du pilote supervisé.
+Elle ne prouve aucun besoin thermique à 23 °C. La V2 peut donc expliquer
+pourquoi une baisse serait envisageable alors que le pilote garde son réglage.
+
+Le panneau indique les minutes valides, le temps inconnu, la requalification
+restante, les cycles complets, les zones dont la publication manque et les
+déficits mesurés. Il présente les six derniers changements d'évaluation et
+le résultat d'un essai antérieur comparable quand il existe. La perte de
+connexion ou un état périmé retire la proposition de l'affichage.
+La page du journal de chauffage conserve son périmètre actuel.
+
+### Correction et scénarios reproductibles
+
+| Scénario synthétique | Avant | Candidat |
+|---|---|---|
+| Publications toutes les cinq minutes, cycles de dix minutes, aucune perte | 55 min | 55 min |
+| Une date de publication manque à la minute 50, 51, 52 ou 53, essais séparés | 100 min | 70 min |
+| Une date manque à la minute 54 | 70 min | 70 min |
+| Une date manque à la minute 55 | 105 min | 75 min |
+| Icon perd sa date à la minute 55 | Référence perdue | 85 min, après la nouvelle paire de lectures |
+| Priorité sanitaire à la minute 31, fin à 32 | Relance abandonnée | Reprise virtuelle à 34 |
+| Départ à 42 °C à la minute 31, retour à la normale à 32 | Relance abandonnée | Reprise virtuelle à 33 avec relevés chaque minute, à 40 avec Danfoss toutes les cinq minutes |
+
+Les premières lignes mesurent la première commande **fictive** sur le banc.
+Autre scénario, dans `app.main` avec le pilote désarmé et les relevés à
+la minute, la première **proposition** de baisse est à 51 min en continu.
+Si la date manque à 50, les 43 min valides acquises à 49 restent disponibles
+à 51. Les deux minutes intermédiaires sont inconnues. Après 15 min fraîches,
+la V2 propose 22,5 °C à 66 min. Aucun ordre. Le scénario historique de
+perte de débit Wilo et cycles de 17 min figure séparément ci-dessous.
+
+Le seuil de publication reste fixé à l'incident initial. Le retour doit être
+observé dans les six minutes suivant le dernier point valide. Une nouvelle
+paire Icon peut demander du temps supplémentaire, également exclu avec
+les cycles qui traversent la coupure. Le programme, l'autorité, la consigne,
+l'hydraulique et le contexte doivent rester compatibles. Une contradiction,
+une intervention ou une coupure longue invalide la référence. Après une
+collecte entièrement perdue, seule la référence de jour peut survivre à
+la requalification. Un redémarrage du processus impose une nouvelle référence.
+
+Le matin, une seule reprise est possible, avant 30 minutes de pause et
+avec au moins cinq minutes utiles avant l'heure prévue. Deux publications
+de pièce et deux lectures Diematic et Wilo renouvelées sont requises.
+Le lever du soleil impose de réévaluer le besoin et la tendance. Absence,
+gel, dérogation ou seconde panne entraînent l'arrêt. Un créneau utilisé
+reste réservé jusqu'à son échéance, même si le processus redémarre.
+
+### Intégration et repli
+
+- `Dockerfile`, `config.yaml`, `app.py`, `shadow_observation.py` et
+  `dashboard.html` embarquent la comparaison. Une file bornée transmet une
+  copie filtrée du cache existant au calcul séparé. Aucun jeton ni transport
+  de commande n'est donné au planificateur. Il ne lance jamais la boucle de
+  commande. L'API existante expose `/api/status/v2_observation`.
+- `circuit_shadow.py`, `shadow_autonomy.py` et `shadow_reports.py` traitent
+  la continuité et la fraîcheur. `shadow_morning.py` évalue la pause.
+  `shadow_morning_log.py` mesure les durées des remontées observées.
+- Après accord du propriétaire et vérification du paquet construit, la seule
+  option à activer pour la comparaison est `v2_observation_enabled`. Elle
+  nécessite le circuit adaptatif déjà configuré, la collecte à 60 secondes,
+  la source Icon et le remplacement Danfoss déjà sélectionnés. En cas
+  d'incompatibilité, la comparaison signale son indisponibilité. Ne modifier
+  aucune autorisation, borne ou source pour la faire démarrer.
+- `v2_secondary_rooms` est une liste locale vide par défaut. Y sélectionner
+  uniquement les identifiants Danfoss des pièces secondaires vérifiées.
+  L'exception de dépassement stable concerne uniquement la hausse simulée.
+  Une demande, un réchauffement excessif ou une mesure insuffisante la retirent.
+  Les profils thermiques sont ceux du démarrage. Les hypothèses du circuit
+  portent sur 22,5 à 23,5 °C en journée. Les programmes de pièces restent
+  intacts. Le Wilo fournit des preuves de circulation, sans commande.
+- Repli après un essai d'observation autorisé, remettre
+  `v2_observation_enabled` à `false` et redémarrer l'application. Conserver
+  les journaux. Le pilote installé reste le seul chargé des ordres et retours
+  qui lui appartiennent. Ne jamais réarmer automatiquement l'essai supervisé.
+
+### Preuves conservées et limites
+
+Le journal privé `/data/observation/v2_observation/comparison.sqlite3`
+conserve les observations et changements pendant 14 jours, les remontées
+terminées pendant 30 jours et les résultats des essais jour clos de 23 à
+22,5 °C transmis par le pilote. Un résultat non concluant conserve son
+motif. Un simple avis de la V2 ne crée aucun résultat thermique. Le rappel
+exige un contexte comparable, y compris les limites de fonctionnement.
+Une configuration du pilote différente peut donc empêcher le rapprochement.
+
+Trois matinées comparables et terminées sont nécessaires à l'estimation.
+Une seule est retenue par pièce et par date locale. Les épisodes interrompus
+sont écartés. La médiane peut ainsi sous-estimer les délais les plus longs.
+Une température mesurée à l'heure prévue ne démontre pas l'effet d'une
+anticipation virtuelle. Aucune conclusion de terrain avant comparaison
+sur plusieurs journées de semaine et de week-end.
+
+Vérification depuis `ia_maison`, sous Python 3.12 et 3.13.
+
+```sh
+python -m py_compile *.py
+python -m unittest -v
+python -m unittest -v test_shadow_reports test_shadow_morning test_shadow_morning_log test_shadow_observation test_shadow_observation_main
+```
+
+Le test d'intégration compare les requêtes de lecture, messages MQTT,
+horodatages et permis avec et sans observation. Son calcul est synchrone
+pour fixer les horloges. Les tests du traitement en arrière-plan vérifient
+la saturation, les erreurs de stockage, la perte de données et la reprise.
+Les tests de version sont dans `test_heating_trial_status.py` et
+`test_phase_observer.py`. La sélection des fichiers par les directives
+`COPY` a été reproduite dans un répertoire neuf. La construction de l'image
+Alpine et son exécution sur ARM restent à valider avant toute installation.
+
+## Historique des prototypes
+
 Base 0.2.4.15, branche ia-maison-v2, commit ef0181f3aa8bfc885333bf9eb8484b510b5bac3f.
 Le prototype compare uniquement le palier jour de 23 à 22,5 °C. Il ne commande rien.
 Le coordinateur existant utilise un pont simulé dans les tests. Le module de comparaison
