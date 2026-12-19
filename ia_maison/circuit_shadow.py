@@ -1,7 +1,9 @@
 """Offline-only comparison for the day C 23 -> 22.5 hypothesis."""
 from collections import deque
 from copy import copy
+import math
 import circuit_c
+from circuit_energy_pairs import reference_in_context
 
 class Reference:
     def __init__(self, cadence=60, max_break=360):
@@ -34,9 +36,10 @@ class Reference:
         if self.hole and self.samples[0][0] >= self.hole[1]:
             self.hole = None
 
-    def compare(self, controller, rows, before, now):
+    def compare(self, controller, rows, before, now, *, planner_reason=None):
+        evidence = {}
         def hold(reason):
-            return dict(reason=reason, candidate=None)
+            return dict(evidence, reason=reason, candidate=None)
         history = controller.circuit_history
         if (controller.stop_c or controller.wilo_hydraulic_pending
                 or controller.data.get("phase") != "idle"
@@ -44,39 +47,75 @@ class Reference:
             self.reset()
             return hold("priorite_ou_action_en_cours")
         if controller.flow_ready is None or not history or history[-1][0] != now:
+            if planner_reason and planner_reason not in (
+                    "preuve_debit_wilo_non_confirmee", "lecture_diematic_non_confirmee",
+                    "distribution_circuit_c_non_confirmee"):
+                self.reset()
+                return hold(planner_reason)
             self.interrupted = True
+            if self.samples:
+                evidence["unknown_s"] = max(0, now - self.samples[-1][0])
             return hold("mesure_actuelle_absente")
         sample = history[-1]
         if sample[1][0] != 23 or sample[1][-1]:
             self.reset()
             return hold("consigne_ou_couverture")
         self.add(sample)
+        context = dict(sample[1][3], outside=sample[2])
         start = max(self.samples[0][0], controller.data.get("last_completed", 0))
-        unknown = 0
-        cycles = controller.circuit_cycles
-        if self.hole:
-            left, right = self.hole
-            unknown = max(0, right - max(left, start))
-            cycles = [c for c in cycles if c["next_start"] <= left or c["start"] >= right]
-            if now - right < 900:
-                return hold("quinze_minutes_fraiches_requises")
-        observed = now - start - unknown
-        if observed < 2700:
-            return dict(hold("reference_incomplete"), observed_s=observed, unknown_s=unknown)
         saved = controller.data.get("circuit_c", {}).get("day", {})
-        if (saved.get("validated") or {}).get("energy") == "non_concluant":
-            self.reset()
-            return hold("nouvelle_reference_requise")
-        if len(circuit_c.compared_cycles(cycles, start, now, sample[2])) < circuit_c.MIN_CYCLES:
+        previous = saved.get("validated") or {}
+        comparable = (previous.get("value") in (23, 22.5)
+                      and circuit_c.comparable(previous.get("context"), context))
+        if comparable:
+            evidence.update(previous_energy=previous.get("energy"),
+                            previous_reason=previous.get("comparison_reason"))
+        # A closed comparison sets a fixed boundary, never a recurring veto.
+        new_reference = (previous.get("energy") == "non_concluant"
+                         and (previous.get("value") == 23 or comparable))
+        if new_reference:
+            ended = previous.get("comparison_ended_at")
+            if type(ended) not in (int, float) or not math.isfinite(ended) or not 0 < ended <= now:
+                return hold("fin_comparaison_non_confirmee")
+            start = max(start, ended)
+
+        cycles = controller.circuit_cycles
+        unknown = fresh_remaining = 0
+        if self.hole and self.hole[1] > start:
+            left, right = self.hole
+            # A completed cycle may reveal a change invisible at both endpoints.
+            overlap = [c for c in cycles if c["start"] < right and left < c["next_start"] <= now]
+            if any(c.get("context") != "heating_only" or c.get("electric_ecs_context") != "off"
+                   or c.get("room_target_changes") != 0 or c.get("wilo_settings_changed") is not False
+                   for c in overlap):
+                self.reset()
+                self.add(sample)
+                return hold("changement_pendant_interruption")
+            unknown = right - max(left, start)
+            cycles = [c for c in cycles if c["next_start"] <= left or c["start"] >= right]
+            fresh_remaining = max(0, circuit_c.COMFORT_WINDOW - (now - right))
+
+        observed = max(0, now - start - unknown)
+        eligible = circuit_c.compared_cycles(cycles, start, now, sample[2])
+        if new_reference and context.get("comfort_sources"):
+            eligible = reference_in_context(eligible, context)
+        evidence.update(observed_s=observed, unknown_s=unknown, fresh_remaining_s=fresh_remaining,
+                        observation_remaining_s=max(0, 2700 - observed),
+                        cycles=len(eligible), cycles_required=circuit_c.MIN_CYCLES)
+        if fresh_remaining:
+            return hold("quinze_minutes_fraiches_requises")
+        if observed < 2700:
+            return hold("reference_incomplete")
+        if len(eligible) < circuit_c.MIN_CYCLES:
             return hold("cycles_complets_insuffisants")
         probe = copy(controller)
         probe.backend = None
-        probe.circuit_history = self.samples.copy()
+        probe.circuit_history = deque(s for s in self.samples if s[0] >= start)
         probe.circuit_cycles = cycles
         report = dict(before)
         type(probe).plan_circuit(probe, rows, report, now, record=False)
         order = report.get("order") or {}
         candidate = (order.get("regime") == "day" and order.get("before") == 23
                      and order.get("want") == 22.5 and not order.get("energy_return"))
-        return dict(reason=report["adaptive_circuit"]["reason"], observed_s=observed,
-                    unknown_s=unknown, candidate=22.5 if candidate else None)
+        return dict(evidence, reason=report["adaptive_circuit"]["reason"],
+                    candidate=22.5 if candidate else None)
