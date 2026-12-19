@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>IA Maison V2 · Observation</title>
+<style>
+:root{--bg:#f4f6f7;--panel:#fff;--ink:#172e35;--muted:#50636d;--line:#dce5e6;--teal:#086756;--pale:#e3f4ed;--amber:#88480c;--warm:#fff0d9}
+@media(prefers-color-scheme:dark){:root{--bg:#121b1f;--panel:#1b282e;--ink:#eef5f7;--muted:#adbec5;--line:#36484e;--teal:#82dfc4;--pale:#173e38;--amber:#ffc58b;--warm:#482f1d}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1020px;margin:auto;padding:22px 18px;overflow-wrap:anywhere}
+header,.head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+h1,h2,p,dl,dd,ol{margin:0}
+h1{font-size:clamp(23px,3vw,30px);letter-spacing:-.04em}
+h2{font-size:17px;letter-spacing:-.02em}
+small,footer,dt,time,.note,th{font-size:13px;font-weight:450;color:var(--muted)}
+.badge{font-size:13px;font-weight:650;padding:5px 12px;border-radius:20px;background:var(--pale);color:var(--teal)}
+section{padding:18px 22px;background:var(--panel);border-radius:16px;border:1px solid var(--line);margin:14px 0}
+#decision{border-top:4px solid var(--teal)}
+#message{font-size:16px;margin-top:12px}
+#heading{font-weight:550;letter-spacing:.02em;color:var(--teal)}
+#overview{display:grid;grid-template-columns:1fr 2fr;gap:18px;margin:17px 0 0}
+#overview dd{font-weight:650;font-size:clamp(21px,3vw,29px);letter-spacing:-.035em;line-height:1.15;margin:5px 0}
+#proposal{color:var(--teal)}
+#evidence{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:12px}
+#evidence:not(:empty){border-top:1px solid var(--line);padding-top:15px;margin-top:18px}
+#evidence dd{font-size:17px;font-weight:600;margin-top:2px}
+.warning{background:var(--warm);color:var(--amber);border-radius:10px;padding:10px 12px;margin:12px 0}
+p:not(:empty){margin-top:8px}
+table{width:100%;border-collapse:collapse;text-align:right;margin-top:10px}
+th,td{padding:10px 4px;vertical-align:middle}
+th:first-child{text-align:left;padding-left:0}
+tbody th{font-weight:600;font-size:inherit;color:var(--ink)}
+tbody tr{border-top:1px solid var(--line)}
+td{white-space:nowrap}
+td.cold{color:var(--amber);font-weight:600}
+tr small{display:block;font-weight:400}
+ol{list-style:none;padding:0;margin-top:6px}
+li{display:grid;grid-template-columns:125px 1fr;gap:12px;padding:11px 0}
+li+li{border-top:1px solid var(--line)}
+li time{padding-top:2px}
+footer{text-align:center;padding:5px}
+@media(max-width:580px){
+ main{padding:14px 10px}section{padding:14px}
+ #overview{grid-template-columns:1fr;gap:12px}
+ #evidence{grid-template-columns:1fr 1fr}
+ table{font-size:13px}th,td{padding:9px 3px}tr small,th{font-size:12px}
+ li{display:block}li time{display:block;margin-bottom:3px}
+}
+</style>
+</head>
+<body>
+<main>
+<header><h1>IA Maison V2</h1><span class="badge">Observation seule</span></header>
+<p class="note">La V2 compare les hypothèses de chauffage sans envoyer de commande.</p>
+<div role="status" id="notice" class="warning" hidden></div>
+<article id="results" hidden>
+<section id="decision">
+<div class="head"><h2 id="heading">Circuit C · Jour</h2><time id="at"></time></div>
+<dl id="overview">
+ <div><dt>Consigne observée</dt><dd id="observed"></dd></div>
+ <div><dt>Hypothèse de la V2</dt><dd id="proposal"></dd></div>
+</dl>
+<p id="message"></p>
+<p id="missing" class="warning" hidden></p>
+<dl id="evidence"></dl>
+<p id="previous" class="note"></p>
+</section>
+<section id="comfort">
+<div class="head"><h2>Confort par pièce</h2><small id="roomSummary"></small></div>
+<table>
+<thead><tr><th scope="col">Pièce</th><th scope="col">Mesure</th><th scope="col">Cible</th><th scope="col">Demande</th></tr></thead>
+<tbody id="rooms"></tbody>
+</table>
+<p id="secondary" class="note"></p>
+<p class="note">La demande de la tête ne confirme pas que le radiateur chauffe. L’âge du relevé est calculé à la dernière collecte.</p>
+</section>
+<section id="history">
+<h2>Changements d’évaluation</h2>
+<ol id="changes"></ol>
+</section>
+</article>
+<footer id="footer">Lecture des données locales…</footer>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const put=(id,v)=>{$(id).textContent=v};
+const make=(tag,value)=>{
+  const e=document.createElement(tag);
+  if(value!==undefined)e.textContent=value;
+  return e;
+};
+const finite=Number.isFinite;
+const degrees=value=>finite(value)?value.toLocaleString("fr-FR",{maximumFractionDigits:2})+" °C":"—";
+const clock=new Intl.DateTimeFormat("fr-FR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",timeZone:"Europe/Paris"});
+function duration(sec){
+  if(!finite(sec)||sec<0)return "—";
+  const s=Math.ceil(sec);
+  return s<60?s+" s":Math.floor(s/60)+" min"+(s%60?" "+s%60+" s":"");
+}
+function nameOf(id){
+  if(typeof id!=="string"||!/^climate\.[a-z0-9_]+$/.test(id))return "";
+  const name=id.slice(8).replaceAll("_"," ").replace(/^sdb /,"Salle de bains ").replace(/\btv\b/g,"TV");
+  return ({entree:"Entrée",sejour:"Séjour","cuisine 2":"Cuisine"})[name]||name.charAt(0).toUpperCase()+name.slice(1);
+}
+const names=list=>Array.isArray(list)?list.map(nameOf).filter(Boolean).join(", "):"";
+function hypothesis(v){
+  if(v.state==="blocked")return "Évaluation suspendue";
+  if(v.state==="waiting")return "En attente de mesures";
+  const p=v.proposal||{};
+  if(p.lever==="circuit_c"&&finite(p.target))return "Circuit C à "+degrees(p.target);
+  if(p.lever==="danfoss"&&nameOf(p.room)&&finite(p.target))return nameOf(p.room)+" à "+degrees(p.target);
+  if(p.lever==="morning"){
+    const labels=Object.entries(v.virtual_targets||{}).filter(([id,t])=>nameOf(id)&&finite(t)).map(([id,t])=>nameOf(id)+" à "+degrees(t));
+    return labels.length?"Anticipation du matin · "+labels.join(", "):"Anticipation du matin";
+  }
+  if(p.lever==="diagnostic_c")return "Vérifier le circuit C";
+  if(p.lever==="diagnostic_wilo")return "Vérifier la circulation Wilo";
+  return p.lever==="hold"?"Aucun changement proposé":"Évaluation en cours";
+}
+function evidence(v){
+  const e=v.evidence||{}, list=$("evidence");
+  list.replaceChildren();
+  function metric(label,value){
+    const row=make("div");
+    row.append(make("dt",label),make("dd",value));
+    list.append(row);
+  }
+  for(const [key,label] of [["observed_s","Observation valide"],["unknown_s","Durée inconnue"],["fresh_remaining_s","Mesures fraîches encore nécessaires"]]){
+    if(finite(e[key])&&e[key]>=0)metric(label,duration(e[key]));
+  }
+  if(Number.isInteger(e.cycles)&&e.cycles>=0&&Number.isInteger(e.cycles_required)&&e.cycles_required>0)metric("Cycles complets",e.cycles+" / "+e.cycles_required);
+  const old=({defavorable:"défavorable",non_concluant:"non concluant",baisse_estimee:"baisse estimée",gain_non_etabli:"gain non établi"})[e.previous_energy];
+  put("previous",typeof old==="string"?"Dernier essai comparable · "+old:"");
+}
+function comfort(v){
+  const body=$("rooms");
+  body.replaceChildren();
+  const ids=new Set([...Object.keys(v.rooms||{}),...Object.keys(v.deficits||{}),...Object.keys(v.publications||{}),...(Array.isArray(v.missing)?v.missing:[])].filter(nameOf));
+  const missing=new Set(Array.isArray(v.missing)?v.missing:[]);
+  let below=0, measured=0;
+  for(const id of ids){
+    const z=v.rooms?.[id]||v.deficits?.[id]||{}, pub=v.publications?.[id]||{};
+    const age=z.age_s??pub.age_s;
+    if(pub.issue||age<0||age>900)missing.add(id);
+    const bad=missing.has(id), t=bad?null:z.measured;
+    const cold=finite(t)&&finite(z.target)&&t<z.target;
+    if(finite(t)&&finite(z.target))measured++;
+    if(cold)below++;
+    const tr=make("tr"), name=make("th",nameOf(id)), value=make("td",degrees(t));
+    name.scope="row";
+    name.append(make("small",bad?"À confirmer":finite(age)?"Il y a "+duration(age):"Âge inconnu"));
+    if(cold)value.className="cold";
+    tr.append(name,value,make("td",degrees(z.target)),make("td",bad?"—":z.action==="heating"?"Oui":z.action==="idle"?"Non":"—"));
+    body.append(tr);
+  }
+  $("comfort").hidden=!ids.size;
+  put("roomSummary",measured?below+" sur "+measured+" sous la cible":"Mesures en attente");
+  const pending=names([...missing]);
+  $("missing").hidden=!pending;
+  put("missing",pending?"Relevés à confirmer · "+pending:"");
+  const stable=names(v.stable_idle), veto=names(v.excess_veto);
+  put("secondary",[stable?"Dépassement stable sans demande · "+stable:"",veto?"Dépassement qui empêche une hausse · "+veto:""].filter(Boolean).join(" / "));
+}
+function historyList(v){
+  const ol=$("changes");
+  ol.replaceChildren();
+  for(const item of Array.isArray(v.changes)?v.changes.slice(0,6):[]){
+    if(!finite(item?.at)||item.at<=0||item.at>v.at||typeof item.message!=="string")continue;
+    const li=make("li");
+    li.append(make("time",clock.format(item.at*1000)),make("span",item.message));
+    ol.append(li);
+  }
+  $("history").hidden=!ol.childElementCount;
+}
+function hide(message){
+  $("results").hidden=true;
+  $("notice").hidden=false;
+  put("notice",message);
+  put("footer","Actualisation automatique · Toutes les 15 secondes");
+}
+function render(data){
+  const v=data?.v2_observation;
+  if(data?.control!==false||v?.control!==false)return hide("État de l’observation indisponible.");
+  if(v.enabled===false)return hide("Observation désactivée.");
+  if(v.state==="unavailable"||!finite(v.at))return hide(typeof v.message==="string"?v.message:"En attente de la première collecte.");
+  const age=Date.now()-1000*v.at;
+  if(age>180000||age< -5000)return hide("Relevés trop anciens ou horloge décalée. Les hypothèses sont masquées.");
+  if(!["observing","waiting","blocked"].includes(v.state))return hide("Évaluation indisponible.");
+  put("at",clock.format(v.at*1000)+" · Paris");
+  put("observed",degrees(v.observed_c));
+  put("proposal",hypothesis(v));
+  put("message",typeof v.message==="string"?v.message:"");
+  evidence(v);comfort(v);historyList(v);
+  put("footer",[typeof data.version==="string"?"Version "+data.version:"",Number.isInteger(data.samples)?data.samples+" collectes":"","Actualisation toutes les 15 secondes"].filter(Boolean).join(" · "));
+  $("notice").hidden=true;
+  $("results").hidden=false;
+}
+let running=false;
+async function refresh(){
+  if(running)return;
+  running=true;
+  const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),9000);
+  try{
+    const response=await fetch("./api/status",{cache:"no-store",credentials:"same-origin",signal:controller.signal});
+    if(!response.ok)throw Error();
+    render(await response.json());
+  }catch{
+    hide("Connexion interrompue. La V2 attend de nouvelles données.");
+  }finally{clearTimeout(timeout);running=false}
+}
+refresh();
+setInterval(refresh,15000);
+document.addEventListener("visibilitychange",()=>{
+  if(document.hidden)$("results").hidden=true;
+  else refresh();
+});
+</script>
+</body>
+</html>

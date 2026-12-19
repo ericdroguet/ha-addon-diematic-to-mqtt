@@ -75,9 +75,11 @@ class TrialStatusTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(trial.selection(raw), expected)
         manifest = Path(__file__).with_name("config.yaml").read_text()
-        self.assertIn('circuit_c_supervised_trial: "disabled"', manifest)
-        self.assertIn('circuit_c_supervised_trial: "list(disabled|disarmed|armed)"', manifest)
-        self.assertEqual(app.APP_VERSION, "0.2.4.15-phase.2")
+        # This distribution has no operator permit or control selection.
+        self.assertNotIn("circuit_c_supervised_trial:", manifest)
+        self.assertNotIn("house_control_enabled:", manifest)
+        self.assertIn("v2_observation_enabled: false", manifest)
+        self.assertEqual(app.APP_VERSION, "0.2.4.15-phase.3")
 
     def test_heartbeat_requires_real_guard_capability_and_never_returns_gate(self):
         now = 2000
