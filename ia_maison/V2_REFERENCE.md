@@ -92,3 +92,34 @@ l'échéance et la validité temporelle du permis. Il conserve le motif thermiqu
 et applique le filtre du coordinateur avant d'afficher une proposition. Le
 simulateur ne renouvelle aucune autorisation. Il ne valide ni la relecture
 finale avant écriture ni l'effet réel du palier.
+
+## Candidat 0.2.4.15-phase.1 — autonomie hors ligne
+
+Base Git 0d92f4e19d53b13946a99b5956b3db0f8cf101b6. Le journal de cette branche
+identifie désormais le Danfoss Icon du salon TV. Le coordinateur de simulation
+reste exclu de l'image de l'add-on. Aucun nouvel accès réseau ou service HA.
+
+Depuis `ia_maison`, lancer `python -m unittest -v test_shadow_autonomy test_shadow_reference`.
+Le banc utilise un répertoire temporaire, une horloge simulée et un pont qui ne fait
+qu'enregistrer les commandes en mémoire. Il ne faut jamais y copier un journal réel.
+
+- `AutonomousReplay` démarre en observation. `activate(now)` inscrit le choix dans
+  son journal privé. Une autorisation supervisée expirée ne peut pas le remplacer.
+- Le test passe par un redémarrage, avance l'horloge de 26 heures, puis exige une
+  nouvelle référence avant la première commande. Aucun renouvellement journalier.
+- Les limites expérimentales concernent exclusivement le registre jour du circuit C
+  entre 22,5 et 23 °C. La simulation ne change aucune cible de pièce. La stabilité
+  et la fraîcheur de l'Icon sont vérifiées par le coordinateur. Avec les deux pertes
+  aux minutes 15 et 25 et des cycles de dix minutes, la première commande simulée
+  arrive à 60 minutes. La qualification initiale de l'Icon exclut le premier cycle.
+- Le test vérifie l'attribution de la commande, la relecture, la baisse de confort
+  et la restitution confirmée à 23 °C. La priorité sanitaire diffère la restitution.
+  Une intervention externe ou une commande incertaine suspend le pilotage.
+- `deactivate(now)` interdit une nouvelle baisse et conserve le suivi d'un retour dû.
+  Le banc ne garantit pas de repli physique en cas de panne du Raspberry Pi.
+  Le traitement d'une coupure pendant un palier devra être validé avec le pont avant
+  toute intégration. L'autorisation unique de la version installée reste indépendante.
+
+La correction du journal est testée avec une valeur Ève contradictoire et une
+source Icon absente, périmée ou invalide. Une température affichable ne suffit
+pas à établir les deux rapports indépendants requis pour la décision.

@@ -2252,6 +2252,7 @@ def main():
             try:
                 event = heating_observations.capture(raw_rows, house.last, house.data, time.time(),
                                                     house=house_control, ambient_enabled=bool(house.circuit_c_ambient_sources),
+                                                    salon_icon_mode=house.salon_icon_mode,
                                                     valeric_danfoss=house.valeric_danfoss,
                                                     clean_rows=rows, passive_inventory=passive_inventory)
                 trial_session = house_view["session"] if control_observed else house.reply()["session"]

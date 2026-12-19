@@ -77,7 +77,7 @@ class TrialStatusTest(unittest.TestCase):
         manifest = Path(__file__).with_name("config.yaml").read_text()
         self.assertIn('circuit_c_supervised_trial: "disabled"', manifest)
         self.assertIn('circuit_c_supervised_trial: "list(disabled|disarmed|armed)"', manifest)
-        self.assertEqual(app.APP_VERSION, "0.2.4.15")
+        self.assertEqual(app.APP_VERSION, "0.2.4.15-phase.1")
 
     def test_heartbeat_requires_real_guard_capability_and_never_returns_gate(self):
         now = 2000

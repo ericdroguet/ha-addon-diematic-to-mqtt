@@ -60,6 +60,23 @@ class CaptureTest(unittest.TestCase):
                                     {"private_notes": "do not export"}, now, house=self.house,
                                     ambient_enabled=primary, clean_rows=clean)
 
+    def test_icon_uses_one_native_report_and_never_falls_back_to_eve(self):
+        def read():
+            return observations.capture(self.rows, {}, {}, T, house=self.house,
+                                        ambient_enabled=True, salon_icon_mode=True)["rooms"][0]
+        self.rows[PROBE] = ambient(T, temperature=29)
+        room = read()
+        self.assertEqual(room["temperature"]["source"], "danfoss_icon")
+        self.assertEqual(room["temperature"]["value"], 18)
+        self.assertIsNone(room["head_temperature"])
+        self.assertEqual(room["ambient_temperature"], room["temperature"])
+        self.assertEqual(room["comfort_margin"]["value"], -2)
+        for bad in (climate(T-901), climate(T+1), climate(T, restored=True),
+                    climate(T, temperature_unit="°F"), {}, row("unavailable", T)):
+            self.rows[CLIMATE] = bad
+            self.assertIsNone(read()["temperature"])
+            self.assertIsNone(read()["comfort_margin"])
+
     def test_room_retains_separate_sources_native_goal_and_demand_with_no_control(self):
         e = self.capture()
         room = e["rooms"][0]

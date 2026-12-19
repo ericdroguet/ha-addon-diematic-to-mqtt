@@ -170,7 +170,11 @@ def room_data(key, label, head, probe, use_probe, pump, now, samples, source):
     goal = state_reading(head, "temperature", source, "°C", now,
                          ROOM_MAX_AGE, 5, 35, climate=True)
     ambient = None
-    if isinstance(probe, dict) and isinstance(probe.get("attributes"), dict) and probe["attributes"].get("device_class") == "temperature":
+    if source == "danfoss_icon":
+        # The same climate report provides the room reading and target.
+        # It is not a second, independent measurement from a radiator head.
+        ambient, head_temp = head_temp, None
+    elif isinstance(probe, dict) and isinstance(probe.get("attributes"), dict) and probe["attributes"].get("device_class") == "temperature":
         ambient = state_reading(probe, "state", "room_probe", "°C", now, ROOM_MAX_AGE, 5, 40)
     temperature = ambient if use_probe else head_temp
     at, clock = state_clock(head, now, ROOM_MAX_AGE)
@@ -236,7 +240,7 @@ def circuit_power(rows, house, now):
     return power
 
 
-def capture(rows, report, data, now, *, house, ambient_enabled, clean_rows=None, passive_inventory=None, valeric_danfoss=False):
+def capture(rows, report, data, now, *, house, ambient_enabled, clean_rows=None, passive_inventory=None, valeric_danfoss=False, salon_icon_mode=False):
     """No reads or writes, no executable action, no room or entity IDs from HA in the event."""
     # All live evidence is taken from raw, time-stamped source states. Reports
     # and controller journals may describe older cycles or proposed actions.
@@ -284,10 +288,11 @@ def capture(rows, report, data, now, *, house, ambient_enabled, clean_rows=None,
         is_salon = eid == house.SALON
         is_group = eid == house.EVE
         head = rows.get(eid) if not is_group or group_ok else None
+        icon = is_salon and salon_icon_mode
         room = room_data(f"room_{index:02}", room_label(eid, index), head,
-                         rows.get(house.SALON_PROBE) if is_salon else None,
-                         is_salon and ambient_enabled, pump, now, samples,
-                         "thermostat_group" if is_group else "thermostatic_head")
+                         rows.get(house.SALON_PROBE) if is_salon and not icon else None,
+                         is_salon and (ambient_enabled or icon), pump, now, samples,
+                         "danfoss_icon" if icon else "thermostat_group" if is_group else "thermostatic_head")
         room["reference_room"] = is_salon
         room["inventory_passive"], room["inventory_verified_at"], room["passive_emission"] = _passive_evidence(
             passive_inventory, room["room"], "room", pump, now)

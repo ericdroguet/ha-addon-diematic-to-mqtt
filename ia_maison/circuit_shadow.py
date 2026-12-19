@@ -3,7 +3,7 @@ from collections import deque
 from copy import copy
 import math
 import circuit_c
-from house_control import RETRY_AFTER_POOR_S
+from house_control import Coordinator, RETRY_AFTER_POOR_S
 from circuit_energy_pairs import reference_in_context
 
 class Reference:
@@ -153,7 +153,7 @@ class Reference:
         probe.circuit_history = deque(s for s in self.samples if s[0] >= start)
         probe.circuit_cycles = cycles
         report = dict(before)
-        type(probe).plan_circuit(probe, rows, report, now, record=False)
+        Coordinator.plan_circuit(probe, rows, report, now, record=False)
         if probe.supervised_trial_locked:
             evidence["thermal_reason"] = report["adaptive_circuit"]["reason"]
             probe.limit_supervised_trial(report, now)

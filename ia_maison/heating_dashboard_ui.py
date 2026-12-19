@@ -53,7 +53,7 @@ CONFIDENCE = {"high": "élevée", "medium": "moyenne", "low": "faible", "unknown
 MISSING = "Non renseigné"
 SOURCES = {
     "thermostatic_head": "Tête thermostatique", "thermostat_group": "Groupe de thermostats",
-    "room_probe": "Sonde d’ambiance", "diematic": "Diematic", "open_meteo": "Open-Meteo",
+    "danfoss_icon": "Danfoss Icon", "room_probe": "Sonde d’ambiance", "diematic": "Diematic", "open_meteo": "Open-Meteo",
     "wilo": "Wilo", "fuel_counter": "Compteur de fioul", "room_schedule": "Planning de la pièce",
     "thermal_model": "Modèle thermique", "synthetic": "Source synthétique",
 }

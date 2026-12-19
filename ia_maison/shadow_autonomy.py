@@ -1,0 +1,111 @@
+"""Offline-only coordinator. No network backend or Home Assistant entry point."""
+from collections import deque
+from pathlib import Path
+
+import circuit_c
+import house_control as h
+from circuit_shadow import Reference
+
+
+class SimulatedBridge:
+    def __init__(self):
+        self.commands = []
+
+    def clear(self):
+        return True
+
+    def write_circuit(self, topic, payload):
+        if (payload["regime"] != "day" or
+                (payload["before"], payload["target"]) not in ((230, 225), (225, 230))):
+            raise ValueError("outside replay bounds")
+        self.commands.append(dict(payload))
+
+
+class AutonomousReplay(h.Coordinator):
+    """Use a dedicated simulation ledger, never an installed trial permission."""
+
+    def __init__(self, directory, schedule, *, memory=None):
+        config = circuit_c.Settings(minimum=22.5, maximum=23., schedule=schedule)
+        super().__init__(Path(directory) / "offline-autonomy.json", SimulatedBridge(),
+                         enabled=False, adaptive_c=config,
+                         circuit_c_ambient_sources={h.SALON: h.SALON})
+        self.reference = Reference(memory=memory)
+        self.refresh_mode()
+        self.explanation = {}
+        self.baseline_gaps = ()
+
+    def refresh_mode(self):
+        day = self.data.get("circuit_c", {}).get("day", {})
+        self.authorized = self.data.get("offline_autonomy") is True and not self.supervised_trial_locked
+        returning = (self.data.get("phase") in ("pending", "active", "returning")
+                     or bool(day.get("retained_comfort")))
+        self.enabled = self.authorized or returning
+
+    def deactivate(self, now):
+        data = self.data.get("circuit_c", {})
+        day = data.get("day", {})
+        guard = day.get("retained_comfort")
+        changes = {}
+        if guard:
+            guard = dict(guard, return_reason="arret_simulation")
+            changes["circuit_c"] = dict(data, day=dict(day, retained_comfort=guard))
+        self.mark(now, "arret_simulation", offline_autonomy=False, **changes)
+        self.refresh_mode()
+        self.reference.reset()
+
+    def activate(self, now):
+        if (self.supervised_trial_locked or self.data.get("phase") != "idle"
+                or self.data.get("reason") == "journal_illisible_preserve" or self.data.get("order")):
+            raise ValueError("incompatible replay ledger")
+        self.mark(now, "activation_autonome_simulee", offline_autonomy=True)
+        self.refresh_mode()
+        self.reference.reset()
+
+    def plan(self, rows, clean, now, *, record=True):
+        report = super().plan(rows, clean, now, record=record)
+        order = report.get("order") or {}
+        if not self.authorized and not order.get("energy_return"):
+            report.update(order=None, reason="simulation_desactivee")
+        elif order and order.get("eid") != h.DAY:
+            report.update(order=None, reason="correction_locale_hors_simulation")
+        return report
+
+    def plan_circuit(self, rows, report, now, record, *, return_only=False):
+        before = dict(report)
+        super().plan_circuit(rows, report, now, record, return_only=return_only)
+        if return_only or (report.get("order") or {}).get("energy_return"):
+            return
+        if not record:
+            # Final read is the native coordinator's own check against the
+            # original baseline. It cannot append or qualify another sample.
+            return
+        self.explanation = self.reference.compare(
+            self, rows, before, now, planner_reason=report["adaptive_circuit"]["reason"])
+        if self.explanation["candidate"] != 22.5:
+            if (report.get("order") or {}).get("eid") == h.DAY:
+                report.update(order=None, reason=self.explanation["reason"])
+            return
+        self.baseline_gaps = tuple(self.reference.holes)
+        self.circuit_history = deque(self.reference.samples, maxlen=400)
+        self.circuit_cycles = self.filtered_cycles(self.circuit_cycles)
+        report.clear()
+        report.update(before)
+        super().plan_circuit(rows, report, now, False)
+
+    def filtered_cycles(self, cycles):
+        return [c for c in cycles if not any(c["start"] < end and c["next_start"] > start
+                                             for start, end in self.baseline_gaps)]
+
+    def step(self, rows, clean, now, reread=None, *, cycles=()):
+        # Do not let the next poll reintroduce a disqualified cycle on confirmation.
+        if self.data.get("phase") in ("pending", "active"):
+            cycles = self.filtered_cycles(cycles)
+        if not self.authorized:
+            # The native coordinator still owns verification and safe return.
+            self.circuit_trial = None
+        result = super().step(rows, clean, now, reread, cycles=cycles)
+        self.refresh_mode()
+        if self.reference.memory is not None:
+            day = self.data.get("circuit_c", {}).get("day", {})
+            self.reference.memory.record(day.get("validated"), now)
+        return result
