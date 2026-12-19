@@ -22,7 +22,7 @@ import heating_history
 import heating_observations
 import heating_local_decision
 import heating_trial_status
-from house_control import Coordinator, Backend as HouseBackend, legacy_journals_clear, refresh_room_reports
+from house_control import DANFOSS, Coordinator, Backend as HouseBackend, legacy_journals_clear, refresh_room_reports
 from circuit_c import Settings as CircuitSettings
 from supervised_transport import _safe_opener
 from active_control import Controller as ActiveController, Backend as ActiveBackend
@@ -197,6 +197,11 @@ def clean(raw, now):
         elif state is None and not attrs:
             quality = "unsupported_state"
         out[eid] = {"s": state, "a": attrs, "age": age, "q": quality}
+        if eid in DANFOSS:
+            # Preserve exact clocks. Rounded age cannot distinguish publications.
+            out[eid]["report_source"] = "last_reported" if r.get("last_reported") else "last_updated_fallback"
+            out[eid]["reported_at"] = timestamp(r.get("last_reported"))
+            out[eid]["updated_at"] = timestamp(r.get("last_updated"))
         if r.get("ia_report_source")=="ha_live_state":
             out[eid]["report_source"]="ha_live_state"
         if eid in ("sensor.boiler_max_temp","number.boiler_max_temp_set","switch.chauffe_eau","sensor.chauffe_eau_puissance","sensor.fioul_remplissage_cuve_corrige","sensor.fioul_stock_physique_estime"):
@@ -2218,6 +2223,18 @@ def main():
     consecutive = 0
     total_cycles = 0
     failures = 0
+    # Keep comparison optional, isolated from the installed controller and its permits.
+    comparison = None
+    update_status(v2_observation={"enabled": False, "control": False})
+    if options.get("v2_observation_enabled") is True:
+        try:
+            import shadow_observation
+            comparison = shadow_observation.start(DATA, options, PROFILES, update_status,
+                                                  interval, adaptive_c, ambient_sources)
+        except Exception as exc:
+            LOG.warning("Comparaison V2 indisponible (%s)", type(exc).__name__)
+            update_status(v2_observation=dict(enabled=True, control=False, state="unavailable",
+                                               message="Configuration ou initialisation V2 à vérifier."))
     while not stopping.is_set():
         start = time.monotonic()
         now = time.time()
@@ -2249,9 +2266,12 @@ def main():
                               control=house.enabled or active.enabled or (SUPERVISED_WEB.runner is not None and SUPERVISED_WEB.runner.view().get("enabled") is True))
             except Exception as exc:
                 LOG.warning("Pilotage maison: %s",type(exc).__name__)
+            if comparison is not None:
+                comparison.submit(control_at, raw_rows, rows, hydraulic_tracker.cycles, house, control_observed)
             try:
                 event = heating_observations.capture(raw_rows, house.last, house.data, time.time(),
                                                     house=house_control, ambient_enabled=bool(house.circuit_c_ambient_sources),
+                                                    salon_icon_mode=house.salon_icon_mode,
                                                     valeric_danfoss=house.valeric_danfoss,
                                                     clean_rows=rows, passive_inventory=passive_inventory)
                 trial_session = house_view["session"] if control_observed else house.reply()["session"]
@@ -2491,6 +2511,8 @@ def main():
                 LOG.info("Collecte: %s entites, qualite=%s, modeles=%s, archive=%s octets",
                          len(rows),q,len(preds),size)
         except Exception as exc:
+            if comparison is not None:
+                comparison.fail()
             DECISION_PREVIEW.fail()
             phase_memory.reset()
             consecutive=0
@@ -2512,6 +2534,8 @@ def main():
             LOG.warning("Observation interrompue: %s",type(exc).__name__)
         stopping.wait(max(interval-(time.monotonic()-start),10))
     LOG.info("Arrêt demandé; aucune nouvelle commande. Journal de dérogation conservé.")
+    if comparison is not None:
+        comparison.close()
     server.shutdown()
     server.server_close()
 

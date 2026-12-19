@@ -122,6 +122,14 @@ def headroom(water):
     return min(circuit, boiler)
 
 
+def blocks_raise(room, limit):
+    # Only an offline room assessment can supply this extra evidence.
+    # Never replace the measured gap used by comfort, learning or reductions.
+    if "stable_idle_surplus" in room:
+        return room["stable_idle_surplus"] is not True
+    return room["gap"] < -limit
+
+
 def upper_bound(config, water, current, previous):
     observed = (previous or {}).get("water_step")
     allowance = PROBE_ALLOWANCE if observed is None else max(
@@ -307,7 +315,7 @@ class Trial:
                 and abs(water["target"]-water["supply"])<=FOLLOW_ERROR):
                 self.water_samples.append((water["target"],water["supply"]))
         if not reduction and (headroom(water) < WATER_RESERVE or water["boiler_temp"]>=water["boiler_limit"]
-                              or any(room["gap"] < -.5 for room in rooms.values())):
+                              or any(blocks_raise(room, .5) for room in rooms.values())):
             return "marge_eau_ou_surchauffe", None
         observed = compared_cycles(cycles, self.started, now, self.water["outside"])
         if (now-self.started < PROBE_SECONDS

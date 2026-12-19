@@ -9,7 +9,7 @@ VERSION = 1
 ACTIONS = {"observe", "hold", "veto", "propose", "apply", "confirmed", "restore", "restored", "manual", "unknown"}
 ORIGINS = {"measured", "estimated", "derived", "unknown"}
 CONFIDENCE = {"unknown", "low", "medium", "high"}
-SOURCES = {"thermostatic_head", "thermostat_group", "room_probe", "diematic", "open_meteo", "wilo", "fuel_counter",
+SOURCES = {"danfoss_icon", "thermostatic_head", "thermostat_group", "room_probe", "diematic", "open_meteo", "wilo", "fuel_counter",
            "room_schedule", "thermal_model", "synthetic", "unknown"}
 CLOCKS = {"last_reported", "last_updated", "acquired_at", "issued_at", "computed_at", "retrieved_at"}
 # Physical meanings and units belong to the schema, not to arbitrary labels in a file.

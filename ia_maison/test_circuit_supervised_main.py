@@ -180,6 +180,10 @@ class SupervisedCircuitMainTest(unittest.TestCase):
         self.assertEqual(self.sim.actions, self.sim.applied)
         order = self.sim.journals[0]["order"]
         self.assertEqual(order["context"]["comfort_sources"], {h.SALON: h.SALON})
+        view = self.dashboard(self.command_times[0] + 60)
+        icons = [r for r in view["rooms"] if r["temperature"].get("source") == "danfoss_icon"]
+        self.assertEqual(len(icons), 1)
+        self.assertEqual(icons[0]["temperature"]["value"], 21.5)
         self.assertEqual(self.journal()["supervised_circuit_trial"]["state"], "restored")
 
     def test_icon_replace_expired_authorization_and_revert_once(self):
