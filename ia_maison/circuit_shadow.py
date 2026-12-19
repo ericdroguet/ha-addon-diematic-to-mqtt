@@ -3,10 +3,12 @@ from collections import deque
 from copy import copy
 import math
 import circuit_c
+from house_control import RETRY_AFTER_POOR_S
 from circuit_energy_pairs import reference_in_context
 
 class Reference:
-    def __init__(self, cadence=60, max_break=360):
+    def __init__(self, cadence=60, max_break=360, *, memory=None):
+        self.memory = memory
         self.samples = deque(maxlen=400)
         self.cadence = cadence
         self.max_break = max_break
@@ -38,6 +40,11 @@ class Reference:
 
     def compare(self, controller, rows, before, now, *, planner_reason=None):
         evidence = {}
+        saved = controller.data.get("circuit_c", {}).get("day", {})
+        previous = saved.get("validated") or {}
+        if self.memory is not None:
+            self.memory.record(previous, now)
+
         def hold(reason):
             return dict(evidence, reason=reason, candidate=None)
         history = controller.circuit_history
@@ -63,10 +70,22 @@ class Reference:
         self.add(sample)
         context = dict(sample[1][3], outside=sample[2])
         start = max(self.samples[0][0], controller.data.get("last_completed", 0))
-        saved = controller.data.get("circuit_c", {}).get("day", {})
-        previous = saved.get("validated") or {}
         comparable = (previous.get("value") in (23, 22.5)
                       and circuit_c.comparable(previous.get("context"), context))
+        # The coordinator's own baseline at 23 and its vetoes remain authoritative.
+        current_boundary = previous.get("value") == 23 and previous.get("energy") == "non_concluant"
+        recalled = self.memory.recall(context, now) if self.memory is not None else None
+        if recalled and not current_boundary:
+            recent = previous.get("comparison_ended_at", previous.get("at"))
+            if not comparable or (type(recent) in (float, int)
+                                  and recalled["comparison_ended_at"] >= recent):
+                previous = recalled
+                comparable = True
+                evidence["previous_at"] = recalled["comparison_ended_at"]
+        for failure in reversed(saved.get("failures", [])):
+            if failure.get("value") == 22.5 and circuit_c.comparable(failure.get("context"), context):
+                evidence["failure_reason"] = failure.get("reason")
+                break
         if comparable:
             evidence.update(previous_energy=previous.get("energy"),
                             previous_reason=previous.get("comparison_reason"))
@@ -78,6 +97,15 @@ class Reference:
             if type(ended) not in (int, float) or not math.isfinite(ended) or not 0 < ended <= now:
                 return hold("fin_comparaison_non_confirmee")
             start = max(start, ended)
+
+        if comparable and previous.get("energy") == "defavorable" and previous.get("value") == 22.5:
+            ended = previous.get("comparison_ended_at", previous.get("at"))
+            if type(ended) not in (int, float) or not math.isfinite(ended) or not 0 < ended <= now:
+                return hold("fin_comparaison_non_confirmee")
+            remaining = ended + RETRY_AFTER_POOR_S - now
+            if remaining > 0:
+                evidence["retry_remaining_s"] = remaining
+                return hold("energie_defavorable_dans_un_contexte_comparable")
 
         cycles = controller.circuit_cycles
         unknown = fresh_remaining = 0
@@ -108,6 +136,8 @@ class Reference:
             return hold("reference_incomplete")
         if len(eligible) < circuit_c.MIN_CYCLES:
             return hold("cycles_complets_insuffisants")
+        if new_reference and circuit_c.metrics(eligible)["fioul_estime_l_h"] is None:
+            return hold("reference_energetique_insuffisante")
         probe = copy(controller)
         probe.backend = None
         probe.circuit_history = deque(s for s in self.samples if s[0] >= start)

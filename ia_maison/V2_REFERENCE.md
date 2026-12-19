@@ -44,3 +44,32 @@ sur le délai simulé. La consommation réelle reste à mesurer.
 - Le prototype ne crée ni historique permanent de toutes les situations, ni journal
   de production supplémentaire. Des changements invisibles aux capteurs restent possibles.
   Les données réelles et la réaction thermique de la maison restent à vérifier.
+
+## Mémoire locale des essais comparables
+
+Le banc ouvre `TrialMemory(path)` dans un répertoire temporaire privé et la passe
+à `Reference(memory=...)`. Réutiliser le même fichier SQLite pour poursuivre un
+rejeu chronologique sur plusieurs sessions. Fermer la connexion avec `close()`.
+Garder le fichier hors du dépôt. Un nouveau chemin isole un autre scénario.
+Sans mémoire fournie, seule la dernière validation du coordinateur est disponible.
+
+La mémoire reprend les résultats finalisés du coordinateur avec un passage
+confirmé de 23 à 22,5 °C en régime jour. L'heure de début identifie l'essai.
+Les propositions, les verdicts provisoires et les résultats futurs ne comptent pas.
+Les métriques disponibles sont conservées avec le contexte et le motif de clôture.
+Les échecs suivis d'un retour immédiat restent dans le registre des refus du
+coordinateur. Ils ne sont pas assimilés à une validation énergétique.
+
+La recherche remonte au dernier essai comparable déjà terminé. Elle reprend la
+tolérance extérieure de 2 °C et exige les mêmes consignes, sources d'ambiance,
+régime, ensoleillement catégorisé, paramètres hydrauliques, mode et limites.
+Une estimation favorable ne dispense d'aucune vérification actuelle. Un verdict
+non concluant requiert une nouvelle référence mesurée avec une estimation de fioul
+disponible. Pour un bilan énergétique défavorable comparable, le prototype reprend
+à titre expérimental le délai de trois heures du coordinateur. Son expiration ne
+lève jamais un refus natif. Les tests couvrent notamment un contexte intermédiaire
+différent, la persistance après réouverture et l'absence de double comptage.
+
+Aucun stockage n'est ajouté au Raspberry Pi. La comparaison fonctionne hors ligne
+uniquement. Le seuil de six minutes comprend la requalification et une seconde
+coupure dans la référence conservée entraîne toujours sa reconstruction.

@@ -1,11 +1,13 @@
 import unittest
+from shadow_memory import TrialMemory
 from circuit_shadow import Reference
 from test_circuit_c import CircuitFixture
 
 class Replay(CircuitFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        self.ref = Reference()
+        self.memory_path = self.path.with_name("trials.sqlite")
+        self.open_memory()
         self.results = {}
         self.losses = {15}
         original = self.house.plan_circuit
@@ -17,6 +19,11 @@ class Replay(CircuitFixture, unittest.TestCase):
                 self.results[minute] = self.ref.compare(
                     self.house, rows, before, now, planner_reason=report["adaptive_circuit"]["reason"])
         self.house.plan_circuit = observe
+
+    def open_memory(self):
+        memory = TrialMemory(self.memory_path)
+        self.addCleanup(memory.close)
+        self.ref = Reference(memory=memory)
 
     def deliver_flow(self, acquired_at, **kwargs):
         if (acquired_at-self.origin)/60 in self.losses:
@@ -139,6 +146,12 @@ class Replay(CircuitFixture, unittest.TestCase):
         result = self.house.data["circuit_c"]["day"]["validated"]
         self.assertEqual(result["energy"], "non_concluant")
         self.assertEqual(result["comparison_reason"], "consignes_locales_modifiees")
+        self.tick(228)
+        self.ref.memory.close()
+        self.open_memory()
+        restored = self.ref.memory.recall(result["context"], self.last_tick)
+        self.assertEqual(restored["energy"], "non_concluant")
+        self.assertEqual(restored["comparison_reason"], "consignes_locales_modifiees")
         self.restart()
         self.assertEqual(self.house.data["circuit_c"]["day"]["validated"], result)
         self.assertEqual([a["target"] for a in self.actions], [225])
@@ -159,3 +172,87 @@ class Replay(CircuitFixture, unittest.TestCase):
             self.tick(minute)
         self.assertIsNone(self.results[49]["candidate"])
         self.assertLess(self.results[49]["observed_s"], 35*60)
+
+    def seed_trial(self, verdict, ended, **context_changes):
+        sample = self.ref.samples[-1]
+        context = dict(sample[1][3], outside=sample[2])
+        context.update(context_changes)
+        result = dict(previous_value=23, value=22.5, observation_at=ended-5400,
+                      comparison_ended_at=ended, context=context, energy=verdict,
+                      comparison_reason="couverture_energie_insuffisante" if verdict == "non_concluant" else None)
+        self.ref.memory.record(result, self.last_tick)
+        return result
+
+    def test_recalls_older_match_after_restart_and_different_trial(self):
+        self.tick(0)
+        first = self.seed_trial("non_concluant", self.origin-10000)
+        self.ref.memory.record(first, self.origin)
+        self.seed_trial("defavorable", self.origin-1000, sun="different")
+        self.ref.memory.close()
+        self.open_memory()
+        for minute in range(1, 50):
+            self.tick(minute)
+        self.assertEqual(self.ref.memory.db.execute("SELECT COUNT(*) FROM trials").fetchone()[0], 2)
+        self.assertEqual(self.results[49]["previous_at"], self.origin-10000)
+        self.assertEqual(self.results[49]["previous_energy"], "non_concluant")
+        self.assertEqual(self.results[49]["cycles"], 2)
+        self.assertIsNone(self.results[49]["candidate"])
+        self.tick(50)
+        self.assertEqual(self.results[50]["cycles"], 3)
+        self.assertEqual(self.results[50]["candidate"], 22.5)
+
+    def test_adverse_result_explains_hold_then_expires(self):
+        self.tick(0)
+        self.seed_trial("defavorable", self.origin-131*60)
+        for minute in range(1, 50):
+            self.tick(minute)
+        self.assertEqual(self.results[48]["retry_remaining_s"], 60)
+        self.assertIsNone(self.results[48]["candidate"])
+        self.assertEqual(self.results[49]["candidate"], 22.5)
+
+    def test_favorable_history_never_bypasses_missing_flow_or_freshness(self):
+        self.losses = {42}
+        self.tick(0)
+        self.seed_trial("baisse_estimee", self.origin-100)
+        for minute in range(1, 51):
+            self.tick(minute)
+        self.assertEqual(self.results[50]["previous_energy"], "baisse_estimee")
+        self.assertTrue(all(r["candidate"] is None for r in self.results.values()))
+        self.assertEqual(self.results[50]["fresh_remaining_s"], 540)
+
+    def test_no_future_or_provisional_evidence(self):
+        self.tick(0)
+        trial = self.seed_trial("provisoire", self.origin-100)
+        self.seed_trial("non_concluant", self.origin+100)
+        self.seed_trial("gain_non_etabli", self.origin-500)
+        self.assertIsNone(self.ref.memory.recall(trial["context"], self.origin-501))
+        self.assertEqual(self.ref.memory.recall(trial["context"], self.origin+200)["energy"], "gain_non_etabli")
+        self.assertEqual(self.ref.memory.db.execute("SELECT COUNT(*) FROM trials").fetchone()[0], 1)
+
+    def test_different_program_sources_and_hydraulics_are_separate(self):
+        self.tick(0)
+        trial = self.seed_trial("defavorable", self.origin-100)
+        for change in (dict(goals={}), dict(comfort_sources={"salon":"other"}),
+                       dict(hydraulic=[]), dict(outside=trial["context"]["outside"]+2.1)):
+            self.assertIsNone(self.ref.memory.recall({**trial["context"], **change}, self.origin))
+
+    def test_expired_memory_never_removes_native_comfort_veto(self):
+        self.tick(0)
+        trial = self.seed_trial("defavorable", self.origin-20000)
+        self.house.data["circuit_c"] = {"day": {"failures": [dict(value=22.5,
+            reason="confort_degrade", at=self.origin-15000, context=trial["context"])]}}
+        for minute in range(1, 50):
+            self.tick(minute)
+        self.assertIsNone(self.results[49]["candidate"])
+        self.assertEqual(self.results[49]["reason"], "palier_refuse_dans_un_contexte_comparable")
+        self.assertEqual(self.results[49]["failure_reason"], "confort_degrade")
+
+    def test_confirmed_trial_is_remembered_once_without_claiming_savings(self):
+        self.losses = set()
+        self.start_trial()
+        for minute in range(47, 140):
+            self.tick(minute)
+        result = self.house.data["circuit_c"]["day"]["validated"]
+        self.assertEqual(self.ref.memory.recall(result["context"], self.last_tick)["energy"],
+                         "gain_non_etabli")
+        self.assertEqual(self.ref.memory.db.execute("SELECT COUNT(*) FROM trials").fetchone()[0], 1)
