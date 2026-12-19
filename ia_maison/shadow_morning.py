@@ -4,9 +4,10 @@ from statistics import median
 
 import house_control as h
 import circuit_c
+import shadow_morning_weather as weather
 
 
-def mornings(events):
+def mornings(events, *, forecasts=()):
     """Chronological HA changes. A delayed first crossing is an observed delay."""
     previous = pending = None
     samples = []
@@ -32,26 +33,32 @@ def mornings(events):
                 and 4 <= local.hour < 10 and temp < goal and attrs.get("hvac_action") == "heating"):
             slots = h.periods_for({d:attrs.get("schedule_today") for d in h.DAYS},
                                   h.DAYS[local.weekday()])
-            if any(0 <= local.hour*60+local.minute-start < 10 for start,_ in slots or ()):
-                pending = dict(start=at, target=goal, initial=temp, reduced=previous[1])
+            for start,_ in slots or ():
+                if 0 <= local.hour*60+local.minute-start < 10:
+                    scheduled = local.replace(hour=start//60, minute=start%60, second=0, microsecond=0)
+                    pending = dict(start=at, target=goal, initial=temp, reduced=previous[1],
+                                   scheduled=scheduled.timestamp())
+                    break
         previous = at, goal
-    return samples
+    return weather.attach(samples, forecasts)
 
 
-def estimate(samples, now, info):
+def estimate(samples, now, info, *, current=None, rising=None, warming=False):
     """One vote per completed morning, using only observations known by now."""
     days = {}
     for s in samples:
         if (0 < s["end"]-s["start"] <= 8*3600 and now-30*86400 <= s["start"] < s["end"] < now
                 and s["target"] == info["next_target"] and s["reduced"] == info["target"]
                 and abs(s["initial"]-info["temperature"]) <= .300001):
-            days[datetime.fromtimestamp(s["start"], h.PARIS).date()] = s["end"]-s["start"]
+            days[datetime.fromtimestamp(s["start"], h.PARIS).date()] = s
     if len(days) < 3:
         return dict(reason="matins_comparables_insuffisants", mornings=len(days))
-    duration = median(days.values())
-    lead = min(circuit_c.MAX_TRIAL_SECONDS, round(duration))
+    duration = median(s["end"]-s["start"] for s in days.values())
+    context = weather.adjust(days, duration, current, now, rising, warming)
+    adjusted = max(0, round(duration)+context["adjustment_s"])
+    lead = min(circuit_c.MAX_TRIAL_SECONDS, adjusted)
     return dict(mornings=len(days), median_s=round(duration), lead_s=lead,
-                capped=duration > circuit_c.MAX_TRIAL_SECONDS, start_at=info["next_at"]-lead,
+                weather=context, capped=adjusted > circuit_c.MAX_TRIAL_SECONDS, start_at=info["next_at"]-lead,
                 reason="attente_du_depart" if info["remaining_s"] > lead else "depart_possible")
 
 
@@ -66,7 +73,7 @@ class Morning:
         self.events = []
         self.last_poll = None
 
-    def forecast(self, rows, predictions, clocks, now, record):
+    def forecast(self, rows, predictions, clocks, now, record, *, clean):
         proposals = {}
         for eid, samples in self.history.items():
             info = predictions.get(eid, {})
@@ -93,7 +100,12 @@ class Morning:
                 series.append((stamp, info["temperature"], signature))
             if record:
                 self.trends[eid] = series
-            plan = estimate(samples, now, info)
+            sun = h.fresh(rows, "sun.sun", now, 1800)
+            rising = h.stamp(h.a(sun).get("next_rising")) if sun.get("state") == "below_horizon" and not h.a(sun).get("restored") else None
+            warming = (stamp-series[0][0] >= 900 and clocks[eid]["reports"] >= 2
+                       and info["temperature"]-series[0][1] >= .099999)
+            plan = estimate(samples, now, info, current=weather.forecast(clean, now, at),
+                            rising=rising, warming=warming)
             proposals[eid] = plan
             if plan["reason"] != "depart_possible":
                 continue

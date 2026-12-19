@@ -343,3 +343,42 @@ déduit aucun gain de l'évolution historique observée.
 
 Exécuter `python -m unittest test_shadow_morning` pour vérifier départ,
 interruption, relais du programme, données futures et plafonnement.
+
+## Météo avant le créneau du matin
+
+Base 46c67756a523715ca61a7e1c0a28f6d6e6d314d4. Modification du banc
+`shadow_autonomy.py` et de `shadow_morning.py`. Aucun changement de programme
+ou de transport. Les délais issus des matins comparables restent la référence.
+`shadow_morning_weather.py` lit uniquement les prévisions locales du cache
+existant. Aucun appel réseau. Pour reproduire la référence, omettre les
+archives météo ou utiliser le commit de base dans un autre répertoire.
+
+Passer à `mornings(events, forecasts=snapshots)` des couples chronologiques
+(instant Unix, entités nettoyées) issus des archives du simulateur. Le banc
+reconstitue les séries compactées et associe à chaque démarrage prévu le
+dernier instant observé entre 3 h 30 et 3 h avant le créneau. En rejeu,
+fournir la prévision connue à cet instant dans `clean` et le prochain lever
+de soleil dans l'état HA brut. Une prévision future, trop ancienne ou absente
+laisse le délai de base en place. Les observations météo réalisées après
+la décision ne remplacent jamais une prévision manquante.
+
+- À température prévue à l'heure cible comparable à 2 °C près, trois jours
+  distincts au minimum permettent d'avancer de 30 minutes au plus si la
+  médiane de la pièce le justifie. Le plafond de trois heures reste en place.
+- Le rayonnement moyen de l'heure se terminant à la cible peut différer le
+  départ de 15 minutes au plus. Pas de report solaire pour un créneau hors
+  heure ronde. Le lever doit être connu, encore à venir et précéder la cible
+  d'au moins 30 minutes. Le calcul demande une hausse intérieure d'au moins
+  0,1 °C et trois matins lumineux (au moins 150 W/m²) et trois peu lumineux
+  (au plus 50 W/m²) avec une remontée plus rapide les matins lumineux.
+  Ces seuils sont expérimentaux. La corrélation ne prouve aucun apport
+  physique dans la pièce. Aucune position de volet n'est supposée.
+- La tendance spontanée et les conditions du banc restent prioritaires.
+  En particulier, une prévision de gel peut avancer une proposition mais
+  un gel constaté maintient l'interdiction existante. Les cibles virtuelles
+  restent limitées à la nuit. Voir `explanation["morning"][eid]["weather"]`
+  pour les ajustements avant plafonnement et `virtual_targets` pour l'effet.
+
+Exécuter `python -m unittest test_shadow_morning_weather test_shadow_morning`.
+Les tests utilisent des prévisions synthétiques, avec reprise sans météo,
+report solaire limité, priorité au gel et exclusion des données ultérieures.

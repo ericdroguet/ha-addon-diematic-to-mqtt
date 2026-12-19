@@ -164,7 +164,7 @@ class AutonomousReplay(h.Coordinator):
         report = super().plan(rows, clean, now, record=record)
         rates = self.inertia.report() if h.sunlight(report.get("weather", {})) == "nuit" else {}
         predictions = outlook(rows, now, self.profiles, night_rates=rates)
-        forecasts = self.morning.forecast(rows, predictions, clocks, now, record)
+        forecasts = self.morning.forecast(rows, predictions, clocks, now, record, clean=clean)
         protected = {eid: item for eid, item in predictions.items() if item["protect"]}
         if record:
             self.outlook, self.protected = predictions, protected
