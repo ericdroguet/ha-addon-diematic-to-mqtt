@@ -60,6 +60,27 @@ def sample():
 
 
 class HeatingDashboardPageTests(unittest.TestCase):
+    def test_reference_wait_is_not_a_block_in_card_or_journal(self):
+        view = sample()
+        reason = "attente_reference_confort_eau_et_cycles"
+        view["decision"].update(reason=reason, first_veto=reason, room=None, candidate_setting=None)
+        view["timeline"] = [dict(at=START, action="veto", reason=reason)]
+        html = page(view).decode()
+        self.assertEqual(html.count("Évaluation en cours"), 2)
+        for label in ("Premier veto", "Décision bloquée", "Pièce non renseignée", "Consigne envisagée"):
+            self.assertNotIn(label, html)
+        for label in ("Consigne observée", "17 °C", "45 minutes", "trois cycles"):
+            self.assertIn(label, html)
+
+    def test_real_veto_stays_visible(self):
+        view = sample()
+        view["decision"].update(reason="depart_c_ne_suit_pas_sa_consigne")
+        view["timeline"] = [dict(at=START, action="veto", reason="source_ambiante_indisponible")]
+        html = page(view).decode()
+        self.assertEqual(html.count("Décision bloquée"), 2)
+        self.assertIn("Premier veto", html)
+        self.assertNotIn("Évaluation en cours", html)
+
     def test_renders_decision_receipt_provenance_and_passive_emission(self):
         document = Markup(page(sample()))
         text = " ".join(document.text)

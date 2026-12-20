@@ -17,8 +17,9 @@ ACTIONS = {
     "restore": "Restitution engagée", "restored": "Restitution confirmée",
     "manual": "Intervention manuelle", "unknown": "Décision inconnue",
 }
+REFERENCE_WAIT = "attente_reference_confort_eau_et_cycles"
 REASONS = {
-    "attente_reference_confort_eau_et_cycles": "Attente de la référence de confort, de température d’eau et de cycles.",
+    REFERENCE_WAIT: "La régulation vérifie le confort, la température de l’eau et les cycles de chauffe avant de choisir un palier.",
     "confort_degrade": "Le confort s’est dégradé.",
     "nouveau_releve_icon_attendu": "Attendre un relevé Icon publié après l’interruption.",
     "variation_icon_a_confirmer": "Variation Icon inhabituelle. Attendre des relevés stables sur six minutes.",
@@ -183,8 +184,20 @@ def _reading(title, raw):
     return f'<div class="reading"><dt>{title}</dt><dd><span class="value">{_value(obj)}</span>{meta}</dd></div>'
 
 
+def _evaluating(obj):
+    return (obj.get("action") in ("veto", "observe") and obj.get("reason") == REFERENCE_WAIT
+            and obj.get("first_veto") in (None, REFERENCE_WAIT))
+
+
 def _decision(raw):
     obj = _mapping(raw)
+    if _evaluating(obj):
+        return (f'<section id="decision" class="card decision"><h2>Décision</h2>'
+                f'<h3 class="action">Évaluation en cours</h3><p class="reason">{_reason(REFERENCE_WAIT, MISSING)}</p>'
+                f'<p class="meta">Circuit C · {_time(obj.get("at"))}</p>'
+                '<p>La régulation a besoin d’au moins 45 minutes de mesures. '
+                'Si elle compte moins de trois cycles comparables, cette attente peut durer jusqu’à trois heures.</p>'
+                f'<dl class="measures">{_reading("Consigne observée", obj.get("observed_setting"))}</dl></section>')
     room = _text(obj.get("room"), "Pièce non renseignée")
     facts = "".join(f'<div><dt>{title}</dt><dd>{_reason(obj.get(key), "Alternative non évaluée" if key == "alternative" else MISSING)}</dd></div>'
                     for key, title in (("first_veto", "Premier veto"), ("resume_condition", "Condition de reprise"),
@@ -380,6 +393,7 @@ def _timeline(snapshot):
     items = []
     for row in rows:
         action = row.get("action")
+        label = "Évaluation en cours" if _evaluating(row) else _action(action)
         style = ' class="confirm"' if action in ("confirmed", "restored") else ""
         reason = _reason(row.get("reason"), "Motif non renseigné")
         when = _time(row.get("at"))
@@ -388,7 +402,7 @@ def _timeline(snapshot):
         if instant is not None and mode in ("replay", "local"):
             epoch = f"{instant.timestamp():.6f}".rstrip("0").rstrip(".")
             when = f'<a href="?mode={mode}&amp;at={epoch}">{when}</a>'
-        items.append(f'<li><div class="meta">{when}</div><div><strong{style}>{_action(action)}</strong>'
+        items.append(f'<li><div class="meta">{when}</div><div><strong{style}>{label}</strong>'
                      f'<p>{reason}</p>{_receipt(row.get("confirmation"))}<div><small>Origine {_origin(row.get("origin"))}</small></div></div></li>')
     content = '<ul class="timeline">' + "".join(items) + '</ul>' if items else '<p class="empty">Aucun événement horodaté à afficher.</p>'
     return f'<section id="journal" class="card"><h2>Journal des décisions et confirmations</h2>{content}</section>'

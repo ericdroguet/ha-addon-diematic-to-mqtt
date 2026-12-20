@@ -72,3 +72,11 @@ la consigne lue et `adaptive_circuit.ambient_source_status` dans la décision.
 Pour revenir à pilot.2, attendre aussi le repos complet et restaurer cette
 application seule depuis sa sauvegarde. Ne jamais restaurer un journal
 ancien sur une action en cours.
+
+## 0.2.4.15-pilot.4 — affichage de l’évaluation
+Base dded193. La carte et le journal affichent « Évaluation en cours »
+pendant la constitution de la référence du circuit C. Les délais indiqués
+sont les critères du moteur, sans estimation du temps restant. La décision
+brute, les protections et les ordres restent inchangés. Tester avec
+`python -m unittest -v`. Mettre à jour au repos après autorisation.
+Repli au repos vers la sauvegarde pilot.3 en conservant les journaux.
