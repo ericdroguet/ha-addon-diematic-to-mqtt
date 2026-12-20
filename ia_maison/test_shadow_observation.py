@@ -55,8 +55,8 @@ class ObservationTest(CircuitFixture, unittest.TestCase):
             self.assertEqual(view["observed_c"], 23.)
             self.assertEqual(view["live_permit"], "expired")
             self.assertFalse(view["control"])
-            self.assertEqual(view["proposal"]["target"], 22.5 if minute == 51 else None)
-        self.assertEqual(view["evidence"]["cycles"], 4)
+            self.assertEqual(view["proposal"]["target"], 22.5 if minute >= 45 else None)
+        self.assertEqual(view["evidence"]["cycles"], 5)
         self.assertIsNone(comp.engine.backend)
         with self.assertRaises(RuntimeError):
             comp.engine.step()
@@ -95,7 +95,7 @@ class ObservationTest(CircuitFixture, unittest.TestCase):
                 self.assertIn(self.zone, view["missing"])
             if minute == 60:
                 self.assertEqual(view["evidence"]["fresh_remaining_s"], 900)
-            self.assertEqual(view["proposal"]["target"], 22.5 if minute == 75 else None)
+            self.assertEqual(view["proposal"]["target"], 22.5 if 45 <= minute < 55 or minute == 75 else None)
         self.assertEqual(view["evidence"]["unknown_s"], 360)
 
     def test_whole_poll_gap_requalifies_icon_and_keeps_only_valid_intervals(self):
@@ -103,17 +103,17 @@ class ObservationTest(CircuitFixture, unittest.TestCase):
         for minute in range(50):
             before = comp.observe(*self.snapshot(minute))
         comp.interrupt()
-        for minute in range(51,73):
+        for minute in range(51,67):
             view = comp.observe(*self.snapshot(minute))
             if minute == 51:
-                self.assertEqual(view["proposal"]["reason"], "requalification_icon")
-            if minute == 57:
+                self.assertEqual(comp.engine.circuit_ambient["ambient_source_status"], "confirmee")
+                self.assertEqual(view["proposal"]["reason"], "quinze_minutes_fraiches_requises")
                 self.assertEqual(view["evidence"]["observed_s"], before["evidence"]["observed_s"])
-                self.assertEqual(view["evidence"]["unknown_s"], 8*60)
+                self.assertEqual(view["evidence"]["unknown_s"], 2*60)
                 self.assertEqual(view["evidence"]["fresh_remaining_s"], 15*60)
-            self.assertEqual(view["proposal"]["target"], 22.5 if minute == 72 else None)
+            self.assertEqual(view["proposal"]["target"], 22.5 if minute == 66 else None)
         comp.interrupt()
-        for minute in range(79,88):
+        for minute in range(73,77):
             view = comp.observe(*self.snapshot(minute))
         self.assertLess(view["evidence"]["observed_s"], 5*60)
         self.assertIsNone(view["proposal"]["target"])
@@ -297,7 +297,7 @@ class ObservationTest(CircuitFixture, unittest.TestCase):
             for eid in h.DANFOSS:
                 self.rows[eid]["last_reported"] = iso(self.origin + minute*60//seconds*seconds)
             view = comp.observe(*obs.capture(self.last_tick,self.rows,{},self.cycles,SCHEDULE,self.house))
-            self.assertEqual(view["proposal"]["target"], 22.5 if minute >= 56 else None)
+            self.assertEqual(view["proposal"]["target"], 22.5 if minute >= 45 else None)
 
     def test_steady_icon_305s(self):
         self.check_cadence(305)
@@ -321,4 +321,29 @@ class ObservationTest(CircuitFixture, unittest.TestCase):
             item[1][h.SALON]["attributes"]["current_temperature"] = 13.6
             view = comp.observe(*item)
             self.assertNotEqual(view["proposal"]["target"], 22.5)
-            self.assertNotEqual(comp.engine.circuit_ambient["ambient_source_status"], "confirmee")
+            self.assertEqual(comp.engine.circuit_ambient["ambient_source_status"], "variation_icon_a_confirmer")
+        item = self.snapshot(58)
+        item[1][h.SALON]["attributes"]["current_temperature"] = 13.6
+        view = comp.observe(*item)
+        self.assertEqual(comp.engine.circuit_ambient["ambient_source_status"], "confirmee")
+        self.assertIsNone(view["proposal"]["target"])
+
+    def test_icon_one_report_including_after_outage(self):
+        comp = self.comparison()
+        item = self.snapshot(0)
+        first = deepcopy(item[1][h.SALON])
+        view = comp.observe(*item)
+        self.assertEqual(comp.engine.circuit_ambient["ambient_source_status"], "confirmee")
+        self.assertIsNone(view["proposal"]["target"])
+        for minute in range(1, 4):
+            item = self.snapshot(minute)
+            if minute == 1:
+                item[1][h.SALON].pop("last_reported")
+            if minute == 2:
+                item[1][h.SALON] = first
+            view = comp.observe(*item)
+            self.assertIsNone(view["proposal"]["target"])
+            self.assertEqual(comp.engine.circuit_ambient["ambient_source_status"],
+                             {1:"source_ambiante_indisponible", 2:"nouveau_releve_icon_attendu",
+                              3:"confirmee"}[minute])
+        self.assertEqual(len(comp.engine.circuit_ambient_history), 1)

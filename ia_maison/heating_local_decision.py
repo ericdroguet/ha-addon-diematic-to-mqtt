@@ -8,6 +8,8 @@ from heating_journal import timestamp
 # Conditions refer to the actual guard, and never waive the other guards.
 RESUME = {
     "deficit_source_ambiante_interdit_la_baisse": "Réévaluer lorsque la température ambiante atteint sa cible.",
+    "nouveau_releve_icon_attendu": "Attendre un relevé Icon publié après l’interruption.",
+    "variation_icon_a_confirmer": "Variation Icon inhabituelle. Attendre des relevés stables sur six minutes.",
     "deux_rapports_ambiants_attendus": "Attendre deux rapports ambiants indépendants suffisamment espacés.",
     "source_ambiante_indisponible": "Attendre la requalification de la sonde ambiante.",
     "preuve_debit_wilo_non_confirmee": "Attendre la qualification de la preuve de débit Wilo.",
@@ -144,7 +146,8 @@ def enrich(event, report, data, *, enabled, adaptive_enabled):
                                      "programme_ou_propriete_circuit_modifie", "commande_circuit_non_confirmee_modbus")
                                 else "unknown"),
                 "candidate_setting": _setting(candidate, at), "observed_setting": observed, "confidence": "unknown"}
-    if reason in ("deficit_source_ambiante_interdit_la_baisse", "deux_rapports_ambiants_attendus", "source_ambiante_indisponible"):
+    if reason in ("deficit_source_ambiante_interdit_la_baisse", "deux_rapports_ambiants_attendus", "source_ambiante_indisponible",
+                  "nouveau_releve_icon_attendu", "variation_icon_a_confirmer"):
         room = next((r for r in event.get("rooms", ()) if isinstance(r, dict)
                      and (r.get("reference_room") is True or r.get("label") == "Salon TV")), {})
         decision.update(room=room.get("room"), comfort_margin=room.get("comfort_margin"))

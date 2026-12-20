@@ -56,7 +56,7 @@ class Transport(h.Backend):
 
 
 class Pilot(h.Coordinator):
-    retain_icon_confirmation = True
+    single_icon_report = True
 
     def limit_supervised_trial(self, report, now):
         order = report.get("order") or {}

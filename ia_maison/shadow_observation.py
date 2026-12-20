@@ -48,7 +48,7 @@ class _Planner(AutonomousReplay):
         # stale simulation ledger must never be treated as an active session.
         with TemporaryDirectory() as empty:
             super().__init__(empty, schedule, memory=memory, collective=True, secondary=secondary)
-        self.retain_icon_confirmation = True
+        self.single_icon_report = True
         self.path = self.backend = None
         self.profiles = profiles
         self.inhibited_boost_rooms = frozenset(inhibited)
@@ -125,6 +125,10 @@ def describe(lever, reason, target, info, missing):
         return "Déficit collectif confirmé, hausse à évaluer."
     if reason == "priorite_ecs_ou_etat_inconnu":
         return "La priorité sanitaire doit être levée et confirmée."
+    if reason == "variation_icon_a_confirmer":
+        return "Variation Icon inhabituelle. Attente de relevés stables sur six minutes."
+    if reason == "nouveau_releve_icon_attendu":
+        return "Un relevé Icon publié après l’interruption est nécessaire."
     if missing:
         return ("Une pièce attend un relevé récent." if len(missing) == 1
                 else f"{len(missing)} pièces attendent un relevé récent.")

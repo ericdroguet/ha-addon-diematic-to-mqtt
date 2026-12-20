@@ -94,17 +94,17 @@ class Range(CircuitFixture,unittest.TestCase):
 
     def test_down_and_restart(self):
         self.house.store(supervised_circuit_trial=dict(state="armed",armed_at=self.origin,arm_expires_at=self.origin+86400))
-        for m in range(52): self.tick(m)
+        for m in range(46): self.tick(m)
         self.assertIn("prior_unused_permit",self.house.data)
         self.assertFalse(self.house.supervised_trial_locked)
         self.assertEqual([x["target"] for x in self.actions],[225],str(self.house.last.get("adaptive_circuit")))
         self.apply_command()
-        self.tick(52)
+        self.tick(46)
         self.boot()
-        self.tick(53)
+        self.tick(47)
         self.assertEqual([x["target"] for x in self.actions],[225,230])
         self.apply_command()
-        self.tick(54)
+        self.tick(48)
         self.assertEqual(self.house.data["phase"],"idle")
         self.boot()
         self.house.observe_trial_permit(self.origin+90000)
@@ -114,7 +114,7 @@ class Range(CircuitFixture,unittest.TestCase):
         from test_boost_fixtures import cold
         for eid in list(h.DANFOSS)[:3]: cold(self.rows,eid)
         self.proof.update(zone_c_target_temp=42.,zone_c_departure_temp=42.)
-        for m in range(52): self.tick(m)
+        for m in range(46): self.tick(m)
         self.assertEqual([x["target"] for x in self.actions],[235],str(self.house.last.get("adaptive_circuit")))
 
     def test_guard_busy(self):
@@ -154,7 +154,7 @@ class Range(CircuitFixture,unittest.TestCase):
 
     def test_no_expiry(self):
         self.house.store(supervised_circuit_trial=dict(state="expired",armed_at=self.origin-90000,arm_expires_at=self.origin-3600))
-        for m in range(52): self.tick(m)
+        for m in range(46): self.tick(m)
         self.assertEqual([x["target"] for x in self.actions],[225])
 
     def test_unknown_trial_never_converted(self):
@@ -162,3 +162,48 @@ class Range(CircuitFixture,unittest.TestCase):
         for m in range(60): self.tick(m)
         self.assertTrue(self.house.supervised_trial_locked)
         self.assertFalse(self.actions)
+
+    def test_one_icon_report_is_not_proof_of_persistent_cold(self):
+        row = self.rows[h.SALON]
+        row["attributes"].update(current_temperature=20.8, hvac_action="heating")
+        self.tick(0)
+        first = self.house.circuit_ambient
+        self.assertEqual(first["ambient_source_status"], "confirmee")
+        self.assertFalse(first["icon_deficit_confirmed"])
+        same = self.house.observe_circuit_ambient(self.rows, self.origin+360)
+        self.assertFalse(same["icon_deficit_confirmed"])
+        self.assertEqual(len(self.house.circuit_ambient_history), 1)
+        row["last_reported"] = iso(self.origin+361)
+        self.assertTrue(self.house.observe_circuit_ambient(self.rows, self.origin+361)["icon_deficit_confirmed"])
+        self.assertEqual(self.actions, [])
+
+    def test_icon_reject_conflict_cache_stale_future_and_recover_with_one_report(self):
+        self.tick(0)
+        row = self.rows[h.SALON]
+        observe = self.house.observe_circuit_ambient
+        row["attributes"]["current_temperature"] += .1
+        self.assertEqual(observe(self.rows,self.origin+1)["ambient_source_status"], "rapport_ambiant_incoherent")
+        self.assertEqual(observe(self.rows,self.origin+2)["ambient_source_status"], "nouveau_releve_icon_attendu")
+        row["last_reported"] = iso(self.origin+3)
+        self.assertEqual(observe(self.rows,self.origin+3)["ambient_source_status"], "confirmee")
+        self.assertEqual(observe(self.rows,self.origin+904)["ambient_source_status"], "source_ambiante_indisponible")
+        row["last_reported"] = iso(self.origin+906)
+        self.assertEqual(observe(self.rows,self.origin+905)["ambient_source_status"], "source_ambiante_indisponible")
+        self.assertEqual(self.actions, [])
+
+    def test_icon_final_reread_disagreement_vetoes_step(self):
+        from copy import deepcopy
+        for m in range(45):
+            self.tick(m)
+        self.assertEqual(self.actions, [])
+        original = self.house.step
+        def conflict():
+            rows = deepcopy(self.rows)
+            rows[h.SALON]["attributes"]["current_temperature"] += .1
+            return rows
+        reread = Mock(side_effect=conflict)
+        with patch.object(self.house, "step", side_effect=lambda *a, **kw: original(*a,reread=reread,**kw)):
+            self.tick(45)
+        self.assertTrue(reread.called)
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.house.circuit_ambient["ambient_source_status"], "rapport_ambiant_incoherent")

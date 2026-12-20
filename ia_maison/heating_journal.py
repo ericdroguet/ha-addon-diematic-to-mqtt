@@ -248,6 +248,8 @@ _ACTION_FOR_REASON = {
     "palier_circuit_conserve": "hold", "repli_circuit_confirme": "restored",
 }
 _RESUME = {
+    "nouveau_releve_icon_attendu": "Attendre un relevé Icon publié après l’interruption.",
+    "variation_icon_a_confirmer": "Variation Icon inhabituelle. Attendre des relevés stables sur six minutes.",
     "deux_rapports_ambiants_attendus": "Attendre deux rapports ambiants indépendants suffisamment espacés.",
     "source_ambiante_indisponible": "Attendre que la sonde ambiante soit de nouveau qualifiée.",
     "preuve_debit_wilo_non_confirmee": "Attendre une preuve de débit Wilo qualifiée.",

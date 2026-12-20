@@ -49,3 +49,26 @@ Pour retirer le mode, attendre la fin de toute action et des retours locaux,
 vérifier la consigne physique, arrêter le pilote puis rétablir manuellement
 la référence 23 °C si nécessaire. Conserver les journaux. Ne pas réactiver
 l'ancien pilote sur un palier détenu par la V2.
+
+## 0.2.4.15-pilot.3 — un seul relevé Icon
+
+Base `0d5af5b`. L’application accepte dès le premier relevé natif valide
+la température ambiante du salon TV. La fenêtre de fraîcheur est de 15 minutes.
+Après une perte de mesure ou d’autorité, le relevé doit être publié après
+l’incident. Un saut de plus de 0,6 °C impose six minutes de stabilité entre
+publications et une amplitude cohérente. Relire le cache ne prouve aucune
+durée de déficit. Le journal conserve les anciens motifs historiques.
+
+La qualification de la sonde ne déclenche aucun ordre à elle seule.
+Les critères de confort, de renouvellement des mesures des pièces, de
+circulation, de cycles et de priorité sanitaire restent en place.
+Les tests synthétiques vérifient le démarrage, la reprise après interruption,
+les valeurs incohérentes et les cadences de 305 à 318 secondes.
+La première évaluation favorable du scénario stable arrive à 45 minutes.
+
+Mettre à jour au repos, sans commande ou restitution en cours et sans
+palier détenu. Conserver les options et le journal. Vérifier la session,
+la consigne lue et `adaptive_circuit.ambient_source_status` dans la décision.
+Pour revenir à pilot.2, attendre aussi le repos complet et restaurer cette
+application seule depuis sa sauvegarde. Ne jamais restaurer un journal
+ancien sur une action en cours.
