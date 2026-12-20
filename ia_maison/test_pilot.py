@@ -77,3 +77,88 @@ class Local(CircuitFixture,unittest.TestCase):
             self.tick(m)
         self.backend.write.assert_not_called()
         self.backend.write_circuit.assert_not_called()
+
+class Range(CircuitFixture,unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.proof["zone_c_bridge"].update(trial_guard_version=2,trial_guard={"state":"idle"},stop_durable=True)
+        self.backend=pilot.ContinuousTransport("synthetic-token",self.open)
+        self.backend.clear=lambda:True
+        self.config=h.circuit_c.Settings(minimum=19.,maximum=24.,schedule=SCHEDULE)
+        self.enterContext(patch.object(h.time,"time",side_effect=lambda:getattr(self,"last_tick",self.origin)))
+        self.boot()
+
+    def boot(self):
+        self.house=pilot.ContinuousPilot(self.path,self.backend,True,adaptive_c=self.config,
+            valeric_danfoss=True,circuit_c_ambient_sources={h.SALON:h.SALON})
+
+    def test_down_and_restart(self):
+        self.house.store(supervised_circuit_trial=dict(state="armed",armed_at=self.origin,arm_expires_at=self.origin+86400))
+        for m in range(52): self.tick(m)
+        self.assertIn("prior_unused_permit",self.house.data)
+        self.assertFalse(self.house.supervised_trial_locked)
+        self.assertEqual([x["target"] for x in self.actions],[225],str(self.house.last.get("adaptive_circuit")))
+        self.apply_command()
+        self.tick(52)
+        self.boot()
+        self.tick(53)
+        self.assertEqual([x["target"] for x in self.actions],[225,230])
+        self.apply_command()
+        self.tick(54)
+        self.assertEqual(self.house.data["phase"],"idle")
+        self.boot()
+        self.house.observe_trial_permit(self.origin+90000)
+        self.assertFalse(self.house.supervised_trial_locked)
+
+    def test_up(self):
+        from test_boost_fixtures import cold
+        for eid in list(h.DANFOSS)[:3]: cold(self.rows,eid)
+        self.proof.update(zone_c_target_temp=42.,zone_c_departure_temp=42.)
+        for m in range(52): self.tick(m)
+        self.assertEqual([x["target"] for x in self.actions],[235],str(self.house.last.get("adaptive_circuit")))
+
+    def test_guard_busy(self):
+        self.proof["zone_c_bridge"]["trial_guard"]["state"]="active"
+        for m in range(65): self.tick(m)
+        self.assertFalse(self.actions)
+
+    def test_transport(self):
+        with patch.object(h.Backend,"write_circuit") as send:
+            for a in range(185,250,5):
+                for b in range(185,250,5):
+                    p=dict(before=a,target=b,owner="b"*32,gate="c"*32,id="d"*32,expires=self.origin+90,regime="day")
+                    if 190<=a<=240 and 190<=b<=240 and abs(a-b)==5:
+                        self.backend.write_circuit("topic",p)
+                    else:
+                        with self.assertRaises(ValueError): self.backend.write_circuit("topic",p)
+            self.assertEqual(send.call_count,20)
+
+    def test_refuse_unowned_and_manual(self):
+        self.proof["zone_c_day"]=22.5
+        self.rows[h.DAY]["state"]="22.5"
+        for m in range(65): self.tick(m)
+        self.assertFalse(self.actions)
+
+    def test_exact_options_and_no_dual_control(self):
+        opts=dict(enabled=True,adaptive_19_24=True,trial=False,circuit_c_schedule=SCHEDULE,
+                  profile_seed=json.dumps(dict(schema=1,rooms={e:{} for e in h.DANFOSS})))
+        s=pilot.settings(opts,self.path.parent)
+        self.assertEqual((s["circuit_c_minimum"],s["circuit_c_maximum"],s["circuit_c_supervised_trial"]),(19,24,"disabled"))
+        with self.assertRaises(ValueError):
+            pilot.settings(dict(opts,trial=True),self.path.parent)
+
+    def test_hot_water_blocks(self):
+        self.proof["hot_water_pump"]="on"
+        for m in range(65): self.tick(m)
+        self.assertFalse(self.actions)
+
+    def test_no_expiry(self):
+        self.house.store(supervised_circuit_trial=dict(state="expired",armed_at=self.origin-90000,arm_expires_at=self.origin-3600))
+        for m in range(52): self.tick(m)
+        self.assertEqual([x["target"] for x in self.actions],[225])
+
+    def test_unknown_trial_never_converted(self):
+        self.house.store(supervised_circuit_trial=dict(state="uncertain",id="e"*32))
+        for m in range(60): self.tick(m)
+        self.assertTrue(self.house.supervised_trial_locked)
+        self.assertFalse(self.actions)

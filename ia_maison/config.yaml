@@ -1,7 +1,7 @@
 name: "IA Maison V2 — Régulation"
-version: "0.2.4.15-pilot.1"
+version: "0.2.4.15-pilot.2"
 slug: ia_maison_v2_pilot
-description: "Corrections Danfoss et un essai C avec restitution supervisée"
+description: "Corrections Danfoss et circuit C adaptatif 19 à 24 °C"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
 arch: [aarch64, amd64]
 startup: services
@@ -17,12 +17,14 @@ panel_title: IA V2
 options:
   enabled: false
   trial: false
+  adaptive_19_24: false
   circuit_c_schedule: ""
   profile_seed: ""
   inhibited_boost_rooms: []
 schema:
   enabled: bool
   trial: bool
+  adaptive_19_24: "bool?"
   circuit_c_schedule: str
   profile_seed: str
   inhibited_boost_rooms:
