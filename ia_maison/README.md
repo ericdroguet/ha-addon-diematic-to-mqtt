@@ -58,3 +58,12 @@ La première évaluation favorable du scénario stable arrive à 45 minutes.
 Mettre à jour l’application Observation en conservant ses options et son
 volume. Vérifier la première collecte et `control: false`. Pour revenir
 à la phase 3, restaurer uniquement cette application depuis sa sauvegarde.
+
+## Circuit C et ballon électrique indépendant
+Le circuit C accepte les cycles de chauffage seul, quel que soit le statut
+du ballon électrique séparé, y compris si sa télémétrie manque. Cela concerne
+la référence, les interruptions brèves et les comparaisons de fioul. Les
+cycles mixtes, sanitaires ou à priorité chaudière inconnue restent exclus.
+Aucun ordre au ballon. La télémétrie et les comparaisons Wilo restent inchangées.
+Tester avec python -m unittest -v. Mise à jour uniquement au repos après
+accord, sauvegarde préalable et repli par restauration de cette application.

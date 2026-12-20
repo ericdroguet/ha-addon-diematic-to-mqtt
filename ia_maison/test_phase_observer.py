@@ -77,7 +77,7 @@ class ObserverTest(unittest.TestCase):
 
     def test_actual_http_handler(self):
         rows,hs=fixture()
-        self.assertEqual(app.APP_VERSION,"0.2.4.15-phase.5")
+        self.assertEqual(app.APP_VERSION,"0.2.4.15-phase.6")
         result=PhaseObserver().step(T,rows,{EID:{}},hs)
         with app.LOCK:
             before=app.STATUS.copy()

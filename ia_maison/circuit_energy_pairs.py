@@ -20,7 +20,7 @@ def _project(cycles):
         observed = cycle.get("wilo_observation")
         if (not isinstance(observed, dict) or not all(number(cycle.get(k)) for k in MEASURES)
             or cycle.get("peak_complete") is not True or cycle.get("wilo_settings_changed") is not False
-            or cycle.get("context") != "heating_only" or cycle.get("electric_ecs_context") != "off"
+            or cycle.get("context") != "heating_only"
             or type(cycle.get("room_target_changes")) is not int or cycle["room_target_changes"] != 0
             or type(cycle.get("fuel_counter_discontinuities")) is not int or cycle["fuel_counter_discontinuities"] != 0):
             continue

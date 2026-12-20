@@ -79,7 +79,7 @@ class TrialStatusTest(unittest.TestCase):
         self.assertNotIn("circuit_c_supervised_trial:", manifest)
         self.assertNotIn("house_control_enabled:", manifest)
         self.assertIn("v2_observation_enabled: false", manifest)
-        self.assertEqual(app.APP_VERSION, "0.2.4.15-phase.5")
+        self.assertEqual(app.APP_VERSION, "0.2.4.15-phase.6")
 
     def test_heartbeat_requires_real_guard_capability_and_never_returns_gate(self):
         now = 2000
