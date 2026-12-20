@@ -89,3 +89,30 @@ cycles mixtes, sanitaires ou à priorité chaudière inconnue restent exclus.
 Aucun ordre au ballon. La télémétrie et les comparaisons Wilo restent inchangées.
 Tester avec python -m unittest -v. Mise à jour uniquement au repos après
 accord, sauvegarde préalable et repli par restauration de cette application.
+
+## 0.2.4.15-pilot.6 — reprise du circuit C en mode continu
+
+Base GitHub 2b8f7492. Le pilote continu Icon/Danfoss évalue la circulation C
+pendant la charge sanitaire, sans agir sur la priorité Diematic. Il exige
+l'état connu de la pompe ECS, une pompe C active, un débit validé, une
+température de départ suivant sa cible et une relecture avant tout nouvel
+ordre. Les cycles mixtes restent exclus de la comparaison énergétique.
+Les autorisations d'essai supervisé historiques ne changent pas.
+
+Une interruption brève suspend la référence au lieu de l'effacer. Dans
+la fenêtre de confort existante de 15 minutes entre observations valides,
+le pilote conserve les points de contexte comparable. Le temps sans preuve
+ne compte ni pour les 45 minutes ni pour le délai de trois heures. Le
+journal expose la durée valide, la durée inconnue et les cycles. Après
+une interruption plus longue ou un changement de contexte, il reconstruit
+la référence. Le redémarrage ne restaure pas cette fenêtre en mémoire.
+Aucun délai d'essai actif n'est prolongé.
+
+Validation hors production avec python -m unittest -v, notamment test_pilot.Range.
+Sur un scénario synthétique confortable avec trois cycles comparables,
+l'ordre de 22,5 °C part à 45 min en parallèle de l'ECS, à 47 min avec
+un sondage manquant et à 54 min après sept minutes d'arrêt. Le test de
+repli confirme 23 °C après perte de confort. Ces résultats ne démontrent
+aucune économie réelle. Installer après accord, sauvegarde et vérification
+du repos du pilote. Garder les options. Pour revenir en arrière, attendre
+la restitution des ordres et restaurer la sauvegarde pilot.5 au repos.

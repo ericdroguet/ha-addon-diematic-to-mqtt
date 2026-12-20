@@ -192,9 +192,17 @@ def _evaluating(obj):
 def _decision(raw):
     obj = _mapping(raw)
     if _evaluating(obj):
+        valid, unknown, cycles = (obj.get(k) for k in
+                                 ("reference_valid_s","reference_unknown_s","reference_cycles"))
+        progress = ""
+        if all(type(v) is int and 0 <= v <= 86400 for v in (valid,unknown,cycles)):
+            progress = (f"<p>Durée validée · {valid//60} min {valid%60} s<br>"
+                        f"Durée inconnue · {unknown//60} min {unknown%60} s<br>"
+                        f"Cycles comparables · {cycles} / 3</p>")
         return (f'<section id="decision" class="card decision"><h2>Décision</h2>'
                 f'<h3 class="action">Évaluation en cours</h3><p class="reason">{_reason(REFERENCE_WAIT, MISSING)}</p>'
                 f'<p class="meta">Circuit C · {_time(obj.get("at"))}</p>'
+                f'{progress}'
                 '<p>La régulation a besoin d’au moins 45 minutes de mesures. '
                 'Si elle compte moins de trois cycles comparables, cette attente peut durer jusqu’à trois heures.</p>'
                 f'<dl class="measures">{_reading("Consigne observée", obj.get("observed_setting"))}</dl></section>')

@@ -147,7 +147,56 @@ class Range(CircuitFixture,unittest.TestCase):
         with self.assertRaises(ValueError):
             pilot.settings(dict(opts,trial=True),self.path.parent)
 
-    def test_hot_water_blocks(self):
+    def test_parallel_ecs_with_stable_supply(self):
+        for m in range(46):
+            if m==44:
+                self.proof["hot_water_pump"]="on"
+                self.cycle_context="ecs_active"
+            self.tick(m)
+        self.assertEqual([x["target"] for x in self.actions],[225])
+        self.apply_command()
+        self.tick(46)
+        self.assertEqual(self.house.data["phase"],"active")
+        self.rows[h.SALON]["attributes"]["current_temperature"]=21.
+        for m in range(47,64):
+            self.tick(m)
+            if len(self.actions)>1:
+                break
+        self.assertEqual([x["target"] for x in self.actions],[225,230])
+        self.apply_command()
+        self.tick(m+1)
+        self.assertEqual(self.house.data["phase"],"idle")
+
+    def test_short_pump_stop_pauses_valid_time(self):
+        for m in range(55):
+            self.proof.update(hot_water_pump="on" if 44<=m<51 else "off",
+                              zone_c_pump="off" if 44<=m<51 else "on")
+            if m>=44:
+                self.cycle_context="ecs_active"
+            d=self.tick(m)["decision"]["adaptive_circuit"]
+            if m<54:
+                self.assertFalse(self.actions)
+        self.assertEqual((d["reference_valid_s"],d["reference_unknown_s"]),(2700,540))
+        self.assertEqual([x["target"] for x in self.actions],[225])
+
+    def test_skipped_poll_is_unknown(self):
+        for m in range(48):
+            if m!=44:
+                d=self.tick(m)["decision"]["adaptive_circuit"]
+            if m<47:
+                self.assertFalse(self.actions)
+        self.assertEqual(d["reference_unknown_s"],120)
+        self.assertEqual([x["target"] for x in self.actions],[225])
+
+    def test_long_shutdown_rebuilds(self):
+        for m in range(70):
+            self.proof["zone_c_pump"]="off" if 44<=m<64 else "on"
+            d=self.tick(m)["decision"]["adaptive_circuit"]
+        self.assertLess(d["reference_valid_s"],360)
+        self.assertFalse(self.actions)
+
+    def test_hot_water_with_departure_error_blocks(self):
+        self.proof.update(zone_c_departure_temp=44.5,zone_c_target_temp=49.8)
         self.proof["hot_water_pump"]="on"
         for m in range(65): self.tick(m)
         self.assertFalse(self.actions)
@@ -217,3 +266,62 @@ class Range(CircuitFixture,unittest.TestCase):
         self.apply_command()
         self.tick(46)
         self.assertEqual(self.house.data["phase"], "active")
+
+    def test_journal_shows_time_without_counting_missing_icon(self):
+        import heating_journal, heating_local_decision, heating_dashboard_ui
+        for m in range(46):
+            self.rows[h.SALON]["state"]="unavailable" if m==44 else "auto"
+            self.tick(m)
+        self.assertFalse(self.actions)
+        event={"at":self.last_tick}
+        heating_local_decision.enrich(event,self.house.last,self.house.data,enabled=True,adaptive_enabled=True)
+        view=heating_dashboard_ui._decision(heating_journal._decision(event["decision"],self.last_tick))
+        self.assertIn("Durée validée · 43 min",view)
+        self.assertIn("Durée inconnue · 2 min",view)
+        self.tick(46)
+        self.tick(47)
+        self.assertEqual([x["target"] for x in self.actions],[225])
+
+    def test_manual_change_during_pause_is_not_overwritten(self):
+        for m in range(60):
+            self.proof["zone_c_pump"]="off" if 44<=m<51 else "on"
+            if m==48:
+                self.proof["zone_c_day"]=22.
+                self.rows[h.DAY]["state"]="22.0"
+            self.tick(m)
+        self.assertFalse(self.actions)
+        self.assertEqual(self.house.last["adaptive_circuit"]["reason"],"consigne_externe_ou_preuve_circuit_perdue")
+
+    def test_local_danfoss_parallel_ecs_with_flow(self):
+        self.backend.write=Mock(return_value=None)
+        zone=next(e for e in h.DANFOSS if e!=h.SALON and e in self.rows)
+        self.rows[zone]["attributes"].update(current_temperature=20.6,hvac_action="heating")
+        self.proof["hot_water_pump"]="on"
+        for m in range(25):
+            self.tick(m)
+            if self.backend.write.called:
+                break
+        self.backend.write.assert_called_once_with(zone,22.,21.5)
+        self.assertFalse(self.actions)
+
+    def test_five_minute_publications_four_stops(self):
+        from test_circuit_c import advance, iso
+        def thermostat_clock(rows,now):
+            advance(rows,now)
+            for eid in h.DANFOSS:
+                rows[eid]["last_reported"]=iso(now-(now-self.origin)%300)
+        with patch("test_circuit_c.advance",side_effect=thermostat_clock):
+            for m in range(100):
+                stopped=any(start<=m<end for start,end in ((4,11),(22,27),(39,44),(57,62)))
+                self.proof.update(hot_water_pump="on" if 4<=m<62 else "off",
+                                  zone_c_pump="off" if stopped else "on")
+                self.cycle_context="ecs_active" if m<=70 else "heating_only"
+                d=self.tick(m)["decision"]["adaptive_circuit"]
+                if self.actions:
+                    break
+            self.assertEqual(m,99)
+            self.assertFalse(self.actions)
+            self.assertGreaterEqual(d["reference_valid_s"],3600)
+            self.assertEqual(d["reference_unknown_s"],1800)
+            self.tick(100)
+            self.assertEqual([x["target"] for x in self.actions],[225])

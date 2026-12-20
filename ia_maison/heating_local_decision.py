@@ -151,5 +151,9 @@ def enrich(event, report, data, *, enabled, adaptive_enabled):
         room = next((r for r in event.get("rooms", ()) if isinstance(r, dict)
                      and (r.get("reference_room") is True or r.get("label") == "Salon TV")), {})
         decision.update(room=room.get("room"), comfort_margin=room.get("comfort_margin"))
+    if reason == "attente_reference_confort_eau_et_cycles":
+        for key in ("reference_valid_s","reference_unknown_s","reference_cycles"):
+            if type(status.get(key)) is int and status[key]>=0:
+                decision[key] = status[key]
     event["decision"] = decision
     return event

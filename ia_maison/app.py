@@ -2094,7 +2094,7 @@ def main(*, settings=None, coordinator=None, transport=None):
         house.observe_trial_permit(failed_at)
         house.supervised_data_interrupted(failed_at)
         active.flow_tracker.interrupt(failed_at)
-        house.circuit_history.clear()
+        house.pause_reference(failed_at,{})
         house.observe_wilo_recovery({},failed_at)
         if house.supervised_trial_locked:
             try:

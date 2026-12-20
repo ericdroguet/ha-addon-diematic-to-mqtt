@@ -116,6 +116,9 @@ def _decision(raw, at):
     decision.update(at=_iso(at) if at is not None else None, action=_enum(raw.get("action"), ACTIONS),
                     confidence=_enum(raw.get("confidence"), CONFIDENCE))
     decision.update({key: _measurement(raw.get(key), unit, at) for key, unit in DECISION_UNITS.items()})
+    for key in ("reference_valid_s","reference_unknown_s","reference_cycles"):
+        if type(raw.get(key)) is int and 0 <= raw[key] <= 86400:
+            decision[key] = raw[key]
     return decision
 
 

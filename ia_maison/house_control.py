@@ -349,15 +349,21 @@ def modbus_proof(rows,now):
     if ts is None or ts!=n(p.get("read_at")) or not -5<=now-ts<=150:return None,None
     return ts,p
 
-def plumbing(rows,now):
+def plumbing(rows,now, *, concurrent=False):
     ts,p=modbus_proof(rows,now)
     if ts is None:return None,"lecture_diematic_non_confirmee"
-    if p.get("hot_water_pump")!="off":return None,"priorite_ecs_ou_etat_inconnu"
+    ecs = p.get("hot_water_pump")
+    if ecs != "off" and not (concurrent and ecs == "on"):
+        return None,"priorite_ecs_ou_etat_inconnu"
     if p.get("zone_c_pump")=="off":return None,"circulation_c_arretee_par_diematic"
     if p.get("zone_c_pump")!="on":return None,"circulation_non_confirmee"
     supply=n(p.get("zone_c_departure_temp"));outside=n(p.get("ext_temp"))
     if supply is None or not 25<=supply<72:return None,"depart_hors_plage_essai"
     if outside is None or outside<0:return None,"gel_ou_meteo_non_confirmee"
+    if ecs == "on":
+        target = n(p.get("zone_c_target_temp"))
+        if target is None or abs(target-supply)>circuit_c.FOLLOW_ERROR:
+            return None,"depart_c_ne_suit_pas_sa_consigne"
     return {"supply":supply,"outside":outside,"stamp":ts},"ok"
 
 def home_blocker(rows):
@@ -409,8 +415,8 @@ def circuit_day_window(rows, schedule_eid, now):
     return end, "ok"
 
 
-def circuit_observation(rows, report, config, now):
-    p, reason = plumbing(rows, now)
+def circuit_observation(rows, report, config, now, *, concurrent=False):
+    p, reason = plumbing(rows, now, concurrent=concurrent)
     if p is None:
         return None, reason
     _, proof = modbus_proof(rows, now)
@@ -579,7 +585,7 @@ class Decision:
         return {**policy, "minutes":minutes}
 
     def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True, quarantined=(), legacy_c=True,
-            inhibited_boost_rooms=(), recommend_boost=None, room_gains=None, salon_icon_ambient=None):
+            inhibited_boost_rooms=(), recommend_boost=None, room_gains=None, salon_icon_ambient=None, concurrent=False):
         zones, skipped = zone_data(rows, now, valeric_danfoss=self.valeric_danfoss)
         probe = salon_probe(rows, now, self.probe, self.probe_history if record else self.probe_history.copy())
         salon = zones.get(SALON)
@@ -598,7 +604,7 @@ class Decision:
         sustained_cold = (cold_since is not None and now-cold_since[1]>=PROBE_CONFIRM_SECONDS
                           and head_report>cold_since[2] and probe["reported"]>cold_since[3])
         hyd, wx = wilo_data(rows, now), environment(clean, now)
-        p, reason = plumbing(rows, now)
+        p, reason = plumbing(rows, now, concurrent=concurrent)
         room_decisions = dict(skipped)
         report = {"zones":zones,"excluded":skipped,"hydraulic":hyd,"weather":wx,
                   "duty":"aucune","reason":reason,"order":None,"room_decisions":room_decisions,
@@ -1543,6 +1549,9 @@ class Coordinator:
         self.rearm_c = rearm_c
         self.circuit_rearm_sample = None
         self.circuit_history = collections.deque(maxlen=400)
+        self.reference_poll = poll_seconds
+        self.reference_gaps = {}
+        self.reference_break = False
         self.circuit_trial = None
         self.circuit_cycles = ()
         try:
@@ -2071,6 +2080,10 @@ class Coordinator:
             learning = retained
         return learning
 
+    @property
+    def concurrent_heating(self):
+        return False
+
     def plan(self,rows,clean,now,*,record=True):
         def recommend_boost(report, zone):
             policy = boost_learning.recommend(
@@ -2094,7 +2107,7 @@ class Coordinator:
         report = self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),
                                    record=record,quarantined=self.unresolved_incidents(),
                                    inhibited_boost_rooms=self.inhibited_boost_rooms,recommend_boost=recommend_boost,
-                                   room_gains=self.room_gains,
+                                   room_gains=self.room_gains, concurrent=self.concurrent_heating,
                                    salon_icon_ambient=self.circuit_ambient if self.salon_icon_mode else None,
                                    legacy_c=(not self.supervised_trial_locked and self.adaptive_c is None
                                              and self.circuit_c_ambient_sources == {}
@@ -2311,7 +2324,9 @@ class Coordinator:
         flow_at = (raw_proof.acquired_at if raw_proof else
                    stamp(flow_row.get("last_reported") or flow_row.get("last_updated")))
         counter_interrupted = self.observe_wilo_counter(life,life_at,now)
-        interrupted = (not proof or proof.get("hot_water_pump")!="off" or proof.get("zone_c_pump")!="on"
+        interrupted = (not proof or proof.get("zone_c_pump")!="on"
+                       or (proof.get("hot_water_pump")!="off" and not
+                           (self.concurrent_heating and proof.get("hot_water_pump")=="on"))
                        or not hyd["valid"] or hyd["flow"]<circuit_c.MIN_FLOW or counter_interrupted
                        or a(life_row).get("restored") or a(flow_row).get("restored"))
         self.flow_ready = self.flow_tracker.observe(rows,now,interrupted=interrupted,qualify=qualify,
@@ -2336,9 +2351,17 @@ class Coordinator:
             self.set_wilo_recovery(None)
             self.wilo_recovery_sample = None
 
+    def pause_reference(self, now, status):
+        history = self.circuit_history
+        if not self.concurrent_heating or not history or not 0 < now-history[-1][0] <= circuit_c.COMFORT_WINDOW:
+            history.clear()
+            return
+        self.reference_break = True
+        status.update(reference_paused=True, last_valid_at=history[-1][0])
+
     def plan_circuit(self, rows, report, now, record, *, return_only=False):
         config = self.adaptive_c
-        water, reason = circuit_observation(rows,report,config,now)
+        water, reason = circuit_observation(rows,report,config,now,concurrent=self.concurrent_heating)
         report["adaptive_circuit"] = {"reason":reason}
         status = report["adaptive_circuit"]
         if self.circuit_ambient:
@@ -2347,7 +2370,12 @@ class Coordinator:
             if water is not None:
                 status["reason"]="reprise_wilo_en_attente"
             if record:
-                self.circuit_history.clear()
+                if status["reason"] in ("circulation_c_arretee_par_diematic","reprise_wilo_en_attente",
+                        "lecture_diematic_non_confirmee","distribution_circuit_c_non_confirmee",
+                        "depart_c_ne_suit_pas_sa_consigne","circulation_non_confirmee"):
+                    self.pause_reference(now,status)
+                else:
+                    self.circuit_history.clear()
             return
         if self.supervised_trial_locked:
             version = water["bridge"].get("trial_guard_version")
@@ -2363,7 +2391,13 @@ class Coordinator:
         rooms, missing = self.rooms_for_circuit(rows,now,report["salon_probe"])
         if self.circuit_ambient and SALON in missing:
             status.update(reason=self.circuit_ambient["ambient_source_status"],rooms_missing=missing)
-            self.circuit_history.clear()
+            if record:
+                self.pause_reference(now,status)
+            return
+        if self.concurrent_heating and missing:
+            status.update(reason="couverture_des_pieces_incomplete",rooms_missing=missing)
+            if record:
+                self.pause_reference(now,status)
             return
         goals = {room:v["target"] for room,v in rooms.items()}
         context = circuit_c.context(water,goals,config,rooms=rooms)
@@ -2371,11 +2405,23 @@ class Coordinator:
                {k:v for k,v in context.items() if k != "outside"},tuple(missing))
         history = self.circuit_history
         if record and self.flow_ready is None:
-            history.clear()
+            self.pause_reference(now,status)
         elif record:
-            if history and (key!=history[-1][1] or not 0<now-history[-1][0]<=self.decision.max_gap
+            limit = circuit_c.COMFORT_WINDOW if self.concurrent_heating else self.decision.max_gap
+            if history and (key!=history[-1][1] or not 0<now-history[-1][0]<=limit
                             or abs(water["outside"]-history[0][2])>2):
                 history.clear()
+            unknown = 0
+            if self.concurrent_heating and history:
+                interval = now-history[-1][0]
+                if self.reference_break or interval>self.reference_poll+30:
+                    unknown = interval
+            self.reference_break = False
+            if self.concurrent_heating:
+                self.reference_gaps = {t:d for t,d in self.reference_gaps.items()
+                                       if history and history[0][0]<t<now}
+                if unknown:
+                    self.reference_gaps[now] = unknown
             history.append((now,key,water["outside"],rooms,water["stamp"],water["target"],water["supply"]))
         last_trial = saved.get("validated")
         attributed_trial = (last_trial if last_trial and last_trial.get("value") == current
@@ -2450,7 +2496,16 @@ class Coordinator:
         reference_cycles = circuit_c.compared_cycles(self.circuit_cycles,start,now,water["outside"])
         if new_reference and context.get("comfort_sources"):
             reference_cycles = reference_in_context(reference_cycles,context)
-        if now-start<45*60 or (len(reference_cycles)<circuit_c.MIN_CYCLES and now-start<circuit_c.MAX_TRIAL_SECONDS):
+        elapsed = now-start
+        if self.concurrent_heating:
+            # Only completed intervals between qualifying samples count. A final
+            # reread may veto dispatch, never add extra evidence.
+            end = history[-1][0]
+            unknown = sum(min(d,t-start) for t,d in self.reference_gaps.items() if t>start)
+            elapsed = max(0,end-start-unknown)
+            status.update(reference_valid_s=round(elapsed),reference_unknown_s=round(unknown),
+                          reference_cycles=len(reference_cycles))
+        if elapsed<45*60 or (len(reference_cycles)<circuit_c.MIN_CYCLES and elapsed<circuit_c.MAX_TRIAL_SECONDS):
             status["reason"] = "attente_reference_confort_eau_et_cycles"
             return
         earlier = next((sample[3] for sample in reversed(history) if start <= sample[0] <= now-15*60),{})
@@ -2744,7 +2799,7 @@ class Coordinator:
                 reason = "essai_unique_echeance"
             else:
                 config = self.adaptive_c
-                water = circuit_observation(rows,self.last,config,now)[0] if config else None
+                water = circuit_observation(rows,self.last,config,now,concurrent=self.concurrent_heating)[0] if config else None
                 rooms, missing = self.rooms_for_circuit(rows,now,self.last["salon_probe"])
                 if (water is None or self.flow_ready is None or self.wilo_recovery_pending
                     or self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240
@@ -2770,7 +2825,7 @@ class Coordinator:
         command = self.data["circuit_command"]
         proof_at, proof = modbus_proof(rows,now)
         config = self.adaptive_c
-        water = circuit_observation(rows,self.last,config,now)[0] if config else None
+        water = circuit_observation(rows,self.last,config,now,concurrent=self.concurrent_heating)[0] if config else None
         rooms, _ = self.rooms_for_circuit(rows,now,self.last["salon_probe"])
         actual = n((proof or {}).get("zone_c_"+regime))
         owner = ((proof or {}).get("zone_c_owners") or {}).get(regime)
@@ -2831,7 +2886,7 @@ class Coordinator:
                 return
             self.observe_wilo_recovery(latest,now,qualify=False)
             latest_report = {**self.last,"hydraulic":wilo_data(latest,now)}
-            latest_water, check = circuit_observation(latest,latest_report,config,now)
+            latest_water, check = circuit_observation(latest,latest_report,config,now,concurrent=self.concurrent_heating)
             latest_rooms, missing = self.rooms_for_circuit(latest,now,self.last["salon_probe"])
             if (latest_water is None or latest_water["owner"]!=command or latest_water["current"]!=target
                 or latest_water["bridge"].get("gate")!=order["gate"] or latest_water["bridge"].get("state")!="ready"
@@ -2875,7 +2930,11 @@ class Coordinator:
             or setpoint(rows.get(DAY,{}),DAY)!=order["want"] or topic!=order["topic"]):
             self.mark(now,"programme_ou_propriete_circuit_modifie",phase="attention")
             return None
-        if (proof.get("hot_water_pump")!="off" or proof.get("zone_c_pump")!="on"
+        if ((proof.get("hot_water_pump")!="off" and not (
+                self.concurrent_heating and proof.get("hot_water_pump")=="on"
+                and not self.wilo_recovery_pending and self.flow_ready is not None
+                and wilo_data(rows,now)["valid"] and wilo_data(rows,now)["flow"]>=circuit_c.MIN_FLOW))
+            or proof.get("zone_c_pump")!="on"
             or proof.get("zone_c_native_regime")!="day" or state(rows,HOUSE_MODE)!="schedule"
             or state(rows,HOUSE_STATE) not in ("at_home","asleep")
             or circuit_day_window(rows,order["guard_schedule"],now)[0] is None):
@@ -3388,7 +3447,7 @@ class Coordinator:
             # Journals from the previous candidate could close a still-provisional result.
             self.end_circuit_comparison(saved,validated,now,"ancienne_comparaison_close")
             return
-        water, _ = circuit_observation(rows,self.last,self.adaptive_c,now)
+        water, _ = circuit_observation(rows,self.last,self.adaptive_c,now,concurrent=self.concurrent_heating)
         rooms, missing = self.rooms_for_circuit(rows,now,self.last["salon_probe"])
         if (water is None or self.wilo_recovery_pending or missing or water["owner"] != saved["owner"]
             or water["bridge"]["gate"] != saved["gate"] or water["current"] != validated["value"]
@@ -3542,7 +3601,7 @@ class Coordinator:
         status.update(reason="rearmement_circuit_attend_lectures_concordantes",rearm_gate=bridge["gate"])
         if (self.last.get("order") or {}).get("eid") in CIRCUIT_SETTINGS:
             self.last.update(order=None,duty="aucune",reason=status["reason"])
-        water, _ = circuit_observation(rows,self.last,self.adaptive_c,now)
+        water, _ = circuit_observation(rows,self.last,self.adaptive_c,now,concurrent=self.concurrent_heating)
         if (water is None or actual!=expected or water["owner"] is not None
             or not self.adaptive_c.minimum<=expected<=self.adaptive_c.maximum
             or not self.legacy_clear() or not self.backend.clear()):
@@ -3797,7 +3856,7 @@ class Coordinator:
         if p["eid"] in CIRCUIT_SETTINGS:
             self.observe_wilo_recovery(fresh_rows,now,qualify=False)
             if self.wilo_recovery_pending or self.flow_ready is None:
-                self.circuit_history.clear()
+                self.pause_reference(now,{})
         latest=self.plan(fresh_rows,clean,now,record=False)
         new=latest["order"]
         if p.get("adaptive_c"):

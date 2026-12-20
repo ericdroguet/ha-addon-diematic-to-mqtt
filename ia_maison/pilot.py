@@ -91,6 +91,10 @@ class ContinuousTransport(Transport):
 
 class ContinuousPilot(Pilot):
     """Use the verified native adaptive path. Never convert an in-flight trial."""
+    @property
+    def concurrent_heating(self):
+        return not self.supervised_trial_locked and self.salon_icon_mode and self.valeric_danfoss
+
     def observe_trial_permit(self, now):
         super().observe_trial_permit(now)
         permit = self.data.get("supervised_circuit_trial")
@@ -122,7 +126,11 @@ class ContinuousPilot(Pilot):
         owners = (proof or {}).get("zone_c_owners")
         ok = (not self.supervised_trial_locked and self.salon_icon_mode and self.valeric_danfoss
               and stamp is not None and stamp<=now and not proof.get("restored")
-              and proof.get("hot_water_pump")=="off" and bridge.get("state")=="ready"
+              and h.plumbing(rows,now,concurrent=self.concurrent_heating)[0] is not None
+              and (proof.get("hot_water_pump")=="off" or (
+                  not self.wilo_recovery_pending and self.flow_ready is not None
+                  and report["hydraulic"]["valid"] and report["hydraulic"]["flow"]>=h.circuit_c.MIN_FLOW))
+              and bridge.get("state")=="ready"
               and bridge.get("trial_guard_version")==2 and bridge.get("stop_durable") is True
               and (bridge.get("trial_guard") or {}).get("state")=="idle"
               and owners==({"day":saved["owner"]} if saved.get("owner") else {})
