@@ -1,5 +1,5 @@
 name: "IA Maison V2 — Observation"
-version: "0.2.4.15-phase.3"
+version: "0.2.4.15-phase.5"
 slug: ia_maison_v2_observation
 description: "Propositions de chauffage en lecture seule. Aucun pilotage."
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"

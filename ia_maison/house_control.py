@@ -1494,6 +1494,8 @@ def fuel_state(rows, now):
 
 class Coordinator:
     """Persist before I/O and never replay a pending write."""
+    single_icon_report = False
+
     def __init__(self,path,backend,enabled=False,legacy_clear=None,poll_seconds=60,clock=None,adaptive_c=None,stop_c=False,rearm_c="",inhibited_boost_rooms=(),room_gains=None,circuit_c_ambient_sources=None,circuit_c_supervised_trial=None, retry_expired_unstarted="",valeric_danfoss=False):
         self.path=Path(path);self.backend=backend;self.enabled=enabled is True
         self.legacy_clear=legacy_clear or (lambda:True)
@@ -1531,6 +1533,7 @@ class Coordinator:
         self.circuit_report_coverage = ReportCoverage() if self.circuit_c_ambient_sources else None
         self.circuit_ambient_history = collections.deque(maxlen=256)
         self.circuit_ambient_floor = None
+        self.icon_jump_pending = False
         self.circuit_ambient_authority = None
         self.circuit_ambient = None
         self.circuit_c_supervised_trial = circuit_c_supervised_trial
@@ -2241,7 +2244,7 @@ class Coordinator:
                 or reported==history[-1][0] and temperature!=history[-1][1]):
             code = "rapport_ambiant_incoherent"
         if code:
-            # Losing evidence invalidates the pair even on a transient last reread.
+            # Require a publication after the fault, including on the final reread.
             self.circuit_ambient_floor = max(now, self.circuit_ambient_floor or now)
             history.clear()
         else:
@@ -2249,14 +2252,28 @@ class Coordinator:
                           ambient_deficit_c=round(goal-temperature,2))
             while history and now-history[0][0]>circuit_c.COMFORT_WINDOW:
                 history.popleft()
+            single = self.salon_icon_mode and self.single_icon_report
+            limit = .6+1e-8 if single else .6
             if not history or reported>history[-1][0]:
-                if history and abs(temperature-history[-1][1])>.6:
+                if history and abs(temperature-history[-1][1])>limit:
                     history.clear()
+                    self.icon_jump_pending = single
                 if self.circuit_ambient_floor is None or reported>self.circuit_ambient_floor:
                     history.append((reported,temperature))
-            stable = (len(history)>=2 and reported-history[0][0]>=PROBE_CONFIRM_SECONDS
-                      and max(t for _,t in history)-min(t for _,t in history)<=.6)
-            code = "confirmee" if stable else "deux_rapports_ambiants_attendus"
+            # A normal V2 Icon publication qualifies immediately. After a sudden
+            # jump, require a stable span on the source clock, never on poll time.
+            coherent = bool(history) and max(t for _,t in history)-min(t for _,t in history)<=limit
+            stable_span = len(history)>=2 and reported-history[0][0]>=PROBE_CONFIRM_SECONDS
+            if single:
+                if not history:
+                    code = "nouveau_releve_icon_attendu"
+                elif not coherent or (self.icon_jump_pending and not stable_span):
+                    code = "variation_icon_a_confirmer"
+                else:
+                    self.icon_jump_pending = False
+                    code = "confirmee"
+            else:
+                code = "confirmee" if coherent and stable_span else "deux_rapports_ambiants_attendus"
         if self.salon_icon_mode:
             cold_since = None
             for report_at, value in history:

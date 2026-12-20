@@ -102,22 +102,22 @@ class ObservationMainTest(unittest.TestCase):
         self.assertFalse(live["commands"])
         self.assertEqual({p["state"] for _,p in live["permits"]}, {"disarmed"})
         self.assertEqual(views[0]["state"], "waiting")
-        self.assertTrue(all(v["proposal"]["target"] is None for v in views[:51]))
-        self.assertEqual(views[51]["proposal"]["target"], 22.5)
-        self.assertEqual(views[51]["observed_c"], 23.)
-        self.assertEqual(views[51]["evidence"]["observed_s"], 45*60)
+        self.assertTrue(all(v["proposal"]["target"] is None for v in views[:45]))
+        self.assertEqual(views[45]["proposal"]["target"], 22.5)
+        self.assertEqual(views[45]["observed_c"], 23.)
+        self.assertEqual(views[45]["evidence"]["observed_s"], 45*60)
 
     def test_one_missing_report_preserves_evidence_but_requires_fresh_readings(self):
-        live, views = self.replay(True, mode="disarmed", missing_at=50, minutes=66)
+        live, views = self.replay(True, mode="disarmed", missing_at=44, minutes=60)
         self.assertFalse(live["commands"])
-        self.assertIn(lab.ROOM_A, views[50]["missing"])
-        before, resumed = views[49]["evidence"], views[51]["evidence"]
+        self.assertIn(lab.ROOM_A, views[44]["missing"])
+        before, resumed = views[43]["evidence"], views[45]["evidence"]
         self.assertEqual(before["observed_s"], 43*60)
         self.assertEqual(resumed["observed_s"], before["observed_s"])
         self.assertEqual((resumed["unknown_s"], resumed["fresh_remaining_s"]), (120, 900))
-        self.assertTrue(all(v["proposal"]["target"] is None for v in views[:66]))
-        self.assertEqual(views[66]["evidence"]["fresh_remaining_s"], 0)
-        self.assertEqual(views[66]["proposal"]["target"], 22.5)
+        self.assertTrue(all(v["proposal"]["target"] is None for v in views[:60]))
+        self.assertEqual(views[60]["evidence"]["fresh_remaining_s"], 0)
+        self.assertEqual(views[60]["proposal"]["target"], 22.5)
 
     def test_capture_error_is_local_and_next_poll_recovers(self):
         live, views = self.replay(True, minutes=2, fail_at=1)

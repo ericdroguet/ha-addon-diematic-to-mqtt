@@ -110,9 +110,9 @@ class ObservationOnlyTest(unittest.TestCase):
         self.assertNotIn("lab-token", json.dumps(view))
 
     def test_complete_real_cache_path_proposes_without_dispatch_or_replay(self):
-        for minute in range(52):
+        for minute in range(46):
             view = self.poll(minute)
-            self.assertEqual(view["proposal"]["target"], 22.5 if minute == 51 else None)
+            self.assertEqual(view["proposal"]["target"], 22.5 if minute == 45 else None)
         self.assertEqual(view["proposal"]["lever"], "circuit_c")
         self.assertEqual(view["observed_c"], 23.)
         self.assertEqual(view["evidence"]["observed_s"], 45 * 60)
@@ -121,19 +121,19 @@ class ObservationOnlyTest(unittest.TestCase):
         self.assertEqual(view["rooms"][h.SALON]["target"], 21.5)
         self.monitor.close()
         self.monitor = self.start_monitor()
-        self.assertIsNone(self.poll(52)["proposal"]["target"])
+        self.assertIsNone(self.poll(46)["proposal"]["target"])
 
     def test_brief_missing_report_retains_evidence_and_requires_fresh_readings(self):
-        for minute in range(67):
-            view = self.poll(minute, omit=lab.ROOM_A if minute == 50 else None)
-            if minute == 50:
+        for minute in range(61):
+            view = self.poll(minute, omit=lab.ROOM_A if minute == 44 else None)
+            if minute == 44:
                 self.assertIn(lab.ROOM_A, view["missing"])
-            if minute == 51:
+            if minute == 45:
                 evidence = view["evidence"]
                 self.assertEqual(evidence["observed_s"], 43 * 60)
                 self.assertEqual(evidence["unknown_s"], 120)
                 self.assertEqual(evidence["fresh_remaining_s"], 900)
-            self.assertEqual(view["proposal"]["target"], 22.5 if minute == 66 else None)
+            self.assertEqual(view["proposal"]["target"], 22.5 if minute == 60 else None)
 
     def test_other_owner_and_active_trial_guard_each_suspend_comparison(self):
         for minute in range(52):

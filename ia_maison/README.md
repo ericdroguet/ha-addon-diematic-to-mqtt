@@ -1,6 +1,6 @@
 # IA Maison V2 — observation séparée
 
-Paquet 0.2.4.15-phase.3 préparé à partir du candidat 8961d979. Ce répertoire
+Paquet 0.2.4.15-phase.5 issu de 7e72aa8. Ce répertoire
 contient le code du coordinateur nécessaire aux calculs et aux tests. L'unique
 point d'entrée du conteneur est `observer_only.py`. Il ne lance jamais le
 pilote. Le démarrage de l'application et l'activation de l'observation sont
@@ -38,3 +38,23 @@ commande et la séparation des API. Construire depuis ce répertoire avec
 `docker build .`. L'arrêt de cette application suffit pour mettre fin à
 l'observation, sans redémarrage du pilote. Conserver ses données pour
 retrouver l'historique lors de la prochaine session.
+
+## 0.2.4.15-phase.5 — un seul relevé Icon
+
+Base `7e72aa8`. L’application accepte dès le premier relevé natif valide
+la température ambiante du salon TV. La fenêtre de fraîcheur est de 15 minutes.
+Après une perte de mesure ou d’autorité, le relevé doit être publié après
+l’incident. Un saut de plus de 0,6 °C impose six minutes de stabilité entre
+publications et une amplitude cohérente. Relire le cache ne prouve aucune
+durée de déficit. Le journal conserve les anciens motifs historiques.
+
+La qualification de la sonde ne déclenche aucun ordre à elle seule.
+Les critères de confort, de renouvellement des mesures des pièces, de
+circulation, de cycles et de priorité sanitaire restent en place.
+Les tests synthétiques vérifient le démarrage, la reprise après interruption,
+les valeurs incohérentes et les cadences de 305 à 318 secondes.
+La première évaluation favorable du scénario stable arrive à 45 minutes.
+
+Mettre à jour l’application Observation en conservant ses options et son
+volume. Vérifier la première collecte et `control: false`. Pour revenir
+à la phase 3, restaurer uniquement cette application depuis sa sauvegarde.

@@ -20,6 +20,8 @@ ACTIONS = {
 REASONS = {
     "attente_reference_confort_eau_et_cycles": "Attente de la référence de confort, de température d’eau et de cycles.",
     "confort_degrade": "Le confort s’est dégradé.",
+    "nouveau_releve_icon_attendu": "Attendre un relevé Icon publié après l’interruption.",
+    "variation_icon_a_confirmer": "Variation Icon inhabituelle. Attendre des relevés stables sur six minutes.",
     "deux_rapports_ambiants_attendus": "Deux relevés de température ambiante sont attendus.",
     "incident_ou_delai_entre_paliers": "Incident ou délai entre deux paliers.",
     "intention_palier_circuit": "Changement de palier envisagé sur le circuit.",

@@ -222,7 +222,7 @@ class AutonomousReplay(h.Coordinator):
                     or reason not in ("attente_reference_confort_eau_et_cycles",
                                       "couverture_pieces_ou_fin_du_regime", "source_ambiante_indisponible",
                                       "reference_de_circuit_a_reconstituer", "couverture_des_pieces_incomplete",
-                                      "deux_rapports_ambiants_attendus")):
+                                      "nouveau_releve_icon_attendu", "deux_rapports_ambiants_attendus")):
                 return False
         prior = ref.samples[-1]
         water, _ = h.circuit_observation(rows, report, self.adaptive_c, now)
