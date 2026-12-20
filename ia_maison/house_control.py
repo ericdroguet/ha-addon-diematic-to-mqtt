@@ -2249,12 +2249,18 @@ class Coordinator:
                           ambient_deficit_c=round(goal-temperature,2))
             while history and now-history[0][0]>circuit_c.COMFORT_WINDOW:
                 history.popleft()
+            # Only the isolated observer can carry an already qualified Icon
+            # forward. Expiry, invalid input and abrupt changes break continuity.
+            carry = (getattr(self, "retain_icon_confirmation", False)
+                     and self.salon_icon_mode and bool(history)
+                     and (self.circuit_ambient or {}).get("ambient_source_status") == "confirmee")
             if not history or reported>history[-1][0]:
                 if history and abs(temperature-history[-1][1])>.6:
                     history.clear()
+                    carry = False
                 if self.circuit_ambient_floor is None or reported>self.circuit_ambient_floor:
                     history.append((reported,temperature))
-            stable = (len(history)>=2 and reported-history[0][0]>=PROBE_CONFIRM_SECONDS
+            stable = ((carry or (len(history)>=2 and reported-history[0][0]>=PROBE_CONFIRM_SECONDS))
                       and max(t for _,t in history)-min(t for _,t in history)<=.6)
             code = "confirmee" if stable else "deux_rapports_ambiants_attendus"
         if self.salon_icon_mode:

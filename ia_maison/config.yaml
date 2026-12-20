@@ -1,29 +1,29 @@
-name: "IA Maison V2 — Observation"
-version: "0.2.4.15-phase.3"
-slug: ia_maison_v2_observation
-description: "Propositions de chauffage en lecture seule. Aucun pilotage."
+name: "IA Maison V2 — Régulation"
+version: "0.2.4.15-pilot.1"
+slug: ia_maison_v2_pilot
+description: "Corrections Danfoss et un essai C avec restitution supervisée"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
-arch:
-  - aarch64
-  - amd64
+arch: [aarch64, amd64]
 startup: services
 boot: manual
 init: false
 homeassistant_api: true
-hassio_api: false
+hassio_api: true
+hassio_role: default
 ingress: true
 ingress_port: 8099
-panel_icon: mdi:chart-timeline-variant
-panel_title: IA V2 Observation
+panel_icon: mdi:brain
+panel_title: IA V2
 options:
-  v2_observation_enabled: false
+  enabled: false
+  trial: false
   circuit_c_schedule: ""
-  v2_secondary_rooms: []
+  profile_seed: ""
   inhibited_boost_rooms: []
 schema:
-  v2_observation_enabled: bool
+  enabled: bool
+  trial: bool
   circuit_c_schedule: str
-  v2_secondary_rooms:
-    - str
+  profile_seed: str
   inhibited_boost_rooms:
     - str

@@ -2043,13 +2043,13 @@ def parse_circuit_c_ambient_sources(value):
     return False
 
 
-def main():
+def main(*, settings=None, coordinator=None, transport=None):
     global KNOWLEDGE,CATALOG,PROFILES
     stopping=threading.Event()
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM,lambda *_:stopping.set())
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    options = json.loads(Path("/data/options.json").read_text())
+    options = json.loads(Path("/data/options.json").read_text()) if settings is None else settings
     interval = max(30, min(300, int(options.get("poll_seconds",60))))
     days = max(30,min(365,int(options.get("retention_days",365))))
     max_bytes = max(1,min(8,int(options.get("max_storage_gib",5))))*1024**3
@@ -2074,7 +2074,7 @@ def main():
             LOG.error("Configuration du circuit C adaptatif invalide")
     ambient_sources = parse_circuit_c_ambient_sources(options.get("circuit_c_ambient_sources", []))
     trial_mode = heating_trial_status.selection(options.get("circuit_c_supervised_trial", "disabled"))
-    house=Coordinator(DATA/"house_control.json",HouseBackend(os.environ.get("SUPERVISOR_TOKEN","")),
+    house=(coordinator or Coordinator)(DATA/"house_control.json",(transport or HouseBackend)(os.environ.get("SUPERVISOR_TOKEN","")),
                        enabled=house_enabled,legacy_clear=lambda:legacy_journals_clear(DATA),
                        poll_seconds=interval,clock=time.time,adaptive_c=adaptive_c,
                        circuit_c_ambient_sources=ambient_sources,

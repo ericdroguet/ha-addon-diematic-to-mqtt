@@ -48,6 +48,7 @@ class _Planner(AutonomousReplay):
         # stale simulation ledger must never be treated as an active session.
         with TemporaryDirectory() as empty:
             super().__init__(empty, schedule, memory=memory, collective=True, secondary=secondary)
+        self.retain_icon_confirmation = True
         self.path = self.backend = None
         self.profiles = profiles
         self.inhibited_boost_rooms = frozenset(inhibited)

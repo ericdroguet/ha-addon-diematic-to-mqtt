@@ -289,3 +289,36 @@ class ObservationTest(CircuitFixture, unittest.TestCase):
             release.set()
             worker.close()
             self.assertTrue(self.queue.empty())
+
+    def check_cadence(self, seconds):
+        comp = self.comparison()
+        for minute in range(121):
+            self.tick(minute)
+            for eid in h.DANFOSS:
+                self.rows[eid]["last_reported"] = iso(self.origin + minute*60//seconds*seconds)
+            view = comp.observe(*obs.capture(self.last_tick,self.rows,{},self.cycles,SCHEDULE,self.house))
+            self.assertEqual(view["proposal"]["target"], 22.5 if minute >= 56 else None)
+
+    def test_steady_icon_305s(self):
+        self.check_cadence(305)
+
+    def test_steady_icon_306s(self):
+        self.check_cadence(306)
+
+    def test_steady_icon_310s(self):
+        self.check_cadence(310)
+
+    def test_steady_icon_318s(self):
+        self.check_cadence(318)
+
+    def test_reject_icon_jump(self):
+        comp = self.comparison()
+        for minute in range(52):
+            view = comp.observe(*self.snapshot(minute))
+        self.assertEqual(view["proposal"]["target"], 22.5)
+        for minute in range(52, 58):
+            item = self.snapshot(minute)
+            item[1][h.SALON]["attributes"]["current_temperature"] = 13.6
+            view = comp.observe(*item)
+            self.assertNotEqual(view["proposal"]["target"], 22.5)
+            self.assertNotEqual(comp.engine.circuit_ambient["ambient_source_status"], "confirmee")
