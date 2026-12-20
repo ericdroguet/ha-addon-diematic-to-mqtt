@@ -87,6 +87,8 @@ class ObservationTest(CircuitFixture, unittest.TestCase):
             self.tick(minute)
             for eid in h.DANFOSS:
                 self.rows[eid]["last_reported"] = iso(self.origin+300*(minute//5))
+            for cycle in self.cycles:
+                cycle["electric_ecs_context"] = "unknown"
             if minute == 55:
                 self.rows[self.zone].pop("last_reported")
                 self.rows[self.zone]["last_updated"] = iso(self.last_tick)

@@ -207,3 +207,13 @@ class Range(CircuitFixture,unittest.TestCase):
         self.assertTrue(reread.called)
         self.assertEqual(self.actions, [])
         self.assertEqual(self.house.circuit_ambient["ambient_source_status"], "rapport_ambiant_incoherent")
+
+    def test_electric_tank_unreported_does_not_veto_real_controller_path(self):
+        for m in range(46):
+            for cycle in self.cycles:
+                cycle["electric_ecs_context"] = "unknown"
+            self.tick(m)
+        self.assertEqual([x["target"] for x in self.actions], [225])
+        self.apply_command()
+        self.tick(46)
+        self.assertEqual(self.house.data["phase"], "active")

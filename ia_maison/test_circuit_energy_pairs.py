@@ -38,6 +38,20 @@ def comparison(before, after, ctx=CONTEXT):
 
 
 class EnergyPairsTest(unittest.TestCase):
+    def test_only_boiler_dhw_matters_to_circuit_c(self):
+        for state in ("unknown", "active", "off", None):
+            c = cycle(1000)
+            if state is None:
+                c.pop("electric_ecs_context")
+            else:
+                c["electric_ecs_context"] = state
+            self.assertEqual(circuit_c.compared_cycles([c], 0, 2000, 4.5), [c])
+            self.assertEqual(len(pairs.pack_reference([c])), 1)
+            for primary in ("ecs_active", "mixed", "unknown"):
+                blocked = dict(c, context=primary)
+                self.assertEqual(circuit_c.compared_cycles([blocked], 0, 2000, 4.5), [])
+                self.assertEqual(pairs.pack_reference([blocked]), [])
+
     def test_disjoint_complete_cycles_from_producer_and_no_fuel_based_matching(self):
         before = [cycle(i*200) for i in range(3)]
         unsuitable = [cycle(1000+i*200, cloud=10., rate=4.) for i in range(3)]

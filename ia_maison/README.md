@@ -80,3 +80,12 @@ sont les critères du moteur, sans estimation du temps restant. La décision
 brute, les protections et les ordres restent inchangés. Tester avec
 `python -m unittest -v`. Mettre à jour au repos après autorisation.
 Repli au repos vers la sauvegarde pilot.3 en conservant les journaux.
+
+## Circuit C et ballon électrique indépendant
+Le circuit C accepte les cycles de chauffage seul, quel que soit le statut
+du ballon électrique séparé, y compris si sa télémétrie manque. Cela concerne
+la référence, les interruptions brèves et les comparaisons de fioul. Les
+cycles mixtes, sanitaires ou à priorité chaudière inconnue restent exclus.
+Aucun ordre au ballon. La télémétrie et les comparaisons Wilo restent inchangées.
+Tester avec python -m unittest -v. Mise à jour uniquement au repos après
+accord, sauvegarde préalable et repli par restauration de cette application.

@@ -46,10 +46,11 @@ class Settings:
 
 
 def compared_cycles(cycles, start, end, outside):
+    """Require heating-only boiler hydraulics. The separate electric tank is irrelevant."""
     return [
         cycle for cycle in cycles
         if start <= cycle["start"] < cycle["next_start"] <= end
-        and cycle["context"] == "heating_only" and cycle["electric_ecs_context"] == "off"
+        and cycle["context"] == "heating_only"
         and cycle["peak_complete"] and not cycle["wilo_settings_changed"]
         and cycle.get("room_target_changes") == 0
         and cycle["observed_means"].get("outdoor") is not None

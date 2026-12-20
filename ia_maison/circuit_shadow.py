@@ -146,7 +146,7 @@ class Reference:
         for left, right in holes:
             # A completed cycle may reveal a change invisible at both endpoints.
             overlap = [c for c in controller.circuit_cycles if c["start"] < right and left < c["next_start"] <= now]
-            if any(c.get("context") != "heating_only" or c.get("electric_ecs_context") != "off"
+            if any(c.get("context") != "heating_only"
                    or c.get("room_target_changes") != 0 or c.get("wilo_settings_changed") is not False
                    for c in overlap):
                 self.reset()
