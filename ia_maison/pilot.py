@@ -137,6 +137,10 @@ class ContinuousPilot(Pilot):
               and bridge.get("gate")==saved.get("gate",bridge.get("gate"))
               and proof.get("zone_c_day")==saved.get("value",23.))
         if order.get("eid") in h.DANFOSS:
+            if self.adaptive_policy and (report["hydraulic"].get("fault") or 0) > 0:
+                report.update(order=None, duty="aucune", reason="defaut_wilo_signale")
+                status["reason"] = report["reason"]
+                return report
             ok = ok and order["want"]==order["before"]+.5 and order["end"]<=now+1200
         else:
             ok = (ok and order.get("adaptive_c") and order.get("eid")==h.DAY
@@ -168,7 +172,7 @@ def settings(opts, root):
     continuous = opts.get("adaptive_19_24") is True
     if continuous and opts.get("trial") is True:
         raise ValueError("un seul mode de régulation")
-    return dict(house_control_enabled=enabled, chambre_valeric_danfoss=True,
+    return dict(poll_seconds=30 if continuous else 60,house_control_enabled=enabled, chambre_valeric_danfoss=True,
                 circuit_c_adaptive_enabled=True, circuit_c_minimum=19. if continuous else 22.5,circuit_c_maximum=24. if continuous else 23.,
                 circuit_c_supervised_trial="disabled" if continuous else "armed" if enabled and opts.get("trial") is True else "disarmed",
                 circuit_c_schedule=schedule,circuit_c_ambient_sources=["salon_tv_icon"],

@@ -1,11 +1,19 @@
 """Local checkout integration and synthetic evidence boundaries for the dashboard."""
+import copy
+import json
 import unittest
+from unittest.mock import Mock, patch
 
 import circuit_c
 import heating_history
 import heating_journal
 import heating_local_decision as local
+import heating_observations
+import house_control
+import pilot
 import test_circuit_ambient_main as simulation
+import test_house_control as house_simulation
+import test_pilot
 
 
 T = 1730000000
@@ -30,6 +38,192 @@ def view(events, at=T+10):
 
 
 class LocalHeatingDecision(unittest.TestCase):
+    def adaptive_bench(self):
+        bench = test_pilot.Range()
+        self.addCleanup(bench.doCleanups)
+        with patch.object(pilot, "ContinuousPilot", pilot.AdaptivePilot):
+            bench.setUp()
+        database = bench.path.parent / "heating.sqlite3"
+
+        def capture(minute):
+            bench.tick(minute)
+            house, at = bench.house, bench.last_tick
+            self.assertIsNone(house.error)
+            event = heating_observations.capture(bench.rows, house.last, house.data, at+1,
+                      house=house_control, ambient_enabled=True, salon_icon_mode=house.salon_icon_mode,
+                      valeric_danfoss=house.valeric_danfoss)
+            event["cycle_started_at"] = at
+            heating_history.record(database, fill(event, house.last, house.data))
+            return heating_journal.project(heating_history.local_events(database), mode="local", as_of=at+1)
+
+        return bench, capture
+
+    def test_adaptive_trend_explanation_counts_down_in_saved_journal_before_circuit_receipt(self):
+        bench, capture = self.adaptive_bench()
+        bench.backend.write = Mock(side_effect=AssertionError("unexpected local command"))
+        for minute in range(15):
+            snapshot = capture(minute)
+            row = snapshot["decision"]
+            status = bench.house.last["adaptive_circuit"]
+            self.assertEqual((row["action"], row["reason"]), ("observe", "confirmation_tendance_c"))
+            self.assertIn(f"{15-minute} min", row["explanation"])
+            self.assertIn("Cuisine", row["explanation"])
+            self.assertIn("Séjour", row["explanation"])
+            self.assertTrue(row["alternative"])
+            self.assertEqual(row["alternative"], status["alternative"])
+            self.assertEqual(snapshot["timeline"][-1]["explanation"], status["decision_note"])
+            self.assertFalse(bench.actions)
+        intent = capture(15)["timeline"][-1]
+        self.assertEqual(intent["action"], "apply")
+        self.assertEqual(intent["reason"], "confirmation_commande_attendue")
+        self.assertNotIn("confirmation", intent)
+        bench.apply_command()
+        confirmed = capture(16)["timeline"][-1]
+        self.assertEqual(confirmed["confirmation"]["target_c"], 22.5)
+        self.assertEqual(confirmed["explanation"], intent["explanation"])
+        self.assertEqual(capture(17)["timeline"][-1], confirmed)
+        bench.backend.write.assert_not_called()
+
+    def test_adaptive_local_setpoint_and_explanation_survive_active_phase(self):
+        bench, capture = self.adaptive_bench()
+        zone = "climate.cuisine_2"
+        bench.rows[zone]["attributes"].update(current_temperature=20.6, hvac_action="heating")
+
+        def write(eid, target, baseline):
+            row = bench.rows[eid]
+            row["attributes"]["temperature"] = target
+            row["context"] = {"id": "test-command"}
+            row["last_updated"] = test_pilot.iso(bench.last_tick)
+            return {eid: "test-command"}
+
+        bench.backend.write = Mock(side_effect=write)
+        bench.backend.read_confirmation = Mock(return_value=bench.rows)
+        capture(0)
+        step = capture(1)
+        active = capture(2)
+        self.assertEqual(step["decision"]["action"], "confirmed")
+        self.assertEqual(active["timeline"], step["timeline"])
+        self.assertEqual(active["decision"]["reason"], "correction_locale_en_cours")
+        for row in (step["timeline"][-1], active["decision"]):
+            self.assertEqual((row["room"], row["before_c"], row["target_c"]), ("Cuisine", 21.5, 22.))
+            self.assertIn("20,6 °C", row["explanation"])
+            self.assertIn("circuit C", row["alternative"])
+        self.assertEqual(active["decision"]["observed_setting"]["value"], 23.)
+        self.assertFalse(bench.actions)
+        bench.backend.write.assert_called_once_with(zone, 22., 21.5)
+
+    def test_real_coordinator_fast_danfoss_confirmation_and_return_in_one_poll_each(self):
+        bench = house_simulation.RESTCycleTest()
+        self.addCleanup(bench.doCleanups)
+        bench.setUp()
+        bench.fast_read = bench.acknowledged_snapshot
+        events = []
+
+        def capture(elapsed):
+            bench.tick(elapsed)
+            event = observation(bench.now, bench.now + 1)
+            event["samples"].append({"id": "circuit_setting", "at": bench.now,
+                                      "value": 23, "unit": "°C", "origin": "measured"})
+            events.append(fill(event, bench.controller.last, bench.controller.data))
+            return view(events, bench.now + 1)
+
+        capture(0)
+        confirmed = capture(60)
+        self.assertEqual(confirmed["decision"]["room"], "Salon TV")
+        self.assertEqual(confirmed["decision"]["action"], "confirmed")
+        self.assertTrue(confirmed["decision"]["local"])
+        self.assertEqual(confirmed["decision"]["observed_setting"]["value"], 23)
+        self.assertIsNone(confirmed["decision"]["candidate_setting"]["value"])
+        self.assertNotIn("confirmation", view(events, bench.now)["timeline"][-1])
+        bench.history = [copy.deepcopy(bench.rows[bench.eid]), copy.deepcopy(bench.pending)]
+        bench.rows[bench.eid] = bench.pending
+        bench.ambient_report(66)
+        active = capture(120)
+        self.assertEqual(active["decision"]["reason"], "correction_locale_en_cours")
+        self.assertEqual(active["timeline"], confirmed["timeline"])
+        done = capture(1200)
+        self.assertEqual(bench.actions, [22., 21.5])
+        receipts = [row for row in done["timeline"] if "confirmation" in row]
+        self.assertEqual([(r["action"], r["before_c"], r["target_c"]) for r in receipts],
+                         [("confirmed", 21.5, 22.), ("restored", 22., 21.5)])
+        self.assertEqual(receipts[-1]["confirmation"]["kind"], "return")
+        self.assertEqual(receipts[-1]["start_temp"], 20.4)
+        self.assertIn("end_temp", receipts[-1])
+        self.assertIn("evaluation", receipts[-1])
+        self.assertNotIn(bench.eid, json.dumps(done))
+        self.assertNotIn("synthetic-ha-", json.dumps(done))
+
+    def test_danfoss_proposal_send_and_uncertainty_are_not_confirmations(self):
+        zone = "climate.cuisine_2"
+        order = {"zone": zone, "eid": zone, "before": 21.5, "want": 22, "decision_note": "Cuisine sous sa cible.",
+                 "alternative": "Garder le circuit C à sa consigne."}
+        report = {"order": order, "adaptive_circuit": {"reason": "demande_c_stable", "decision_note": "Autre motif."}}
+        data = {"phase": "pending", "sent_at": T, "order": order,
+                "events": [dict(order, event="intention_commande", at=T)]}
+        for state, expected in (({"phase": "idle"}, "propose"), (data, "propose"),
+                                (dict(data, receipt={zone: "synthetic-context"}), "apply"),
+                                (dict(data, receipt={"climate.sejour": "another-context"}), "propose"),
+                                (dict(data, danfoss_dispatch="envoi_possible_resultat_perdu"), "veto")):
+            row, = view([fill(observation(), report, state)])["timeline"]
+            self.assertEqual((row["action"], row["room"]), (expected, "Cuisine"))
+            self.assertNotIn("confirmation", row)
+            if expected != "veto":
+                self.assertEqual(row["explanation"], order["decision_note"])
+                self.assertEqual(row["alternative"], order["alternative"])
+
+    def test_publication_requires_matching_identifier_and_is_not_confirmation(self):
+        for published, expected in ((None,"propose"),("old","propose"),("current","apply")):
+            state = {"phase":"pending", "sent_at":T, "circuit_command":"current",
+                     "circuit_published":published, "events":[marked(T,"intention_palier_circuit")]}
+            event = fill(observation(), {}, state)
+            self.assertEqual(event["decision"]["action"], expected)
+            self.assertNotIn("confirmation", event)
+
+    def test_return_and_late_danfoss_result_are_separate(self):
+        row = dict(marked(T, "retour_confirme_dans_ha", zone="climate.sejour"), start_temp=20.8,
+                   end_temp=21.1, evaluation="effet_non_mesurable", decision_note="Déficit initial.",
+                   return_note="Fin de la correction locale.")
+        initial = fill(observation(), {}, {"phase": "idle", "events": [row]})
+        later = dict(row, event="effet_danfoss_observe_apres_restitution", at=T+60, evaluation="amelioration_observee")
+        final = fill(observation(T+60, T+61), {}, {"phase": "idle", "events": [row, later]})
+        early = view([initial, final])["decision"]
+        self.assertEqual(early["explanation"], row["return_note"])
+        self.assertEqual(early["evaluation"], "effet_non_mesurable")
+        after = view([initial, final], T+62)["timeline"][-1]
+        self.assertEqual((after["action"], after["evaluation"]), ("observe", "amelioration_observee"))
+        self.assertNotIn("target_c", after)
+        self.assertNotIn("confirmation", after)
+
+    def test_stable_trend_wait_and_retry_are_explained_without_a_veto(self):
+        for reason, action in (("confirmation_tendance_c", "observe"), ("demande_c_stable", "hold"),
+                               ("pause_avant_nouvel_essai", "hold")):
+            source = {"at": T, "reason": reason, "decision_note": "Marge insuffisante pour abaisser la consigne.",
+                      "alternative": "Conserver la consigne actuelle.", "retry_after": T+900}
+            for name in ("adaptive_circuit", "circuit_decision_trace"):
+                result = view([fill(observation(), {name: source}, {"phase": "idle"})])
+                self.assertIsNone(result["decision"]["first_veto"])
+                for row in (result["decision"], result["timeline"][0]):
+                    self.assertEqual((row["action"], row["explanation"]), (action, source["decision_note"]))
+                    self.assertEqual(row["alternative"], source["alternative"])
+                    self.assertTrue(row["retry_after"].endswith("Z"))
+                    self.assertEqual(heating_journal.timestamp(row["retry_after"]), T+900)
+
+    def test_active_circuit_and_return_preserve_order_evidence_over_next_candidate(self):
+        order = dict(marked(T-90, "intention_palier_circuit"), adaptive_c=True,
+                     decision_note="Marge de confort suffisante.")
+        report = {"adaptive_circuit": {"reason": "demande_c_stable", "decision_note": "Autre hypothèse."}}
+        event = fill(observation(), report, {"phase": "active", "sent_at": T-90, "order": order})
+        self.assertEqual(event["decision"]["explanation"], order["decision_note"])
+        self.assertEqual(view([event])["timeline"], [])
+        mark = dict(order, event="repli_circuit_confirme", at=T+1, return_note="Le séjour se refroidit.")
+        data = {"phase": "idle", "events": [mark], "circuit_c": {"day": {"retry_after": T+1800}}}
+        event = fill(observation(), report, data)
+        item, = view([event])["timeline"]
+        self.assertEqual(item["explanation"], mark["return_note"])
+        self.assertEqual((item["before_c"], item["target_c"]), (22.5, 23.))
+        self.assertEqual(heating_journal.timestamp(item["retry_after"]), T+1800)
+        self.assertEqual(heating_journal.timestamp(item["captured_at"]), T+2)
+
     def test_confirmed_step_and_return_timestamps_from_ledger_only(self):
         for reason, phase, dispatch, endpoint in (
             ("palier_circuit_confirme_modbus", "active", "intention_palier_circuit", 22.5),

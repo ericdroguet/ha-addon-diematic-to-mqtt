@@ -60,6 +60,95 @@ def sample():
 
 
 class HeatingDashboardPageTests(unittest.TestCase):
+    def test_history_is_labeled_and_latest_local_view_has_refresh(self):
+        view = dict(sample(), mode="local")
+        self.assertIn("Actualiser", Markup(page(view)).text)
+        historical = Markup(page(dict(view, historical=True)))
+        self.assertIn("Historique · État à la date sélectionnée", historical.text)
+        self.assertIn("Dernier état", historical.text)
+        self.assertNotIn("Actualiser", historical.text)
+
+    def test_reason_and_remaining_time_are_visible_outside_disclosures(self):
+        note = "Cuisine 22,2 °C pour 21,5 °C · Séjour 21,9 °C pour 21,5 °C. Encore 8 min de tendance à confirmer."
+        decision = dict(action="observe", reason="confirmation_tendance_c", explanation=note)
+        body = page({"mode": "local", "decision": decision}).decode()
+        self.assertIn(note, body.split("<details", 1)[0].replace("\xa0", " "))
+        self.assertIn("Tendance à confirmer", body.split("<details", 1)[0])
+
+    def test_mobile_layout_shows_decision_before_rooms_and_openable_details(self):
+        html = page(sample()).decode()
+        ids = [html.index('id="' + key + '"') for key in ("decision", "pieces", "journal", "analyse")]
+        self.assertEqual(ids, sorted(ids))
+        self.assertIn('<details class="room">', html)
+        self.assertIn('<details id="analyse"', html)
+        self.assertNotIn("<details open", html)
+        self.assertNotIn("Pièce non renseignée", html)
+        self.assertIn("Détails de la décision", html)
+        self.assertIn("Dernier état", html)
+        self.assertIn("./technique", html)
+
+    def test_local_change_is_separate_from_circuit_and_thermal_effect(self):
+        state = {"at": START, "action": "restored", "reason": "retour_confirme_dans_ha",
+                 "room": "Séjour", "local": True, "before_c": 22, "target_c": 21.5,
+                 "start_temp": 20.7, "end_temp": 21.2, "evaluation": "indetermine",
+                 "explanation": "Le créneau a changé.", "alternative": "Maintenir le réglage de la pièce.",
+                 "retry_after": LATER, "observed_setting": metric(23, "°C")}
+        html = page({"mode": "local", "decision": state, "timeline": [state]}).decode()
+        for fragment in ("Danfoss · Séjour", "Consigne · 22 → 21,5 °C", "Ambiance · 20,7 → 21,2 °C",
+                         "Effet · Indéterminé", "Restitution confirmée", "Le créneau a changé.",
+                         "Maintenir le réglage de la pièce.", "Nouvel examen possible"):
+            self.assertEqual(html.count(fragment), 2)
+        self.assertIn("23 °C", html)
+        self.assertNotIn("Consigne envisagée", html)
+        self.assertIn("09:30" if "· Paris" in html else "08:30", html)
+
+    def test_proposal_or_pending_is_never_displayed_as_a_confirmation(self):
+        for action, reason, label in (("propose", "intention_commande", "Modification proposée"),
+                                      ("restore", "intention_retour", "Restitution prévue"),
+                                      ("observe", "confirmation_commande_attendue", "Confirmation attendue"),
+                                      ("observe", "confirmation_retour_attendue", "Retour à confirmer"),
+                                      ("observe", "correction_locale_en_cours", "Correction en cours"),
+                                      ("observe", "palier_circuit_en_cours", "Palier en cours")):
+            with self.subTest(reason=reason):
+                html = page({"decision": {"at": START, "action": action, "reason": reason}}).decode()
+                self.assertIn(label, html)
+                self.assertNotIn("Commande confirmée", html)
+                self.assertNotIn("Restitution confirmée", html)
+                self.assertNotIn(reason, html)
+
+    def test_trend_minutes_remain_accessible_without_burying_a_command(self):
+        trend = {"action": "observe", "reason": "confirmation_tendance_c"}
+        rows = [dict(action="confirmed", reason="palier_circuit_confirme_modbus", at=START)]
+        rows += [dict(trend, at=f"2035-02-03T08:0{n}:00Z", explanation=f"Encore {9-n} min") for n in range(1, 8)]
+        document = Markup(page({"mode": "local", "timeline": rows}))
+        text = " ".join(document.text)
+        self.assertIn("Suivi de la tendance (6)", text)
+        self.assertLess(text.index("Encore 2 min"), text.index("Suivi de la tendance (6)"))
+        self.assertIn("Commande confirmée", text)
+        self.assertNotIn("Événements précédents", text)
+        self.assertEqual(len([a for a in document.elements("a") if "&at=" in a["href"]]), len(rows))
+
+    def test_timeline_newest_first_and_clicking_uses_capture_time(self):
+        rows = [{"at": START, "action": "hold", "explanation": "État précédent"} for _ in range(5)]
+        rows.append({"at": LATER, "captured_at": "2035-02-03T08:30:04Z", "action": "confirmed",
+                     "reason": "palier_circuit_confirme_modbus", "before_c": 23, "target_c": 22.5})
+        document = Markup(page({"mode": "local", "timeline": rows}))
+        text = " ".join(document.text)
+        self.assertLess(text.index("23 → 22,5 °C"), text.index("État précédent"))
+        self.assertIn("Événements précédents (1)", text)
+        self.assertIn("./chauffage?mode=local&at=2054104204", [a["href"] for a in document.elements("a")])
+
+    def test_extra_fields_are_plain_text_and_invalid_transition_numbers_are_ignored(self):
+        hostile = '<img src=x onerror="alert(1)">'
+        row = dict(local=True, action="propose", room=hostile, explanation=hostile, evaluation=hostile,
+                   alternative=hostile, retry_after=hostile, before_c=True, target_c=19, start_temp=float("nan"), end_temp=20)
+        document = Markup(page({"mode": "local", "decision": row, "timeline": [row]}))
+        text = "".join(document.text)
+        self.assertNotIn("→", text)
+        self.assertNotIn("Nouvel examen", text)
+        self.assertFalse(document.elements("img"))
+        self.assertEqual(text.count(hostile), 8)
+
     def test_reference_wait_is_not_a_block_in_card_or_journal(self):
         view = sample()
         reason = "attente_reference_confort_eau_et_cycles"
@@ -93,9 +182,9 @@ class HeatingDashboardPageTests(unittest.TestCase):
                          "Commande émise", "Commande confirmée · 16,5 → 17 °C", "Valeur estimée"):
             self.assertIn(expected, text)
         links = [attrs["href"] for attrs in document.elements("a")]
-        self.assertIn("?mode=replay&at=2054102400", links)
-        self.assertIn("?mode=replay", links)
-        self.assertTrue(all(href.startswith(("#", "?")) for href in links))
+        self.assertIn("./chauffage?mode=replay&at=2054102400", links)
+        self.assertIn("./chauffage?mode=replay", links)
+        self.assertTrue(all(href.startswith(("#", "./chauffage?mode=")) or href == "./technique" for href in links))
         self.assertFalse(any(name in ("script", "link", "img", "iframe", "form") for name, _ in document.tags))
 
     def test_charts_use_only_known_points_leave_gaps_and_offer_tables(self):
@@ -104,7 +193,8 @@ class HeatingDashboardPageTests(unittest.TestCase):
         self.assertEqual(len(document.elements("circle")), 4)
         self.assertEqual(len(document.elements("rect")), 2)
         self.assertEqual(len(document.elements("path")), 0)
-        self.assertEqual(len(document.elements("summary")), 3)
+        self.assertEqual(sum(text.startswith("Valeurs et sources (") for text in document.text), 2)
+        self.assertIn("Courbes, météo et consommation", document.text)
         views = document.elements("svg")
         self.assertTrue(all(item["role"] == "img" for item in views))
         self.assertIn("Zone démo", views[0]["aria-label"])

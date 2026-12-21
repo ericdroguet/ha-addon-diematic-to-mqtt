@@ -66,6 +66,7 @@ ROOM_REPORT_AGE = 20 * 60
 MAX_REPORT = 420
 MIN_TRIAL_S = 14 * 60
 RETRY_AFTER_POOR_S = 3 * 3600
+C_RETURN_PAUSE_S = 15 * 60
 DANFOSS_HISTORY_LIMIT = 24 * 3600
 DANFOSS_TELEMETRY = {"current_temperature", "hvac_action"}
 DANFOSS_EXTERNAL = "intervention_danfoss_ou_attribution_invalide_aucun_ecrasement"
@@ -253,7 +254,8 @@ def zone_data(rows,now,*,valeric_danfoss=False):
             rejected[eid]="rapport_thermostat_trop_ancien_ou_absent";continue
         if not ctx(r):
             rejected[eid]="contexte_thermostat_absent";continue
-        if r.get("state")!="auto" or attr.get("room_state")!="Normal":
+        if (r.get("state")!="auto" or attr.get("room_state")!="Normal"
+            or attr.get("restored") or a(rows.get(mode,{})).get("restored")):
             rejected[eid]="thermostat_auto_ou_mesure_non_confirme";continue
         if end is None or expected is None or not 16<=expected<=23:
             rejected[eid]="hors_confort_programme";continue
@@ -717,6 +719,8 @@ class Decision:
                                  "comfort_context":boost_context(rows,e,probe,now,icon=salon_icon_ambient is not None)})
             if adaptive:
                 report["order"]["sleep_slot"] = state(rows,HOUSE_STATE)=="asleep"
+                report["order"]["decision_note"] = policy_v21.local_note(e,z,target)
+                report["order"]["alternative"] = "La correction est limitée à cette pièce. Le circuit C reste inchangé."
             return report
         if len(cold)>=3 and low_flow:
             report.update(duty="Wilo",reason="debit_faible_pour_plusieurs_zones_passerelle_lecture_seule")
@@ -1565,6 +1569,7 @@ class Coordinator:
         self.circuit_history = collections.deque(maxlen=400)
         self.reference_poll = poll_seconds
         self.reference_gaps = {}
+        self.reference_weather = {}
         self.reference_break = False
         self.circuit_trial = None
         self.circuit_cycles = ()
@@ -1673,11 +1678,14 @@ class Coordinator:
             except FileNotFoundError:pass
     def mark(self,now,reason,**vals):
         events=list(self.data.get("events",[]))[-39:]
-        order=vals.get("order") or self.data.get("order") or {}
+        order=vals.pop("event_order",None) or vals.get("order") or self.data.get("order") or {}
         event={"at":now,"event":reason,"zone":order.get("zone"),"before":order.get("before"),
                "want":order.get("want"),"start_temp":order.get("start_temp"),"end_temp":vals.get("end_temp")}
         if vals.get("last_evaluation"):
             event["evaluation"]=vals["last_evaluation"]["result"]
+        for key in ("decision_note","return_note","alternative"):
+            if order.get(key):
+                event[key] = order[key]
         events.append(event)
         self.store(reason=reason,events=events,**vals)
     def unresolved_incidents(self):
@@ -1792,7 +1800,7 @@ class Coordinator:
     def reply(self):
         # No HA command context IDs are exposed on the dashboard.
         status={k:v for k,v in self.data.items()
-                if k not in {"receipt","owned","order","cooldown","danfoss_incidents","circuit_c","circuit_command",
+                if k not in {"receipt","owned","order","cooldown","danfoss_incidents","circuit_c","circuit_command","circuit_published",
                              "circuit_request", "boost_observations", "boost_episodes", "boost_restrictions"}}
         status["supervised_circuit_trial"] = self.supervised_trial_status()
         status["chambre_valeric_source"] = VALERIC if self.valeric_danfoss else EVE
@@ -2400,6 +2408,9 @@ class Coordinator:
         if water is None or self.wilo_hydraulic_pending:
             if water is not None:
                 status["reason"]="reprise_wilo_en_attente"
+            if self.adaptive_policy and status["reason"] == "depart_c_ne_suit_pas_sa_consigne":
+                _, proof = modbus_proof(rows,now)
+                status["decision_note"] = policy_v21.return_note(status["reason"], {}, {}, proof or {}, {})
             if record:
                 if status["reason"] in ("circulation_c_arretee_par_diematic","reprise_wilo_en_attente",
                         "lecture_diematic_non_confirmee","distribution_circuit_c_non_confirmee",
@@ -2430,6 +2441,8 @@ class Coordinator:
             missing = [e for e in missing if e not in status["optional_stale"]]
         if self.concurrent_heating and missing:
             status.update(reason="couverture_des_pieces_incomplete",rooms_missing=missing)
+            if self.adaptive_policy:
+                status["decision_note"] = "À vérifier · " + ", ".join(policy_v21.name(e) for e in missing)
             if record:
                 self.pause_reference(now,status)
             return
@@ -2438,6 +2451,18 @@ class Coordinator:
         key = (current,water["owner"],water["bridge"]["gate"],
                {k:v for k,v in context.items() if k != "outside"},tuple(missing))
         history = self.circuit_history
+        forecast = n(report["weather"].get("outside_30m"))
+        weather = min(.5, max(0., (water["outside"]-forecast)*.25)) if forecast is not None else 0.
+        # Let an isolated stale secondary report recover before switching to
+        # reduced coverage. Never reuse its stale temperature to authorize a step.
+        if (self.adaptive_policy and history and now-history[-1][0] <= 90
+            and set(status.get("optional_stale", ())).intersection(history[-1][3])):
+            status.update(reason="couverture_des_pieces_incomplete", rooms_missing=status["optional_stale"])
+            status["decision_note"] = "Dernier relevé trop ancien · " + ", ".join(
+                policy_v21.name(e) for e in status["optional_stale"])
+            if record:
+                self.pause_reference(now, status)
+            return
         if record and self.flow_ready is None:
             self.pause_reference(now,status)
         elif record:
@@ -2448,7 +2473,8 @@ class Coordinator:
             unknown = 0
             if self.concurrent_heating and history:
                 interval = now-history[-1][0]
-                if self.reference_break or interval>self.reference_poll+30:
+                tolerance = min(30, self.reference_poll/2) if self.adaptive_policy else 30
+                if self.reference_break or interval>self.reference_poll+tolerance:
                     unknown = interval
             self.reference_break = False
             if self.concurrent_heating:
@@ -2457,6 +2483,10 @@ class Coordinator:
                 if unknown:
                     self.reference_gaps[now] = unknown
             history.append((now,key,water["outside"],rooms,water["stamp"],water["target"],water["supply"]))
+            if self.adaptive_policy:
+                self.reference_weather = {t:bias for t,bias in self.reference_weather.items()
+                                          if history[0][0] <= t < now}
+                self.reference_weather[now] = weather
         last_trial = saved.get("validated")
         attributed_trial = (last_trial if last_trial and last_trial.get("value") == current
                             and last_trial.get("at",0) >= saved.get("rearmed_at",0)
@@ -2483,15 +2513,31 @@ class Coordinator:
             status.update(reason="coupure_pont_rearmement_circuit_requis",
                           rearm_gate=water["bridge"]["gate"])
             return
-        if self.unresolved_incidents() or (now<saved.get("retry_after",0)
-            and (saved.get("retry_context") is None or circuit_c.comparable(saved["retry_context"],context))):
-            status["reason"] = "incident_ou_delai_entre_paliers"
+        if self.unresolved_incidents():
+            status["reason"] = "incident_danfoss_en_cours" if self.adaptive_policy else "incident_ou_delai_entre_paliers"
+            return
+        retry = saved.get("retry_after",0)
+        if self.adaptive_policy and saved.get("attempts"):
+            # Only shorten an old V2.1 cooldown tied to an actual completed trial.
+            finished = n(saved["attempts"][-1].get("at"))
+            if finished and retry == finished + RETRY_AFTER_POOR_S:
+                retry = finished + C_RETURN_PAUSE_S
+        if (now < retry
+            and (saved.get("retry_context") is None or circuit_c.comparable(saved["retry_context"],context))
+            and not (self.adaptive_policy and validated and validated.get("delayed_reversal"))):
+            if self.adaptive_policy:
+                status.update(reason="pause_avant_nouvel_essai", retry_after=retry)
+            else:
+                status["reason"] = "incident_ou_delai_entre_paliers"
             return
         if len(rooms)<circuit_c.MIN_ROOMS or now+circuit_c.PROBE_SECONDS+self.confirm_timeout+2*self.return_lead>=water["end"]:
             status["reason"] = "couverture_pieces_ou_fin_du_regime"
             return
         if abs(water["target"]-water["supply"])>circuit_c.FOLLOW_ERROR:
             status["reason"] = "depart_c_ne_suit_pas_sa_consigne"
+            if self.adaptive_policy:
+                status["decision_note"] = (f'Départ mesuré à {policy_v21.degrees(water["supply"])} pour '
+                                           f'{policy_v21.degrees(water["target"])} demandés.')
             return
         if validated and validated.get("delayed_reversal"):
             previous_value = validated.get("previous_value")
@@ -2562,20 +2608,39 @@ class Coordinator:
                  and v["gap"]-earlier[room]["gap"]<.35]
         goal = None
         if self.adaptive_policy:
-            delta, votes, why = policy_v21.choose(rooms, report["zones"], report["order"])
+            info = policy_v21.choose(rooms, report["zones"], report["order"], current, history,
+                                     start, self.reference_gaps, weather, self.reference_weather)
+            status.update(info)
+            delta, votes = info["proposed_delta"], info["votes"]
             prior = next((x for x in reversed(saved.get("attempts",[]))
                           if x["setting"]==current+delta and circuit_c.comparable(x["context"],context)),None)
-            status.update(reason=why, proposed_delta=delta, votes=votes,
-                          previous_outcome=prior["outcome"] if prior else None)
-            if delta and not config.minimum <= current+delta <= upper:
+            status["previous_outcome"] = prior["outcome"] if prior and delta else None
+            hot = rooms.get((prior or {}).get("hot_room"), {})
+            if delta > 0 and hot and hot["gap"] < -.5 and hot["gap"] <= prior.get("hot_gap", 0):
+                status["reason"] = "surchauffe_piece"
+            elif delta and not config.minimum <= current+delta <= upper:
                 status["reason"] = "limite_basse_du_circuit" if delta<0 else "marge_chaudiere_insuffisante"
             elif delta<0 and validated and validated.get("energy")=="non_concluant" and any(
                     gaps[e]>-.3 for e in policy_v21.PRIORITY):
                 status["reason"] = "marge_apres_essai_non_concluant"
             elif delta<0 and (validated or {}).get("energy") in ("defavorable","provisoire"):
                 status["reason"] = "comparaison_energetique_en_attente_ou_defavorable"
+            elif delta and any(f["value"] == current+delta and circuit_c.comparable(f["context"],context)
+                               for f in saved.get("failures", [])):
+                status["reason"] = "palier_refuse_dans_un_contexte_comparable"
             elif delta:
-                goal = current+delta
+                if report["order"]:
+                    report["room_decisions"][report["order"]["zone"]] = "priorite_au_circuit_c"
+                    report.update(duty="aucune", reason=status["reason"], order=None)
+                if not info.get("trend_remaining_s"):
+                    goal = current+delta
+            if status["reason"] != info["reason"]:
+                status.pop("trend_remaining_s", None)
+                status["proposed_delta"] = 0
+            status["decision_note"], status["alternative"] = policy_v21.explain(rooms, status, current)
+            if status["reason"] == "surchauffe_piece":
+                status["decision_note"] = (policy_v21.reading(prior["hot_room"], rooms) +
+                                           ". La pièce est encore aussi chaude que lors du dernier repli.")
         else:
             if current != fallback and any(gap > .30 for gap in gaps.values()):
                 status["reason"] = "palier_a_reevaluer_deficit_ou_distribution"
@@ -2635,7 +2700,7 @@ class Coordinator:
                 status["reason"] = ("correction_locale_prioritaire" if self.circuit_ambient and report["order"]
                                     else "pas_de_palier_justifie_ou_correction_locale_prioritaire")
             return
-        if any(failure["value"]==goal and circuit_c.comparable(failure["context"],context)
+        if not self.adaptive_policy and any(failure["value"]==goal and circuit_c.comparable(failure["context"],context)
                for failure in saved.get("failures", [])):
             status["reason"] = "palier_refuse_dans_un_contexte_comparable"
             return
@@ -2648,7 +2713,8 @@ class Coordinator:
                              "gate":water["bridge"]["gate"],"context":context,
                              "fallback":fallback,"goals":goals,"gaps":gaps,"votes":votes,"goal":None,
                              "stable_at_target":low_margin,
-                             **({"v21":True,"optional_stale":status.get("optional_stale",[])} if self.adaptive_policy else {}),
+                             **({"v21":True,"decision_note":status["decision_note"],"alternative":status["alternative"],
+                                 "optional_stale":status.get("optional_stale",[])} if self.adaptive_policy else {}),
                              **({"guard_schedule":config.schedule} if self.circuit_ambient else {}),
                              "reference_start":start,"water_before":median(target for target,_ in water_samples),
                              "supply_before":median(supply for _,supply in water_samples),
@@ -2683,6 +2749,10 @@ class Coordinator:
                   **boost_observer.on_dispatch(self.data,order,now))
         self.live_dispatch = now
         self.backend.write_circuit(topic,payload)
+        if self.adaptive_policy:
+            # The publish request succeeded. Only the matching Modbus owner
+            # and register can later confirm application of the order.
+            self.store(circuit_published=command)
 
     def advance_supervised_trial(self, rows, now, reread):
         order = self.data["order"]
@@ -2878,10 +2948,11 @@ class Coordinator:
         command = self.data["circuit_command"]
         proof_at, proof = modbus_proof(rows,now)
         config = self.adaptive_c
-        water = circuit_observation(rows,self.last,config,now,concurrent=self.concurrent_heating)[0] if config else None
+        water, water_reason = (circuit_observation(rows,self.last,config,now,concurrent=self.concurrent_heating)
+                               if config else (None,"configuration_circuit_c_adaptatif_invalide"))
         rooms, missing = self.rooms_for_circuit(rows,now,self.last["salon_probe"])
         if order.get("optional_stale") and self.optional_stale(rows,missing,now)!=order["optional_stale"]:
-            water = None
+            water, water_reason = None, "couverture_des_pieces_modifiee"
         actual = n((proof or {}).get("zone_c_"+regime))
         owner = ((proof or {}).get("zone_c_owners") or {}).get(regime)
         target = order["before"] if phase=="returning" else order["want"]
@@ -2917,6 +2988,17 @@ class Coordinator:
         reason = "essai_circuit_interrompu" if (self.circuit_trial is None or water is None
                   or self.wilo_recovery_pending or self.flow_ready is None
                   or self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240) else None
+        if order.get("v21") and reason:
+            if water is None:
+                reason = water_reason
+            elif self.wilo_recovery_pending:
+                reason = "reprise_wilo_en_attente"
+            elif self.flow_ready is None:
+                reason = "preuve_debit_wilo_non_confirmee"
+            elif self.wilo_advanced_at is None or not 0<=now-self.wilo_advanced_at<=240:
+                reason = "compteur_wilo_non_actualise"
+            else:
+                reason = "suivi_essai_absent"
         at_deadline = now>=order["end"]-self.return_lead
         result = None
         if reason is None:
@@ -2957,8 +3039,20 @@ class Coordinator:
                 self.last["adaptive_circuit"]["recheck"] = {**ambient, "reason":reason if check=="ok" else check}
                 result = None
         if result is not None:
+            if order.get("v21"):
+                order = dict(order, result_note=policy_v21.outcome_note(result, order, rooms))
             self.finish_circuit(order,now,target,command,result,"palier_circuit_conserve")
             return
+        if order.get("v21"):
+            if not order.get("return_reason"):
+                note = policy_v21.return_note(reason,rooms,order,proof or {},self.last.get("hydraulic") or {})
+                order = dict(order,return_reason=reason,return_at=now,return_note=note)
+                if reason == "surchauffe_piece":
+                    hot = circuit_c.hot_room(order, rooms)
+                    if hot:
+                        order.update(hot_room=hot, hot_gap=rooms[hot]["gap"])
+                self.store(order=order)
+            reason = order["return_reason"]
         self.circuit_trial = None
         if reason in ("confort_degrade","energie_defavorable"):
             self.store(circuit_failure=reason)
@@ -3082,13 +3176,24 @@ class Coordinator:
             if not reason:
                 return False
             guard = {**guard,"return_reason":reason}
+            if self.adaptive_policy:
+                guard["return_at"] = now
+                guard["return_note"] = policy_v21.return_note(reason,rooms,{},proof or {},self.last.get("hydraulic") or {})
             self.store(circuit_c={**self.data["circuit_c"],"day":{**saved,"retained_comfort":guard}})
         status["reason"] = reason
+        if self.adaptive_policy:
+            status.update(decision_note=guard.get("return_note"), proposed_delta=0)
+            status.pop("alternative", None)
+            status.pop("trend_remaining_s", None)
+            if can_dispatch:
+                self.last.update(reason=reason, duty="Circuit C", order=None)
         if not can_dispatch:
             return True
         order = {"adaptive_c":True,"zone":DAY,"eid":DAY,"regime":"day","gate":gate,"topic":guard["topic"],
                  "want":value,"before":previous,"fallback":saved["fallback"],"end":now+90,
                  "retained_owner":owner,"guard_schedule":guard["schedule"]}
+        if self.adaptive_policy:
+            order.update(return_reason=reason,return_at=guard.get("return_at"),return_note=guard.get("return_note"))
         self.restore_circuit(order,owner,reason,now,rows,reread)
         return True
 
@@ -3121,9 +3226,18 @@ class Coordinator:
                            "failures":failures,
                            "retry_after":now if result else now+RETRY_AFTER_POOR_S,
                            "retry_context":order.get("context") if failure else None}
+        if self.adaptive_policy and previous.get("attempts"):
+            records[regime]["attempts"] = previous["attempts"]
+        if self.adaptive_policy and reason=="repli_circuit_confirme":
+            records[regime].update(retry_after=now+C_RETURN_PAUSE_S, retry_context=None)
         if order.get("v21") and order.get("context"):
             entry = dict(at=now, setting=order["want"], context=order.get("context"),
                          outcome=failure or (result or {}).get("energy") or "non_concluant")
+            if order.get("hot_room"):
+                entry.update(outcome="surchauffe_piece", hot_room=order["hot_room"], hot_gap=order["hot_gap"])
+            for key in ("decision_note","return_reason","return_note","return_at","alternative","result_note"):
+                if key in order:
+                    entry[key] = order[key]
             records[regime]["attempts"] = (previous.get("attempts",[])+[entry])[-24:]
         prior = self.owned_comfort_record(previous,order["before"],order.get("owner"),
                                           order["gate"],order["fallback"])
@@ -3149,8 +3263,9 @@ class Coordinator:
                 records[regime].update(validated=prior["validated"],
                                        retained_comfort={**prior["retained_comfort"],"owner":owner})
         self.circuit_trial = None
+        completed = dict(order, decision_note=order["result_note"]) if order.get("result_note") else order
         self.mark(now,reason,phase="idle",order=None,circuit_command=None,circuit_c=records,
-                  last_completed=now,circuit_failure=None,last_evaluation={"result":reason,"at":now})
+                  event_order=completed, last_completed=now,circuit_failure=None,last_evaluation={"result":reason,"at":now})
 
     def dispatch(self, order, phase, now, prior, *, trial_outcome=None):
         target=order["want"] if phase=="pending" else order["before"]
@@ -3389,6 +3504,16 @@ class Coordinator:
             outcome = None
         if recovering:
             self.mark(now,"reprise_restitution_danfoss_verifiee")
+        if self.adaptive_policy:
+            if lost_icon:
+                note = "Le relevé Icon n’est plus disponible."
+            elif not independent or not self.last.get("circuit"):
+                note = "Les conditions de la correction locale ne sont plus réunies."
+            elif reported and reported>confirmed_at and temp is not None and 10<=temp<=31 and temp>=order["goal"]-.05:
+                note = f'Cible atteinte à {policy_v21.degrees(temp)} pour {policy_v21.degrees(order["goal"])}.'
+            else:
+                note = "Fin de la correction temporaire."
+            order = dict(order, return_note=note + f' Retour demandé à {policy_v21.degrees(order["before"])}.')
         self.dispatch(order,"returning",now,{eid:ctx(latest[eid])},trial_outcome=outcome)
 
     @staticmethod
@@ -3410,8 +3535,9 @@ class Coordinator:
             return
         outcome, continuous = trial.evaluate(rows,self.last,now,self.decision.max_gap)
         if outcome:
-            self.mark(now,"effet_danfoss_observe_apres_restitution",
-                      last_evaluation={**outcome,"apres_restitution":True})
+            self.mark(now,"effet_danfoss_observe_apres_restitution",event_order=order,
+                      end_temp=n(a(row).get("current_temperature")),last_evaluation={**outcome,"apres_restitution":True},
+                      **({"learning":self.learn(order,outcome)} if self.adaptive_policy else {}))
         if outcome or not continuous:
             self.post_return_trial = None
 
@@ -3742,6 +3868,12 @@ class Coordinator:
             "goal_c": checked.get("ambient_goal_c", room.get("target")),
             "comfortable_idle_rooms": rooms,
         }
+        for key in ("decision_note","retry_after","alternative"):
+            if key in checked:
+                entry[key] = checked[key]
+        if order.get("adaptive_c") and order.get("decision_note"):
+            entry["decision_note"] = order.get("return_note") or order["decision_note"]
+            entry["alternative"] = order.get("alternative")
         self.last["circuit_decision_trace"] = entry
         history = self.data.get("circuit_decision_history", [])
         if not isinstance(history, list):
@@ -3944,12 +4076,15 @@ class Coordinator:
                 return
             if new.get("energy_return"):
                 original = {**new,"before":new["want"],"want":new["before"],"retained_owner":new["owner"]}
+                if self.adaptive_policy:
+                    original.update(return_reason="energie_defavorable", return_at=now,
+                                    return_note="La comparaison énergétique différée est défavorable au palier.")
                 self.dispatch_circuit(original,"returning",now,new["owner"],new["topic"],
                                       reason="repli_energie_defavorable_differee")
                 return
             self.dispatch_circuit(new,"pending",now,new["owner"],new["topic"],reason="intention_palier_circuit")
             return
-        if (new is None or (new["zone"],new["before"],new["want"],new["refs"])
+        if (new is None or new.get("adaptive_c") or (new["zone"],new["before"],new["want"],new["refs"])
             != (p["zone"],p["before"],p["want"],p["refs"]) or not same_policy(fresh_rows,p,now)):
             self.blocked("decision_modifiee_a_la_relecture")
             return

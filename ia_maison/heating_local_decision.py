@@ -1,8 +1,10 @@
-"""Attach the actual Circuit C decision to a passive observation, without issuing commands."""
+"""Attach the coordinator's decision to a passive observation, without issuing commands."""
 import re
 
 import circuit_c
-from heating_journal import timestamp
+from heating_journal import decision_context, timestamp
+from heating_observations import room_label
+from house_control import DANFOSS
 
 
 # Conditions refer to the actual guard, and never waive the other guards.
@@ -30,6 +32,13 @@ SESSION_ACTIONS = {"intention_palier_circuit": "propose", "palier_circuit_confir
                    "essai_unique_annule_par_arret_operateur": "observe", "essai_unique_arret_operateur_historique": "observe",
                    "essai_unique_arret_operateur_confirme": "restored"}
 POSITIVE = {"ok", "confort_stable_a_la_cible", "marge_confort", "deficit_collectif_confirme"}
+MAINTAIN = {"confort_fragile", "marge_pieces_de_vie_insuffisante", "marge_apres_essai_non_concluant",
+            "demande_c_stable", "pause_avant_nouvel_essai"}
+LOCAL_ROOMS = {zone: room_label(zone, i) for i, zone in enumerate(DANFOSS, 1)}
+LOCAL_ACTIONS = {"intention_commande": "propose", "commande_confirmee_dans_ha": "confirmed",
+                 "intention_retour": "restore", "retour_confirme_dans_ha": "restored",
+                 "consigne_initiale_deja_retablie": "observe", "consigne_nouveau_creneau_confirmee": "observe",
+                 "effet_danfoss_observe_apres_restitution": "observe"}
 
 
 def _code(raw):
@@ -46,6 +55,29 @@ def _is_circuit(mark):
     return isinstance(mark, dict) and mark.get("zone") in circuit_c.REGISTERS.values()
 
 
+def _local_room(order):
+    if isinstance(order, dict) and isinstance(order.get("zone"), str):
+        return LOCAL_ROOMS.get(order["zone"])
+    return None
+
+
+def _transition(order, returning):
+    # Do not publish arbitrary ledger fields, names, context IDs or sensor identifiers.
+    result = {}
+    room = _local_room(order)
+    if room:
+        result.update(local=True, room=room)
+    for key, field in (("before_c", "want" if returning else "before"),
+                       ("target_c", "before" if returning else "want"),
+                       ("start_temp", "start_temp"), ("end_temp", "end_temp")):
+        value = order.get(field)
+        if type(value) in (float, int) and -50 <= value <= 100:
+            result[key] = value
+    if room and _code(order.get("evaluation")):
+        result["evaluation"] = order["evaluation"]
+    return result
+
+
 def _is_candidate(order):
     return isinstance(order, dict) and order.get("adaptive_c") is True
 
@@ -54,17 +86,21 @@ def _receipt(mark, history, sent_at, returning):
     if sent_at is None or sent_at > timestamp(mark["at"]):
         return None
     for previous in reversed(history):
-        if (not _is_circuit(previous) or timestamp(previous.get("at")) != sent_at
+        if (not isinstance(previous, dict) or timestamp(previous.get("at")) != sent_at
             or previous.get("zone") != mark.get("zone")
             or (previous.get("before"), previous.get("want")) != (mark.get("before"), mark.get("want"))):
             continue
         reason = _code(previous.get("event"))
-        if reason is None or reason in SESSION_ACTIONS and reason != "intention_palier_circuit":
-            continue
-        if returning == (reason == "intention_palier_circuit"):
+        local = _local_room(mark)
+        if local:
+            if reason != ("intention_retour" if returning else "intention_commande"):
+                continue
+        elif (reason is None or reason in SESSION_ACTIONS and reason != "intention_palier_circuit"
+              or returning == (reason == "intention_palier_circuit")):
             continue
         before, target = mark.get("before"), mark.get("want")
-        if circuit_c.setting(before) and circuit_c.setting(target):
+        if ((local and all(type(v) in (int, float) and 0 <= v <= 40 for v in (before, target)))
+            or not local and circuit_c.setting(before) and circuit_c.setting(target)):
             return {"status": "confirmed", "kind": "return" if returning else "step", "command_at": sent_at,
                     "before_c": target if returning else before, "target_c": before if returning else target}
     return None
@@ -80,28 +116,86 @@ def enrich(event, report, data, *, enabled, adaptive_enabled):
     phase = data.get("phase")
     sent = timestamp(data.get("sent_at"))
     history = data.get("events") if isinstance(data.get("events"), list) else []
-    mark = next((m for m in reversed(history) if _is_circuit(m)
+    mark = next((m for m in reversed(history) if (_is_circuit(m) or _local_room(m))
                  and (stamp := timestamp(m.get("at"))) is not None and start <= stamp <= captured
                  and _code(m.get("event"))), None)
     status = report.get("adaptive_circuit") or {}
     current_order = data.get("order") or {}
     proposal = report.get("order")
     at = start
-    candidate = alternative = first_veto = None
+    candidate = first_veto = None
+    details = {}
+    context = {}
     if mark:
         at = timestamp(mark["at"])
         reason = mark["event"]
-        returning = reason in ("repli_circuit_confirme", "essai_unique_arret_operateur_confirme") or (phase == "returning" and sent == at)
-        action = SESSION_ACTIONS.get(reason, "restore" if returning else "veto")
-        candidate = mark.get("before" if returning else "want") if action != "observe" else None
+        local = _local_room(mark)
+        returning = reason in ("repli_circuit_confirme", "essai_unique_arret_operateur_confirme",
+                               "intention_retour", "retour_confirme_dans_ha", "consigne_initiale_deja_retablie",
+                               "consigne_nouveau_creneau_confirmee") or (phase == "returning" and sent == at)
+        context = decision_context(mark, returning=returning)
+        if local:
+            action = LOCAL_ACTIONS.get(reason, "veto")
+            if reason in ("intention_commande", "intention_retour") and sent == at:
+                # The intent is persisted before I/O, even when authentication fails.
+                receipt = data.get("receipt")
+                if isinstance(receipt, dict) and receipt.get(mark["zone"]):
+                    action = "restore" if returning else "apply"
+                    reason = "confirmation_retour_attendue" if returning else "confirmation_commande_attendue"
+                elif data.get("danfoss_dispatch"):
+                    action = "veto"
+                    reason = _code(data["danfoss_dispatch"]) or "service_ha_sans_contexte_attribuable"
+                    context["explanation"] = None
+        else:
+            action = SESSION_ACTIONS.get(reason, "restore" if returning else "veto")
+            if (sent == at and data.get("circuit_command")
+                and data.get("circuit_published") == data["circuit_command"]
+                and (reason == "intention_palier_circuit" or returning and phase == "returning")):
+                action = "restore" if returning else "apply"
+                reason = "confirmation_retour_attendue" if returning else "confirmation_commande_attendue"
+            candidate = mark.get("before" if returning else "want") if action != "observe" else None
+        details = _transition(mark, returning)
+        if reason in ("consigne_nouveau_creneau_confirmee", "effet_danfoss_observe_apres_restitution"):
+            # The next slot may use a different target. A later thermal result is not a new order either.
+            details.pop("before_c", None)
+            details.pop("target_c", None)
+            context = {}
+        if action == "restored" and not local:
+            regime = next(k for k, zone in circuit_c.REGISTERS.items() if zone == mark["zone"])
+            record = (data.get("circuit_c") or {}).get(regime) or {}
+            context["retry_after"] = timestamp(record.get("retry_after"))
         if action in ("confirmed", "restored"):
             proof = _receipt(mark, history, sent, returning)
             if proof:
                 event["confirmation"] = proof
         elif action == "veto":
             first_veto = reason
+    elif (phase in ("pending", "returning", "active", "attention")
+          and (_local_room(current_order) or _is_circuit(current_order)) and sent is not None and sent <= captured):
+        # A later poll updates the current state without manufacturing another confirmation.
+        returning = phase == "returning"
+        action = "observe"
+        blocker = _code(report.get("dispatch_blocker"))
+        if phase == "attention" or (phase == "active" and blocker):
+            action = "veto"
+            first_veto = reason = blocker or _code(data.get("reason")) or "verification_manuelle"
+        elif phase == "active":
+            reason = "correction_locale_en_cours" if _local_room(current_order) else "palier_circuit_en_cours"
+        else:
+            reason = "confirmation_retour_attendue" if returning else "confirmation_commande_attendue"
+        context = {} if first_veto else decision_context(current_order, returning=returning)
+        details = _transition(current_order, returning)
+        details["ongoing"] = not first_veto
+        if not _local_room(current_order):
+            candidate = details.get("target_c")
     elif not enabled:
         action, reason = "observe", "pilotage_maison_desactive"
+    elif _local_room(proposal) and phase == "idle":
+        first_veto = _code(report.get("dispatch_blocker"))
+        action = "veto" if first_veto else "propose"
+        reason = first_veto or _code(report.get("reason")) or "correction_locale_proposee"
+        context = decision_context(proposal)
+        details = _transition(proposal, False)
     elif not adaptive_enabled:
         action, reason = "observe", "circuit_adaptatif_desactive"
     else:
@@ -127,21 +221,26 @@ def enrich(event, report, data, *, enabled, adaptive_enabled):
             return event
         if _is_candidate(proposal):
             candidate = proposal.get("want")
-        if not blocker and reason in ("confort_fragile","marge_pieces_de_vie_insuffisante","marge_apres_essai_non_concluant"):
+        if not blocker and reason in MAINTAIN:
             action = "hold"
+        elif not blocker and reason == "confirmation_tendance_c":
+            action = "observe"
         elif blocker or reason not in POSITIVE:
             action, first_veto = "veto", reason
         elif _is_candidate(proposal):
             action = "propose"
         else:
             action = "observe"
-        if reason in LOCAL_PRIORITY and isinstance(proposal, dict) and not _is_candidate(proposal):
-            alternative = "Le coordinateur privilégie la correction locale proposée."
+        for source in (status.get("recheck") or {}, status, trace if trace_reason else {}):
+            if source.get("reason") == reason:
+                context.update({k: v for k, v in decision_context(source).items() if v is not None and k not in context})
+        if reason in LOCAL_PRIORITY and local_order:
+            context.setdefault("alternative", "Le coordinateur privilégie la correction locale proposée.")
     observed = next((s for s in event.get("samples", ()) if isinstance(s, dict) and s.get("id") == "circuit_setting"
                      and s.get("origin") == "measured" and s.get("unit") == "°C"
                      and (t := timestamp(s.get("at"))) is not None and t <= at), None)
     decision = {"at": at, "action": action, "reason": reason, "first_veto": first_veto,
-                "resume_condition": RESUME.get(first_veto), "alternative": alternative,
+                "resume_condition": RESUME.get(first_veto), "alternative": None, **context, **details,
                 "session_phase": phase if phase in ("idle", "pending", "active", "returning", "attention") else "unknown",
                 "attribution": ("confirmed" if mark and action in ("confirmed", "restored")
                                 else "not_confirmed" if reason in ("consigne_externe_ou_preuve_circuit_perdue",

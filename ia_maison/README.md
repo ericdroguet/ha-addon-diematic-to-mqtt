@@ -1,4 +1,135 @@
 # IA Maison V2 — Régulation
+
+## V2.2 · 0.2.6.0-pilot.1
+
+Cette mise à jour part de la V2.1 de la branche `ia-v2-pilot-1` au commit
+`8bd3bde9`. La version de distribution figure dans `config.yaml`. Le pilote
+continu garde la main sur les Danfoss et la consigne de jour C. L’ancien
+régulateur C, l’ancien pilote maison et l’application Observation ne doivent
+envoyer aucun ordre. Le mode d’essai unique garde ses propres règles.
+
+### Lire une décision
+
+L’accueil de Régulation ouvre directement le journal. La carte du haut
+montre la consigne C observée, la pièce concernée, la décision et son motif.
+Les relevés, les commandes, les restitutions et les résultats thermiques
+ont des heures distinctes. Les détails d’une pièce se déplient sur place.
+Les liens du journal ouvrent l’état à l’heure de capture. « Dernier état »
+revient au présent. « Actualiser » relit la dernière collecte enregistrée.
+Le lien Technique donne accès à l’ancienne console. Aucune commande ne
+part de cette nouvelle page. Les données de démonstration sont signalées.
+
+`app.py`, `heating_dashboard_http.py` et `heating_dashboard_ui.py`
+assurent l’accès et l’affichage. `heating_local_decision.py`,
+`heating_journal.py` et `heating_history.py` projettent les décisions et
+leurs reçus dans la base locale existante. Les anciennes lignes restent
+lisibles avec les informations réellement enregistrées à l’époque.
+
+### Choisir une seule action
+
+Dans `pilot.py`, `house_control.py` et `policy_v21.py`, le mode continu
+évalue le cache de Home Assistant toutes les 30 secondes. Une collecte
+supplémentaire ne crée pas de mesure Danfoss. Les objectifs viennent du
+programme de chaque pièce. La cuisine et le séjour restent prioritaires.
+
+- Un besoin isolé peut déclencher une correction locale de +0,5 °C
+  pendant 20 minutes au maximum. Le pilote demande le retour à la cible
+  dès que le confort revient ou que la correction arrive à son terme.
+- Le calcul collectif reprend la structure de l’ancien régulateur.
+  L’indice vaut 20,5 plus 1,5 fois la moyenne du plus grand déficit et
+  de la moyenne des trois plus grands déficits positifs ou nuls (terme
+  de déficit plafonné à 2 °C avant multiplication), plus 0,25 par pièce
+  en demande (huit au maximum). Une pièce compte avec un déficit
+  supérieur à 0,15 °C ou une demande de chauffe à moins de 0,2 °C
+  au-dessus de sa cible. Une demande collective soutenue ajoute jusqu’à
+  0,8 en deux heures. Un refroidissement prévu à 30 minutes peut ajouter
+  jusqu’à 0,5. Chaque échantillon garde sa prévision d’origine.
+- L’indice sert à choisir une direction. Un écart d’au moins 0,25 °C
+  par rapport à la consigne C ouvre l’examen du pas suivant. On filtre
+  par médiane sur cinq minutes puis on demande dix minutes de direction
+  stable. La dernière lecture doit encore aller dans le même sens.
+  Le seul pas possible vaut 0,5 °C dans la plage 19–24 °C.
+- Une hausse collective exige au moins deux pièces en demande avec un
+  déficit de 0,3 °C et au moins 0,25 °C après prise en compte de leur
+  remontée. Au moins une est hors des trois pièces secondaires. Si l’un
+  de ces déficits atteint 1,2 °C, le pilote peut proposer la hausse sans
+  attendre le filtre ni l’indice. Les contrôles matériels restent requis.
+  Pendant la confirmation d’une hausse collective le pilote suspend la
+  proposition locale concurrente. Quand une hausse est écartée, la
+  correction locale peut reprendre si elle reste justifiée.
+- Une baisse demande au moins 0,3 °C de marge cumulée en cuisine et au
+  séjour, les deux à la cible ou au-dessus. Un déficit de 0,2 °C ou une
+  baisse menaçant le confort la diffère. Après un bilan énergétique
+  comparable non concluant, chacune des deux pièces doit avoir 0,3 °C
+  de marge avant une baisse supplémentaire.
+
+Une interruption brève dans un contexte comparable gèle la durée. Les
+minutes inconnues ne comptent pas. Une seule publication Icon cohérente
+et récente suffit hors anomalie. Si une pièce secondaire devient
+ponctuellement périmée, le pilote laisse jusqu’à 90 secondes au retour
+de sa mesure avant de réduire la couverture. Un programme différent ou
+une interruption de plus de 15 minutes demande une nouvelle référence.
+L’intervalle entre deux collectes n’est jamais une preuve de chauffe.
+
+### Vérifier, restituer et apprendre
+
+Le pilote distingue une intention enregistrée, un envoi accepté par
+Home Assistant, la confirmation de la consigne et le résultat thermique.
+Pour C, seule une relecture Modbus attribuée confirme l’application.
+Une température restaurée par HA ou un défaut Wilo explicite interdit
+une nouvelle correction sur l’équipement concerné. Ni l’ECS ni la pompe
+ne sont commandées. La priorité native sanitaire est respectée. Si C
+circule effectivement pendant l’ECS et que les autres preuves sont
+valides, la régulation peut continuer. Une intervention manuelle,
+l’absence ou un changement de créneau restent prioritaires.
+
+`circuit_c.py` et le coordinateur séparent surchauffe, marge d’eau,
+limite chaudière, interruption et perte de confort. La restitution peut
+être immédiate. Après un retour C confirmé, une nouvelle évaluation
+peut aboutir au bout de 15 minutes de mesures valides, contre une
+temporisation de trois heures en V2.1. La temporisation et le filtre
+peuvent se dérouler en parallèle. Un échec de confort comparable reste
+pris en compte. Si une hausse a aggravé une surchauffe, la même hausse
+attend que la pièce ait refroidi dans ce contexte.
+
+La conservation d’un palier requiert toujours au moins 90 minutes
+après confirmation et des mesures renouvelées. Le suivi peut durer
+jusqu’à trois heures. Le bilan énergétique peut rester non concluant.
+Les 24 derniers essais C par régime survivent au retour d’un palier
+conservé. Le suivi d’une correction Danfoss peut compléter le bilan
+après restitution tant que la situation est comparable.
+
+### Validation, installation et repli
+
+Les tests `test_policy_v21.py` et `test_heating_*.py` couvrent
+l’arbitrage, les retours, la mémoire, les états inconnus, le journal
+SQLite et la page servie à travers Ingress. Les tests de version sont
+alignés dans `test_phase_observer.py` et `test_heating_trial_status.py`.
+Sur le scénario synthétique continu à 23 °C, le premier essai à 22,5 °C
+part à 15 minutes. Un trou à 14 min 30 s produit 60 secondes inconnues
+et un départ à 16 minutes. Un rejeu partiel de relevés historiques permet
+de vérifier le sens du calcul. Les publications inchangées absentes de
+l’historique ne prouvent ni fraîcheur complète ni économies.
+
+Exécuter `python -m py_compile *.py` et `python -m unittest -v` sous
+Python 3.12 et 3.13. Installer uniquement avec l’accord du propriétaire.
+Vérifier la sauvegarde, les options et le journal. Attendre la phase
+`idle` sans ordre, incident, ni restitution en attente, et vérifier la
+concordance du propriétaire du circuit avec Diematic. Conserver
+`enabled` et `adaptive_19_24` actifs et `trial` inactif pour le mode
+continu déjà autorisé. Vérifier version, collecte, session, consigne,
+première décision et prochains reçus. Aucun essai forcé.
+
+Le schéma de session reste à 1. Les options et la structure SQLite
+sont inchangées. En cas de retour logiciel, vérifier les ordres et
+propriétaires en cours avant de réinstaller le code V2.1 de référence
+sous une version de maintenance avec les données en place. Une
+restauration de sauvegarde écrase les changements intervenus depuis sa
+création et exige un accord distinct. Ne jamais réactiver un autre pilote
+pour forcer un retour dont la propriété n’est pas établie.
+
+## Versions antérieures
+
 Mode historique 0.2.4.15-pilot.1 issu de la branche d’observation 7e72aa8.
 Le démarrage est manuel et les deux autorisations sont désactivées par défaut.
 Le point d’entrée pilot.py utilise le coordinateur réel, son journal persistant

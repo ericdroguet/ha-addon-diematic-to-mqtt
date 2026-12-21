@@ -1834,9 +1834,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/pilot","/api/supervised"):
             SUPERVISED_WEB.serve_get(self,self.path)
             return
-        path = self.path.split("?")[0]
+        target = self.path
+        path = target.split("?")[0]
+        heating_home = path == "/" and getattr(self.server, "heating_home", False)
+        if heating_home:
+            # Serve in place to keep Home Assistant's Ingress prefix and relative links.
+            path = "/chauffage"
+            target = path + target[1:]
         status = 200
-        if path == "/":
+        if path in ("/", "/technique"):
             body = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8").replace("__APP_VERSION__",APP_VERSION).replace("</body>", '<p><a href="decision-preview/">Journal IA Maison 2.0 — lecture seule</a></p></body>').encode("utf-8")
             content_type = "text/html; charset=utf-8"
         elif path == "/chauffage/":
@@ -1849,7 +1855,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         elif path in ("/chauffage", "/api/v3/heating-journal"):
             from heating_dashboard_http import get_journal
-            status, body, content_type = get_journal(self.path, DATA, time.time())
+            status, body, content_type = get_journal(target, DATA, time.time())
+            if heating_home and status == 503:
+                body = ('<!doctype html><html lang="fr"><meta charset="utf-8">'
+                        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                        '<title>Journal indisponible</title><h1>Journal indisponible</h1>'
+                        '<p><a href="./technique">Ouvrir la supervision technique</a></p></html>').encode()
+                content_type = "text/html; charset=utf-8"
         elif path == "/decision-preview/":
             body=decision_preview_page()
             content_type="text/html; charset=utf-8"
@@ -1980,6 +1992,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+def ingress_server(address, house):
+    server = ThreadingHTTPServer(address, Handler)
+    server.heating_home = getattr(house, "policy_v21", False) is True
+    return server
 
 def room_boost_gains(zone, clean_rows, now, raw_rows):
     """Match only known, comparable local gains, using this read of the mapped devices."""
@@ -2202,7 +2219,7 @@ def main(*, settings=None, coordinator=None, transport=None):
     experiment={"stage":"initialisation","control":False}
     diagnostics={"status":"initialisation","control":False}
     last_diagnostic=0
-    server = ThreadingHTTPServer(("0.0.0.0",8099), Handler)
+    server = ingress_server(("0.0.0.0",8099), house)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     LOG.info("Collecte et apprentissage locaux; pilotage maison=%s; ancien circuit C=%s; intervalle=%ss",house.enabled,active.enabled,interval)
     replay_thread=threading.Thread(target=historical_worker,args=(DATA,(PROFILES or {}).get("rooms",{}),time.time()),daemon=True)

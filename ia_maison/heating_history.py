@@ -15,7 +15,11 @@ RETENTION = 86400
 
 def _signature(event):
     decision = event.get("decision") or {}
-    key = tuple(decision.get(field) for field in ("action", "reason", "first_veto", "room"))
+    key = tuple(decision.get(field) for field in ("action", "reason", "first_veto", "room", "session_phase",
+                                                "before_c", "target_c", "evaluation", "retry_after"))
+    if decision.get("reason") == "confirmation_tendance_c":
+        # A stale five-minute sample would overstate the remaining observed time.
+        key += (decision.get("explanation"),)
     trial = event.get("supervised_trial") or {}
     trial_state = [trial.get(k) for k in ("enabled_mode","state","bridge","guard_capable","guard_state","guard_source",
                                           "bridge_ready","arm_expires_at","deadline","return_reason","returned_at",

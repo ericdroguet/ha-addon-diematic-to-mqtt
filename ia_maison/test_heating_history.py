@@ -17,6 +17,16 @@ def frame(now, temperature=21, *, report=None, target=21, reason="observing", so
 
 
 class HeatingHistoryTest(unittest.TestCase):
+    def test_short_changes_to_setpoint_and_result_survive_compression(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"heating.sqlite3"
+            for at, target, result in [(100, 21.5, None), (120, 22., None),
+                                       (140, 22., "indetermine"), (150, 22., "indetermine")]:
+                row = frame(at)
+                row["decision"].update(local=True, room="Séjour", target_c=target, evaluation=result)
+                history.record(path, row)
+            self.assertEqual([row["at"] for row in history.local_events(path)["events"]], [100, 120, 140])
+
     def test_degree_hours_use_measured_brackets_and_do_not_integrate_a_source_switch(self):
         records = [frame(100, 20), frame(400, 22), frame(700, 22, report=400),
                    frame(1000, 22, source="thermostatic_head"), frame(1300, present=False),

@@ -19,6 +19,33 @@ def project(events, *, at=T+100, mode="replay"):
 
 
 class JournalContract(unittest.TestCase):
+    def test_decision_fields_are_public_and_receipts_cannot_promote_a_proposal(self):
+        event = {"at": T+3, "decision": {"at": T, "action": "propose", "local": True, "room": "Séjour",
+                 "explanation": "Relevé de (climate.private)", "alternative": "https://private/wrong",
+                 "retry_after": T-60, "start_temp": True, "end_temp": float("inf"),
+                 "evaluation": "climate.private"},
+                 "confirmation": {"status": "confirmed", "kind": "step", "before_c": 21.5,
+                                  "target_c": 22., "command_at": T}}
+        result = project([event])
+        self.assertNotIn("private", json.dumps(result, allow_nan=False))
+        for row in (result["decision"], result["timeline"][0]):
+            self.assertTrue(row["local"])
+            self.assertEqual(row["room"], "Séjour")
+            self.assertIsNone(row["retry_after"])
+            self.assertNotIn("confirmation", row)
+            self.assertNotIn("start_temp", row)
+
+    def test_saved_trace_explanations_are_bounded_by_capture_time(self):
+        trace = {"at": T, "phase": "idle", "reason": "confirmation_tendance_c",
+                 "decision_note": "La cuisine est à 22,4 °C.", "alternative": "Maintenir le circuit.",
+                 "retry_after": T+900}
+        data = journal.from_candidate({"circuit_decision_history": [trace]})
+        self.assertFalse(journal.project(data, mode="local", as_of=T-1)["timeline"])
+        row, = journal.project(data, mode="local", as_of=T)["timeline"]
+        self.assertEqual(row["explanation"], trace["decision_note"])
+        self.assertEqual(row["alternative"], trace["alternative"])
+        self.assertEqual(journal.timestamp(row["retry_after"]), T+900)
+
     def test_cutoff_excludes_future_events_and_samples_within_visible_events(self):
         later = {"at": T+50, "decision": {"action": "confirmed", "reason": "resultat_plus_tard"},
                  "energy": {"measured_litres": measurement(10, "L", at=T-10)}}

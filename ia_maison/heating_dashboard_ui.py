@@ -19,6 +19,46 @@ ACTIONS = {
 }
 REFERENCE_WAIT = "attente_reference_confort_eau_et_cycles"
 REASONS = {
+    "pause_avant_nouvel_essai": "La régulation laisse le chauffage se stabiliser avant un nouvel essai.",
+    "incident_danfoss_en_cours": "Une commande Danfoss reste à vérifier.",
+    "confirmation_tendance_c": "La régulation vérifie si la tendance se maintient.",
+    "defaut_wilo_signale": "Le circulateur Wilo signale un défaut.",
+    "couverture_des_pieces_incomplete": "Les mesures ou les programmes restent à vérifier.",
+    "palier_refuse_dans_un_contexte_comparable": "Ce palier a déjà eu un effet défavorable dans des conditions comparables.",
+    "limite_basse_du_circuit": "Le circuit a atteint sa consigne minimale.",
+    "comparaison_energetique_en_attente_ou_defavorable": "Le bilan du palier précédent ne justifie pas une nouvelle baisse.",
+    "demande_c_stable": "La demande de chauffage ne justifie pas de changer le circuit C.",
+    "surchauffe_piece": "La température d’une pièce est déjà trop élevée.",
+    "reserve_eau_insuffisante": "La réserve de température d’eau est insuffisante.",
+    "limite_chaudiere_atteinte": "La chaudière a atteint sa limite.",
+    "compteur_wilo_non_actualise": "Le compteur Wilo n’a pas transmis de nouvelle mesure.",
+    "suivi_essai_absent": "Les mesures de suivi de l’essai manquent.",
+    "couverture_des_pieces_modifiee": "Les pièces mesurées ont changé pendant l’essai.",
+    "depart_c_ne_suit_pas_sa_consigne": "La température de départ d’eau s’écarte de sa cible.",
+    "confort_stable_a_la_cible": "Les températures sont stables et les cibles sont atteintes.",
+    "source_ambiante_indisponible": "La température ambiante n’est pas disponible.",
+    "correction_locale_proposee": "Une correction de la consigne Danfoss est envisagée.",
+    "intention_commande": "Une modification de la consigne Danfoss a été préparée.",
+    "intention_retour": "Le retour à la consigne précédente a été préparé.",
+    "consigne_nouveau_creneau_confirmee": "La consigne prévue pour le nouveau créneau est confirmée.",
+    "consigne_initiale_deja_retablie": "La consigne initiale est déjà rétablie.",
+    "quarantaine_danfoss": "La commande de cette pièce est suspendue après un incident Danfoss.",
+    "commande_confirmee_dans_ha": "Home Assistant confirme la nouvelle consigne Danfoss.",
+    "retour_confirme_dans_ha": "Home Assistant confirme le retour à la consigne précédente.",
+    "correction_locale_en_cours": "La correction temporaire de la consigne Danfoss est en cours.",
+    "palier_circuit_en_cours": "Le palier du circuit C est en cours.",
+    "palier_circuit_conserve": "Le palier du circuit C est conservé.",
+    "confirmation_commande_attendue": "La nouvelle consigne reste à confirmer.",
+    "confirmation_retour_attendue": "Le retour à la consigne précédente reste à confirmer.",
+    "commande_circuit_non_confirmee_modbus": "La relecture Modbus ne confirme pas la consigne du circuit.",
+    "effet_danfoss_observe_apres_restitution": "La pièce a été mesurée après le retour à la consigne précédente.",
+    "amelioration_observee": "Amélioration observée",
+    "effet_non_mesurable": "Non mesurable",
+    "defavorable": "Défavorable",
+    "indetermine": "Indéterminé",
+    "marge_preservee": "Marge de confort préservée",
+    "pilotage_maison_desactive": "Le pilotage de la maison est désactivé.",
+    "circuit_adaptatif_desactive": "La régulation automatique du circuit C est désactivée.",
     "marge_apres_essai_non_concluant": "Gain non établi. Avant une autre baisse, il faut 0,3 °C de marge en cuisine et au séjour.",
     "confort_fragile": "Une pièce est sous sa cible ou se refroidit. La baisse est différée.",
     "marge_pieces_de_vie_insuffisante": "La cuisine et le séjour ont trop peu de marge pour baisser le circuit.",
@@ -74,40 +114,76 @@ CLOCKS = {
 }
 
 CSS = """
-:root{color-scheme:light;--ink:#182d33;--secondary:#435e65;--paper:#f4f6f3;--surface:#fff;
---border:#c8d4ce;--accent:#006554;--night:#143b3a;--amber:#ffdd8b}
-*{box-sizing:border-box}html{scroll-behavior:auto}body{margin:0;background:var(--paper);
-font:1rem/1.5 "Source Sans 3",system-ui,sans-serif;color:var(--ink)}
-main,header>div,nav>div{max-width:78rem;margin:auto;padding-inline:clamp(1rem,4vw,3.5rem)}
-header{background:var(--night);color:white}header>div{padding-block:2rem 1.6rem}
-header .mode{font-weight:800;display:inline-block;padding:.28rem .68rem;border:1px solid
-#96beb2;border-radius:.25rem}.mode.replay{background:var(--amber);border-color:var(--amber);color:#483000}
-h1,h2,h3,p,dl,dd,figure{margin:0}h1{font-size:clamp(2rem,5vw,3.25rem);line-height:1.12;margin:.65rem 0 .4rem}
-h2{font-size:clamp(1.4rem,2.7vw,1.9rem);line-height:1.18;margin-bottom:.85rem}
-h3{font-size:1.02rem;line-height:1.25}header p{color:#dbede7}header a{color:#fff}header .switch{margin-top:.65rem}
-nav{background:var(--surface);border-bottom:1px solid var(--border)}nav>div{display:flex;flex-wrap:wrap;gap:.4rem 1.4rem}
-a{color:var(--accent);text-underline-offset:.17em}nav a{padding:.55rem 0;font-weight:650}
-a:focus-visible,summary:focus-visible{outline:3px solid #a65406;outline-offset:2px}
-.skip{position:absolute;left:1rem;top:-5rem;padding:.4rem;background:#fff}.skip:focus{top:.3rem}
-main{padding-block:1.25rem 3rem;display:grid;gap:1rem}.card{background:var(--surface);
-border:1px solid var(--border);border-radius:.55rem;padding:clamp(1rem,2.4vw,1.6rem);min-width:0}
-.decision{border-top:4px solid var(--accent)}.decision h3.action{font-size:clamp(1.45rem,3vw,2rem)}
-.meta,.empty,.reading small,dt{color:var(--secondary)}.meta,small{font-size:.9rem}.reason{margin:.35rem 0}
-.facts,.measures,.split,.charts{display:grid;gap:1rem}.facts,.measures{grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr))}
-.facts{margin:1rem 0}.facts div{border-left:2px solid var(--border);padding-left:.75rem}
-dt{font-weight:600}.facts dd{margin-top:.2rem}.measures{padding-top:.8rem;border-top:1px solid var(--border)}
-.reading{display:flex;flex-direction:column;gap:.22rem;min-width:0}.reading dd small{display:block}.value{font-size:1.33rem;font-weight:700;font-variant-numeric:tabular-nums}
-.split,.charts{grid-template-columns:repeat(2,minmax(0,1fr))}.subhead{margin:1rem 0 .4rem}.numbers{font-variant-numeric:tabular-nums}
-h3,dd,p,.table-wrap,td,th{overflow-wrap:anywhere}.table-wrap{max-width:100%;overflow-x:auto}table{border-collapse:collapse;width:100%;text-align:left}
-th,td{vertical-align:top;padding:.5rem .6rem;border-bottom:1px solid var(--border)}th:first-child,td:first-child{padding-left:0}
-thead{font-size:.88rem;color:var(--secondary)}ul.timeline{list-style:none;padding:0;margin:0}
-.timeline li{display:grid;grid-template-columns:minmax(8rem,12rem) minmax(0,1fr);gap:.3rem 1rem;padding:.65rem 0;border-top:1px solid var(--border)}
-.confirm{color:var(--accent);font-weight:750}.extra{margin-top:1rem}.passive{margin-top:.6rem}.chart{padding:1rem;border:1px solid var(--border);border-radius:.35rem}
-.chart svg{width:100%;height:auto;display:block}.chart text{fill:var(--secondary);font:11px system-ui,sans-serif}
-.chart .axis{stroke:var(--border)}.legend{display:flex;flex-wrap:wrap;gap:.25rem 1.1rem;padding:0;margin:.55rem 0;list-style:none;font-size:.9rem}.legend .track-0{color:var(--accent)}.legend .track-1{color:#9b4a18}.chart svg .track-1{stroke:#9b4a18}.chart svg .line.track-1{stroke-dasharray:5 3}.line{fill:none;stroke:var(--accent);stroke-width:2}.dot{stroke:var(--accent);fill:white;stroke-width:2}
-summary{cursor:pointer;color:var(--accent);font-weight:600;padding-block:.4rem}
-@media(max-width:44rem){.split,.charts{grid-template-columns:1fr}.timeline li{grid-template-columns:1fr}}
-@media print{body{background:white}header{color:var(--ink);background:white}header p{color:var(--secondary)}nav,.skip{display:none}.card{break-inside:avoid}}
+:root{color-scheme:light;--ink:#172e32;--muted:#516669;--line:#dce4e2;--paper:#f2f5f3;--accent:#056454;
+--pad:clamp(.95rem,3vw,1.35rem)}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--paper);overflow-wrap:anywhere;
+font:1rem/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,"DejaVu Sans",sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,h3,p,dl,dd,figure,ul{margin:0}h1,h2,h3{line-height:1.22;letter-spacing:-.02em}
+h1{font-size:clamp(1rem,5vw,1.22rem)}h2{font-size:1.15rem}h3{font-size:1rem}a,summary{color:var(--accent);text-underline-offset:.2em}
+summary{cursor:pointer;font-weight:600;padding:.65rem 0}
+:focus-visible{outline:3px solid #c16e0f;outline-offset:2px}
+.skip{position:absolute;left:1rem;top:-5rem;padding:.4rem;background:white}.skip:focus{top:.3rem}
+header>div,main,footer{max-width:71rem;margin:auto;padding:0 clamp(.72rem,3.8vw,2rem)}
+.top,nav,.pair,footer{display:flex;align-items:center;justify-content:space-between;gap:.45rem;flex-wrap:wrap}
+.top{padding:.95rem 0 .6rem}small,.meta,.empty,dt{font-size:.84rem;color:var(--muted)}
+.top .meta{margin-top:.17rem}.refresh,nav a,footer a{font-size:.91rem;font-weight:600;text-decoration:none;padding:.68rem .25rem}
+.refresh{padding:.68rem .72rem;background:white;border-radius:.72rem;border:1px solid var(--line)}
+nav{border-top:1px solid var(--line)}nav a:hover,footer a:hover,.refresh:hover{text-decoration:underline}
+.replay{background:#ffde91;color:#4f3400;padding:.58rem;text-align:center;font-size:.92rem;font-weight:700}
+main,.overview,.split,.charts,.facts,.measures{display:grid;grid-template-columns:minmax(0,1fr);gap:.9rem;align-items:start}
+.card,.analysis{min-width:0;background:white;border:1px solid var(--line);border-radius:1rem;padding:var(--pad)}
+.decision{background:#123d3e;color:white;border:0;padding:clamp(1.05rem,4vw,1.55rem)}
+.decision .pair{color:#c4e6de;font-size:.83rem;font-weight:600}
+.setting{font-size:1.32rem;color:white;letter-spacing:-.02em}
+.decision h2{margin:.8rem 0 .4rem;font-size:clamp(1.38rem,4vw,1.75rem);letter-spacing:-.025em}
+.decision .tag time,.decision .next time{white-space:nowrap}.decision .tag{font-weight:600;color:#93e5c7}.decision .warn{color:#ffdc91}
+.decision .reason{color:#f1fcf8}.decision p+p,.transition,.result,.next{margin-top:.42rem}
+.decision .result,.decision .next{color:#c4e6de;font-size:.92rem}
+.decision details{border-top:1px solid #49706e;margin-top:.85rem;font-size:.9rem}
+.decision summary{color:#cfefe5;font-size:.88rem}.decision details:not([open]) summary{margin-bottom:-.6rem}
+.decision small,.decision dt{color:#b6d6d1}.decision :focus-visible{outline-color:#ffdc91}
+.facts,.measures{grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:.75rem}
+.facts,.measures,.subhead{margin-block:.75rem}.reading small{display:block}.value{font-size:1.1rem;font-weight:700}
+.room-line{display:grid;grid-template-columns:minmax(0,1fr) 4.3rem 4.25rem 3.25rem;gap:.25rem;align-items:center;text-align:right}
+.room-line>*:first-child{text-align:left}.head{font-size:.8rem;color:var(--muted);padding:.9rem 0 .35rem}
+.room{border-top:1px solid var(--line)}.room summary{font-size:.92rem;color:var(--ink);font-weight:500;min-height:3rem}
+.room summary::-webkit-details-marker{display:none}.room summary>span:first-child{display:flex;align-items:center}
+.room summary>span:first-child:before{content:"";margin-right:.45rem;width:.38rem;height:.38rem;border:solid #698783;border-width:0 .12rem .12rem 0;
+transform:rotate(-45deg);flex:none}.room[open] summary>span:first-child:before{transform:rotate(45deg)}
+.room .low,.room .heat{color:#964300;font-weight:700}.room-info{background:#f3f6f5;padding:.75rem;border-radius:.6rem;
+font-size:.9rem;margin-bottom:.65rem}.room-info p+p{margin-top:.6rem}.room-info summary{padding-bottom:0}
+.room-info small{color:#445b60}.passive{margin-top:.5rem}.timeline{list-style:none;padding:0}
+.timeline li{display:grid;grid-template-columns:3.35rem minmax(0,1fr);gap:.6rem;padding:.95rem 0;border-top:1px solid var(--line);font-size:.92rem}
+.timeline li.trend{display:block;border-top:0;padding:0}
+#journal h2{margin-bottom:.8rem}.timeline a{display:block;font-weight:650;font-size:.86rem;text-decoration:none}
+.timeline a:hover{text-decoration:underline}.timeline time span{display:block;color:var(--muted);font-size:.78rem;font-weight:450}
+.timeline .reason,.timeline .result,.timeline .next{font-size:.88rem;color:var(--muted);margin-top:.23rem}
+.confirm{color:var(--accent);font-weight:700}.timeline .tag{font-size:.83rem;color:var(--muted);margin-bottom:.12rem}
+.timeline .transition{font-weight:650}.timeline small{font-size:.79rem}
+.analysis{padding-top:0;padding-bottom:0}.analysis>summary{padding:1rem 0}.analysis[open]{padding-bottom:var(--pad)}
+.charts,.extra{margin:1rem 0}.chart{padding:.75rem;border:1px solid var(--line);border-radius:.7rem;min-width:0}
+.chart svg{width:100%;height:auto;display:block}.chart text{fill:var(--muted);font:11px -apple-system,Arial,"DejaVu Sans",sans-serif}
+.chart .axis{stroke:var(--line)}.legend{display:flex;flex-wrap:wrap;gap:.25rem 1.1rem;padding:0;margin:.55rem 0;list-style:none;font-size:.9rem}
+.legend li{margin-right:.5rem}.legend .track-0{color:var(--accent)}.legend .track-1{color:#9b4a18}.chart svg .track-1{stroke:#9b4a18}
+.chart svg .line.track-1{stroke-dasharray:5 3}.line{fill:none;stroke:var(--accent);stroke-width:2}.dot{stroke:var(--accent);fill:white;stroke-width:2}
+.table-wrap table,.table-wrap tbody{display:block;width:100%;font-size:.9rem}
+.table-wrap thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.table-wrap tr{display:grid;grid-template-columns:1fr auto;align-items:start;gap:.24rem .4rem;
+border-top:1px solid var(--line);padding:.65rem 0}
+.table-wrap td:first-child{grid-column:1/-1;font-size:.81rem;color:var(--muted)}
+.table-wrap td:nth-child(3){font-weight:700}
+.table-wrap td:nth-child(n+4){color:var(--muted);font-size:.82rem}
+.table-wrap td:nth-child(4):before{content:"Origine "}
+.table-wrap td:nth-child(5):before{content:"Confiance "}
+footer{padding-top:.65rem;padding-bottom:2rem}
+@media(max-width:23rem){.room-line{grid-template-columns:minmax(0,1fr) 3.65rem 3.65rem 2.85rem}.room summary{font-size:.82rem}
+.refresh,nav a{font-size:.8rem}.refresh{padding:.68rem .35rem}.top .meta{font-size:.78rem}}
+@media(min-width:46rem){.split,.charts{grid-template-columns:repeat(2,minmax(0,1fr))}
+.room-line{grid-template-columns:minmax(0,1fr) 5rem 5rem 4rem}}
+@media(min-width:57rem){main{grid-template-columns:minmax(0,1.12fr) minmax(0,1fr)}
+#journal{grid-column:2}.analysis{grid-column:1/-1}nav{justify-content:flex-start;gap:0}nav a{margin-right:1.75rem}}
+@media print{body{background:white}.decision,.decision *{background:white!important;color:var(--ink)!important}
+nav,.skip,.refresh,footer{display:none}.card{break-inside:avoid}}
 """
 
 
@@ -154,13 +230,36 @@ def _time(raw):
     return f'<time datetime="{instant.isoformat()}">{local:%d/%m/%Y %H:%M:%S} Paris</time> <small>({utc} UTC)</small>'
 
 
-def _action(raw):
+def _action(obj):
+    raw = obj.get("action")
+    if _evaluating(obj):
+        return "Évaluation en cours"
+    if raw == "observe":
+        labels = {"correction_locale_en_cours": "Correction en cours",
+                  "palier_circuit_en_cours": "Palier en cours",
+                  "confirmation_commande_attendue": "Confirmation attendue",
+                  "confirmation_retour_attendue": "Retour à confirmer",
+                  "effet_danfoss_observe_apres_restitution": "Bilan après restitution",
+                  "consigne_nouveau_creneau_confirmee": "Nouveau créneau",
+                  "consigne_initiale_deja_retablie": "Consigne déjà rétablie",
+                  "confirmation_tendance_c": "Tendance à confirmer"}
+        reason = obj.get("reason")
+        if isinstance(reason, str) and reason in labels:
+            return labels[reason]
+    if raw == "apply" and obj.get("reason") == "confirmation_commande_attendue":
+        return "Commande émise · à confirmer"
+    if raw == "restore" and obj.get("reason") == "confirmation_retour_attendue":
+        return "Retour envoyé · à confirmer"
+    if raw == "restore" and obj.get("reason") == "intention_retour":
+        return "Restitution prévue"
     return ACTIONS.get(raw, _text(raw, "Décision inconnue")) if isinstance(raw, str) else "Décision inconnue"
 
 
 def _reason(raw, default=MISSING):
     if isinstance(raw, str) and raw in REASONS:
         return REASONS[raw]
+    if isinstance(raw, str) and "_" in raw and raw.isascii() and raw.isidentifier():
+        return _text(raw.replace("_", " ").capitalize(), default)
     return _text(raw, default)
 
 
@@ -196,32 +295,99 @@ def _evaluating(obj):
             and obj.get("first_veto") in (None, REFERENCE_WAIT))
 
 
+def _compact_time(raw, *, with_date=False, stacked=False):
+    instant = _instant(raw)
+    if instant is None:
+        return "Heure inconnue"
+    local = instant.astimezone(PARIS) if PARIS else instant
+    text = f"{local:%H:%M}"
+    if stacked:
+        text += f"<span>{local:%d/%m}</span>"
+    elif with_date:
+        text = f"{local:%d/%m} · {text}"
+    return f'<time datetime="{instant.isoformat()}" title="{local:%d/%m/%Y %H:%M:%S %Z}">{text}</time>'
+
+
+def _topic(obj):
+    room = _text(obj.get("room"), "")
+    if obj.get("local") is True:
+        return f"Danfoss · {room}" if room else "Danfoss"
+    return "Circuit C"
+
+
+def _transition(obj):
+    before, target = _number(obj.get("before_c")), _number(obj.get("target_c"))
+    if before is None or target is None:
+        return ""
+    return f'<p class="transition">Consigne · {_formatted(before)} → {_formatted(target)} °C</p>'
+
+
+def _outcome(obj):
+    result = []
+    start, end = _number(obj.get("start_temp")), _number(obj.get("end_temp"))
+    if start is not None and end is not None:
+        result.append(f"Ambiance · {_formatted(start)} → {_formatted(end)} °C")
+    if _text(obj.get("evaluation"), ""):
+        result.append(f'Effet · {_reason(obj["evaluation"])}')
+    return '<p class="result">' + "<br>".join(result) + "</p>" if result else ""
+
+
+def _explanation(obj):
+    reason = _reason(obj.get("reason"), "Motif non renseigné")
+    note = _text(obj.get("explanation"), "")
+    if note:
+        # A room reading alone does not say why the controller kept its setting.
+        include_reason = (obj.get("action") in ("veto", "hold") and isinstance(obj.get("reason"), str)
+                          and obj["reason"] in REASONS and reason not in note)
+        reason = f"{reason} {note}" if include_reason else note
+    reason = reason.replace(" °C", "\xa0°C")
+    retry = obj.get("retry_after")
+    next_check = (f'<p class="next">Nouvel examen possible le {_compact_time(retry, with_date=True)}</p>'
+                  if _instant(retry) is not None else "")
+    return f'<p class="reason">{reason}</p>{next_check}'
+
+
 def _decision(raw):
     obj = _mapping(raw)
-    if _evaluating(obj):
-        valid, unknown, cycles = (obj.get(k) for k in
-                                 ("reference_valid_s","reference_unknown_s","reference_cycles"))
-        progress = ""
-        if all(type(v) is int and 0 <= v <= 86400 for v in (valid,unknown,cycles)):
-            progress = (f"<p>Durée validée · {valid//60} min {valid%60} s<br>"
-                        f"Durée inconnue · {unknown//60} min {unknown%60} s<br>"
-                        f"Cycles comparables · {cycles} / 3</p>")
-        return (f'<section id="decision" class="card decision"><h2>Décision</h2>'
-                f'<h3 class="action">Évaluation en cours</h3><p class="reason">{_reason(REFERENCE_WAIT, MISSING)}</p>'
-                f'<p class="meta">Circuit C · {_time(obj.get("at"))}</p>'
-                f'{progress}'
-                '<p>La régulation a besoin d’au moins 45 minutes de mesures. '
-                'Si elle compte moins de trois cycles comparables, cette attente peut durer jusqu’à trois heures.</p>'
-                f'<dl class="measures">{_reading("Consigne observée", obj.get("observed_setting"))}</dl></section>')
-    room = _text(obj.get("room"), "Pièce non renseignée")
-    facts = "".join(f'<div><dt>{title}</dt><dd>{_reason(obj.get(key), "Alternative non évaluée" if key == "alternative" else MISSING)}</dd></div>'
-                    for key, title in (("first_veto", "Premier veto"), ("resume_condition", "Condition de reprise"),
-                                       ("alternative", "Alternative consignée")))
-    readings = _reading("Consigne observée", obj.get("observed_setting")) + _reading("Consigne envisagée", obj.get("candidate_setting"))
-    return (f'<section id="decision" class="card decision"><h2>Décision</h2>'
-            f'<h3 class="action">{_action(obj.get("action"))}</h3><p class="reason">{_reason(obj.get("reason"), "Motif non renseigné")}</p>'
-            f'<p class="meta">{room} · {_time(obj.get("at"))} · Confiance {_confidence(obj.get("confidence"))}</p>'
-            f'<dl class="facts">{facts}</dl><dl class="measures">{readings}</dl></section>')
+    evaluating = _evaluating(obj)
+    action = _action(obj)
+    warning = obj.get("action") in ("veto", "unknown") and not evaluating
+    local = obj.get("local") is True
+    observed, candidate = (_mapping(obj.get(key)) for key in ("observed_setting", "candidate_setting"))
+    target = ""
+    if not local and _number(candidate.get("value")) is not None and obj.get("action") in ("propose", "veto"):
+        target = f'<p class="transition">Consigne envisagée · {_value(candidate)}</p>'
+    topic = f'{_topic(obj)} · ' if local else ""
+    facts = []
+    if not evaluating:
+        for key, title in (("first_veto", "Premier veto"), ("resume_condition", "Condition de reprise"),
+                           ("alternative", "Alternative consignée")):
+            if _text(obj.get(key), ""):
+                facts.append(f'<div><dt>{title}</dt><dd>{_reason(obj[key])}</dd></div>')
+    if _text(obj.get("explanation"), "") and obj.get("reason") and obj.get("reason") != obj.get("first_veto"):
+        facts.append(f'<div><dt>Motif enregistré</dt><dd>{_reason(obj["reason"])}</dd></div>')
+    progress = ""
+    if evaluating:
+        valid, unknown, cycles = (obj.get(k) for k in ("reference_valid_s", "reference_unknown_s", "reference_cycles"))
+        if all(type(v) is int and 0 <= v <= 86400 for v in (valid, unknown, cycles)):
+            progress = (f'<p>Durée validée · {valid//60} min {valid%60} s<br>'
+                        f'Durée inconnue · {unknown//60} min {unknown%60} s<br>Cycles comparables · {cycles} / 3</p>')
+        progress += ('<p>Cette évaluation demande au moins 45 minutes de mesures. '
+                     'Avec moins de trois cycles comparables, elle peut durer jusqu’à trois heures.</p>')
+    certainty = _confidence(obj.get("confidence"))
+    details = _reading("Consigne observée · circuit C", observed)
+    if not local and _number(candidate.get("value")) is not None:
+        details += _reading("Consigne envisagée", candidate)
+    status_class = ' class="warn"' if warning else ''
+    return (f'<section id="decision" class="card decision" aria-label="Décision">'
+            f'<div class="pair"><span>Circuit C · consigne</span><strong class="setting">{_value(observed)}</strong></div>'
+            f'<h2{status_class}>{action}</h2>'
+            f'<p class="tag">{topic}{_compact_time(obj.get("at"), with_date=True)}</p>'
+            f'{_transition(obj) or target}{_explanation(obj)}{_outcome(obj)}'
+            '<details><summary>Détails de la décision</summary>'
+            f'{progress}<dl class="facts">{"".join(facts)}</dl>'
+            f'<p>Confiance {certainty} · {_time(obj.get("at"))}</p>'
+            f'<dl class="measures">{details}</dl></details></section>')
 
 
 def _room_measurements(row):
@@ -240,7 +406,7 @@ def _room_measurements(row):
 def _rooms(snapshot):
     rows = _rows(snapshot.get("rooms"))
     decision = _mapping(snapshot.get("decision"))
-    if not rows and decision.get("room"):
+    if not rows and decision.get("room") and any(decision.get(k) for k in ("temperature", "target", "comfort_margin")):
         rows = [decision]
     if rows:
         body = []
@@ -261,13 +427,21 @@ def _rooms(snapshot):
             adjacent_date = f'<br>Inventaire vérifié le {_time(adjacent_verified)}' if _instant(adjacent_verified) else ""
             circulation = (f'<details><summary>Circulation associée</summary><small>{adjacent}<br>{adjacent_emission}'
                            f'{adjacent_date}</small></details>')
-            body.append(f'<tr><th scope="row">{_text(row.get("label") or row.get("room"))}</th>'
-                        f'<td>{_room_measurements(row)}</td><td><b>{_value(margin)}</b><br><small>Origine {source} · confiance {_confidence(row.get("confidence"))}</small></td>'
-                        f'<td>{demand}</td><td>{inventory}<br><small>{emission}</small>{recorded}{circulation}</td></tr>')
-        content = ('<div class="table-wrap"><table><thead><tr><th scope="col">Pièce</th><th scope="col">Température retenue</th><th scope="col">Marge de confort</th>'
-                   '<th scope="col">Demande de la tête</th><th scope="col">Radiateurs non pilotés</th></tr></thead>'
-                   f'<tbody>{"".join(body)}</tbody></table></div>'
-                   '<p class="meta passive">Débit par radiateur et émission totale de la pièce inconnus.</p>')
+            measured = _mapping(row.get("temperature"))
+            target = _mapping(row.get("target"))
+            temp, goal = _number(measured.get("value")), _number(target.get("value"))
+            level = "low" if temp is not None and goal is not None and temp < goal else ""
+            call = {"heating": "Oui", "idle": "Non"}.get(row.get("local_demand"), "—")
+            heat = "heat" if call == "Oui" else ""
+            body.append(f'<details class="room"><summary class="room-line">'
+                        f'<span>{_text(row.get("label") or row.get("room"))}</span>'
+                        f'<strong class="{level}">{_value(measured)}</strong><span>{_value(target)}</span>'
+                        f'<span class="{heat}">{call}</span></summary>'
+                        f'<div class="room-info"><p>{_room_measurements(row)}</p>'
+                        f'<p>Marge de confort · <b>{_value(margin)}</b><br><small>Origine {source} · confiance {_confidence(row.get("confidence"))}</small></p>'
+                        f'<p>{demand}<br>{inventory}<br><small>{emission}</small>{recorded}</p>{circulation}</div></details>')
+        content = ('<div class="room-line head"><span>Pièce</span><span>Mesure</span><span>Cible</span><span>Appel</span></div>'
+                   + "".join(body) + '<p class="meta passive">Débit par radiateur et émission totale de la pièce inconnus.</p>')
     else:
         content = '<p class="empty">Aucune pièce renseignée dans le journal.</p>'
     return f'<section id="pieces" class="card"><h2>Confort par pièce</h2>{content}</section>'
@@ -400,27 +574,48 @@ def _receipt(raw):
     kind = "Restitution" if info.get("kind") == "return" else "Commande"
     status = "confirmée" if info["status"] == "confirmed" else "appliquée"
     return (f'<p class="confirm">{kind} {status} · {_formatted(before)} → {_formatted(target)} °C</p>'
-            f'<small>Commande du {_time(info.get("command_at"))}</small>')
+            f'<small>Commande du {_compact_time(info.get("command_at"), with_date=True)}</small>')
 
 
 def _timeline(snapshot):
     rows = _rows(snapshot.get("timeline"))
-    items = []
+    rows.sort(key=lambda row: _instant(row.get("at")) or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    groups = []
+    previous_trend = False
     for row in rows:
         action = row.get("action")
-        label = "Évaluation en cours" if _evaluating(row) else _action(action)
+        label = _action(row)
         style = ' class="confirm"' if action in ("confirmed", "restored") else ""
-        reason = _reason(row.get("reason"), "Motif non renseigné")
-        when = _time(row.get("at"))
-        instant = _instant(row.get("at"))
+        when = _compact_time(row.get("at"), stacked=True)
+        instant = _instant(row.get("captured_at")) or _instant(row.get("at"))
         mode = snapshot.get("mode")
         if instant is not None and mode in ("replay", "local"):
             epoch = f"{instant.timestamp():.6f}".rstrip("0").rstrip(".")
-            when = f'<a href="?mode={mode}&amp;at={epoch}">{when}</a>'
-        items.append(f'<li><div class="meta">{when}</div><div><strong{style}>{label}</strong>'
-                     f'<p>{reason}</p>{_receipt(row.get("confirmation"))}<div><small>Origine {_origin(row.get("origin"))}</small></div></div></li>')
-    content = '<ul class="timeline">' + "".join(items) + '</ul>' if items else '<p class="empty">Aucun événement horodaté à afficher.</p>'
-    return f'<section id="journal" class="card"><h2>Journal des décisions et confirmations</h2>{content}</section>'
+            when = f'<a href="./chauffage?mode={mode}&amp;at={epoch}">{when}</a>'
+        receipt = _receipt(row.get("confirmation"))
+        heading = receipt or f'<strong{style}>{label}</strong>{_transition(row)}'
+        alternative = _reason(row.get("alternative"), "")
+        details = f'<p class="reason">Alternative · {alternative}</p>' if alternative else ""
+        # Minute-by-minute updates of one trend should not bury actual orders.
+        trend = (action == "observe" and row.get("reason") == "confirmation_tendance_c"
+                 and not row.get("local") and not receipt)
+        if not (trend and previous_trend):
+            groups.append([])
+        groups[-1].append(f'<li><div class="meta">{when}</div><div><p class="tag">{_topic(row)}</p>{heading}'
+                          f'{_explanation(row)}{_outcome(row)}{details}</div></li>')
+        previous_trend = trend
+    items = []
+    for group in groups:
+        if len(group) == 1:
+            items.append(group[0])
+        else:
+            items.append(group[0] + f'<li class="trend"><details><summary>Suivi de la tendance ({len(group)-1})</summary>'
+                         f'<ul class="timeline">{"".join(group[1:])}</ul></details></li>')
+    content = '<ul class="timeline">' + "".join(items[:5]) + '</ul>' if items else '<p class="empty">Aucun événement horodaté à afficher.</p>'
+    if len(items) > 5:
+        content += (f'<details><summary>Événements précédents ({len(items)-5})</summary>'
+                    f'<ul class="timeline">{"".join(items[5:])}</ul></details>')
+    return f'<section id="journal" class="card"><h2>Journal du chauffage</h2>{content}</section>'
 
 
 def _supervised_trial(snapshot):
@@ -475,22 +670,33 @@ def page(snapshot):
     """Render a complete static page. The caller selects and projects the journal."""
     snapshot = _mapping(snapshot)
     mode = snapshot.get("mode")
-    banner = {'local': 'Journal local', 'replay': 'REJEU · Données synthétiques'}.get(mode, "Mode inconnu") if isinstance(mode, str) else "Mode inconnu"
-    mode_class = "mode replay" if mode == "replay" else "mode"
-    links = ""
+    banner = ""
+    refresh = ""
     if mode in ("local", "replay"):
-        other, label = ("replay", "Ouvrir le rejeu synthétique") if mode == "local" else ("local", "Ouvrir le journal local")
-        links = (f'<p class="switch"><a href="?mode={mode}">Dernier état disponible</a> · '
-                 f'<a href="?mode={other}">{label}</a></p>')
-    charts = _charts(snapshot)
+        historical = snapshot.get("historical") is True
+        label = "Dernier état" if historical or mode == "replay" else "Actualiser"
+        refresh = f'<a class="refresh" href="./chauffage?mode={mode}">{label}</a>'
+        if mode == "replay":
+            banner = '<p class="replay">REJEU · Données synthétiques</p>'
+        elif historical:
+            banner = '<p class="replay">Historique · État à la date sélectionnée</p>'
+    else:
+        banner = '<p class="replay">Mode inconnu</p>'
+    zone = "Paris" if PARIS else "UTC"
+    stamp = snapshot.get("as_of")
+    as_of = f'État du {_compact_time(stamp, with_date=True)} · {zone}' if _instant(stamp) else "État non horodaté"
     content = (
         '<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        f'<title>Journal du chauffage · IA Maison</title><style>{CSS}</style></head><body>'
-        '<a class="skip" href="#decision">Aller à la décision</a><header><div>'
-        f'<span class="{mode_class}">{banner}</span><h1>Journal du chauffage</h1><p>État au {_time(snapshot.get("as_of"))}</p>{links}'
-        '</div></header><nav aria-label="Sections du journal"><div><a href="#decision">Décision</a><a href="#pieces">Pièces</a>'
-        '<a href="#meteo">Météo</a><a href="#energie">Énergie</a><a href="#courbes">Courbes</a><a href="#journal">Journal</a></div></nav><main>'
-        + _supervised_trial(snapshot) + _decision(snapshot.get("decision")) + _rooms(snapshot) + _context(snapshot)
-        + f'<section id="courbes" class="card"><h2>Évolution des valeurs</h2>{charts}</section>'
-        + _timeline(snapshot) + '</main></body></html>')
+        f'<title>Chauffage · Meylan</title><style>{CSS}</style></head><body>'
+        f'<a class="skip" href="#decision">Aller à la décision</a><header>{banner}<div>'
+        '<div class="top"><div><h1>Chauffage · Meylan</h1>'
+        f'<p class="meta">{as_of}</p></div>{refresh}</div>'
+        '<nav aria-label="Sections du journal"><a href="#decision">Décision</a><a href="#pieces">Pièces</a>'
+        '<a href="#journal">Journal</a><a href="#analyse">Analyse</a></nav></div></header><main>'
+        '<div class="overview">' + _decision(snapshot.get("decision")) + _rooms(snapshot) + _supervised_trial(snapshot)
+        + '</div>' + _timeline(snapshot)
+        + '<details id="analyse" class="analysis"><summary>Courbes, météo et consommation</summary>'
+        + f'<section id="courbes"><h2>Évolution des valeurs</h2>{_charts(snapshot)}</section>' + _context(snapshot)
+        + '</details></main><footer><a href="./chauffage?mode=local">Journal local</a>'
+        '<a href="./chauffage?mode=replay">Rejeu synthétique</a><a href="./technique">Technique</a></footer></body></html>')
     return content.encode("utf-8")

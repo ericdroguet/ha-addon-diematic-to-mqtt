@@ -11,9 +11,12 @@ import app
 import heating_dashboard_http
 import heating_history
 import heating_journal
+import pilot
 
 
-class HeatingIngressTest(unittest.TestCase):
+class _IngressFixture(unittest.TestCase):
+    coordinator = app.Coordinator
+
     def setUp(self):
         self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(app, "DATA", self.data))
@@ -21,7 +24,7 @@ class HeatingIngressTest(unittest.TestCase):
         self.enterContext(patch.object(app, "atomic_json", side_effect=AssertionError("unexpected state write")))
         self.enterContext(patch.object(app.HouseBackend, "write", side_effect=AssertionError("unexpected room command")))
         self.enterContext(patch.object(app.HouseBackend, "write_circuit", side_effect=AssertionError("unexpected C command")))
-        self.server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        self.server = app.ingress_server(("127.0.0.1", 0), self.coordinator)
         worker = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
         worker.start()
         self.addCleanup(worker.join, 3)
@@ -33,9 +36,69 @@ class HeatingIngressTest(unittest.TestCase):
         try:
             connection.request(method, path)
             response = connection.getresponse()
+            self.csp = response.getheader("Content-Security-Policy")
             return response.status, response.getheader("Content-Type"), response.read()
         finally:
             connection.close()
+
+
+class AdaptiveIngressTest(_IngressFixture):
+    coordinator = pilot.AdaptivePilot
+
+    def test_journal_is_the_home_page_and_console_is_still_available(self):
+        with patch.object(app.time, "time", return_value=1700000000):
+            home = self.request("/")
+            self.assertEqual(home[:2], (200, heating_dashboard_http.HTML))
+            self.assertIn("default-src 'none'", self.csp)
+            self.assertEqual(home, self.request("/chauffage?mode=local"))
+        self.assertNotIn(b"<script", home[2])
+        self.assertIn(b'href="./technique"', home[2])
+        self.assertIn(b'href="./chauffage?mode=replay"', home[2])
+        status, _, console = self.request("/technique")
+        self.assertEqual(status, 200)
+        self.assertIsNone(self.csp)
+        self.assertIn(b'href="./chauffage?mode=local"', console)
+        self.assertIn(b'href="./pilot"', console)
+        self.assertIn(b'fetch("./api/status"', console)
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_home_preserves_query_and_rejects_writes(self):
+        query = "?mode=replay&at=1700000000"
+        self.assertEqual(self.request("/" + query), self.request("/chauffage" + query))
+        self.assertEqual(self.request("/?mode=unknown")[0], 400)
+        for path in ("/", "/technique"):
+            self.assertEqual(self.request(path, "POST")[0], 404)
+
+    def test_only_explicit_historical_html_is_marked(self):
+        ui = heating_dashboard_http.heating_dashboard_ui
+        with patch.object(ui, "page", wraps=ui.page) as render:
+            for mode in ("local", "replay"):
+                query = "?mode=" + mode
+                self.assertEqual(self.request("/" + query)[0], 200)
+                self.assertNotIn("historical", render.call_args.args[0])
+                query += "&at=1700000000"
+                self.assertEqual(self.request("/chauffage" + query)[0], 200)
+                self.assertIs(render.call_args.args[0]["historical"], True)
+                status, _, body = self.request("/api/v3/heating-journal" + query)
+                self.assertEqual(status, 200)
+                self.assertNotIn("historical", json.loads(body))
+
+    def test_corrupt_journal_keeps_a_link_to_the_console(self):
+        journal = self.data / "house_control.json"
+        journal.write_bytes(b"{")
+        status, mime, body = self.request("/")
+        self.assertEqual((status, mime), (503, heating_dashboard_http.HTML))
+        self.assertIn(b'href="./technique"', body)
+        self.assertEqual(self.request("/technique")[0], 200)
+        self.assertEqual(journal.read_bytes(), b"{")
+
+
+class HeatingIngressTest(_IngressFixture):
+    def test_legacy_modes_keep_their_home_page(self):
+        self.assertEqual(self.request("/"), self.request("/technique"))
+        for coordinator in (pilot.Pilot, pilot.ContinuousPilot):
+            with app.ingress_server(("127.0.0.1", 0), coordinator) as server:
+                self.assertFalse(server.heating_home)
 
     def test_ingress_links_and_local_empty_state(self):
         status, _, body = self.request("/")

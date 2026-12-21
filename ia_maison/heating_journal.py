@@ -62,6 +62,8 @@ def _rows(value):
 
 
 def _text(value):
+    if isinstance(value, str):
+        value = value.replace("\u202f", " ").replace("\u00a0", " ")
     if isinstance(value, str) and 0 < len(value) <= 220 and all(c.isprintable() for c in value):
         return value
     return None
@@ -69,7 +71,7 @@ def _text(value):
 
 def _room_name(value):
     value = _text(value)
-    if value and not re.search(r"(?:^|\s)[a-z_]+\.[a-zA-Z0-9_]+|(?:https?://)|[0-9a-fA-F]{32}", value):
+    if value and not re.search(r"\b[a-z_]+\.[a-zA-Z0-9_]+|(?:https?://)|[0-9a-fA-F]{32}", value):
         return value
     return None
 
@@ -107,10 +109,26 @@ def _measurement(raw, unit, event_time, origins=ORIGINS):
     return metric
 
 
+def decision_context(row, *, returning=False):
+    """Keep the coordinator's public explanation only, never its raw HA context."""
+    note = row.get("return_note" if returning else "decision_note")
+    return {"explanation": _room_name(note), "alternative": _room_name(row.get("alternative")),
+            "retry_after": timestamp(row.get("retry_after"))}
+
+
 def _decision(raw, at):
     raw = _dict(raw)
-    decision = {key: _text(raw.get(key)) for key in ("reason", "first_veto", "resume_condition", "alternative")}
-    decision["room"] = _room_name(raw.get("room"))
+    decision = {key: _text(raw.get(key)) for key in ("reason", "first_veto", "resume_condition")}
+    for key in ("room", "explanation", "alternative"):
+        decision[key] = _room_name(raw.get(key))
+    retry = timestamp(raw.get("retry_after"))
+    decision["retry_after"] = _iso(retry) if retry is not None and at is not None and retry > at else None
+    decision["local"] = raw.get("local") is True
+    for key in ("before_c", "target_c", "start_temp", "end_temp"):
+        if _number(raw.get(key)):
+            decision[key] = raw[key]
+    if _reason(raw.get("evaluation")):
+        decision["evaluation"] = raw["evaluation"]
     decision["attribution"] = _enum(raw.get("attribution"), {"confirmed", "not_confirmed"})
     decision["session_phase"] = _enum(raw.get("session_phase"), {"idle", "pending", "active", "returning", "attention"})
     decision.update(at=_iso(at) if at is not None else None, action=_enum(raw.get("action"), ACTIONS),
@@ -176,12 +194,17 @@ def project(journal, *, mode, as_of):
         decided_at = timestamp(raw_decision.get("at", at)) if isinstance(raw_decision, dict) else None
         if decided_at is not None and decided_at <= at:
             decision = _decision(raw_decision, decided_at)
-            item = {"at": decision["at"], "action": decision["action"], "reason": decision["reason"],
-                    "origin": _enum(event.get("origin"), ORIGINS)}
+            item = {key: decision[key] for key in ("at", "action", "reason", "session_phase", "explanation",
+                    "alternative", "retry_after", "local", "room", "before_c", "target_c", "start_temp",
+                    "end_temp", "evaluation") if key in decision}
+            item["origin"] = _enum(event.get("origin"), ORIGINS)
+            # A journal replay needs the acquisition cutoff, which can follow the decision.
+            item["captured_at"] = _iso(at)
             proof = _confirmation(event.get("confirmation"), decided_at)
-            if proof:
+            if proof and decision["action"] in ("apply", "confirmed", "restored"):
                 item["confirmation"] = proof
-            timeline.append(item)
+            if raw_decision.get("ongoing") is not True:
+                timeline.append(item)
         for key, units, result in (("weather", WEATHER, weather), ("energy", ENERGY, energy)):
             section = _dict(event.get(key))
             for name, (unit, allowed) in units.items():
@@ -282,7 +305,7 @@ def from_candidate(data):
         traced_at.add(at)
         action = _ACTION_FOR_REASON.get(reason, "restore" if row.get("phase") == "returning"
                                         else "veto" if reason in _RESUME else "observe")
-        decision = {"reason": reason, "action": action, "first_veto": reason if action == "veto" else None,
+        decision = {**decision_context(row), "reason": reason, "action": action, "first_veto": reason if action == "veto" else None,
                     "resume_condition": _RESUME.get(reason), "confidence": "unknown"}
         samples = []
         for field, key, origin in (("candidate_c", "candidate_setting", "derived"),
@@ -306,7 +329,9 @@ def from_candidate(data):
         if (at is None or at in traced_at or reason not in _ACTION_FOR_REASON
             or row.get("zone") not in ("number.zone_c_temp_day", "number.zone_c_temp_night")):
             continue
-        events.append({"at": at, "origin": "derived", "decision": {"action": _ACTION_FOR_REASON[reason], "reason": reason}})
+        context = decision_context(row, returning=reason == "repli_circuit_confirme")
+        events.append({"at": at, "origin": "derived", "decision": {
+            "action": _ACTION_FOR_REASON[reason], "reason": reason, **context}})
     result = _dict(_dict(_dict(data.get("circuit_c")).get("day")).get("validated"))
     at = timestamp(result.get("at"))
     deficits = _dict(result.get("confort_deficit_degres_heures"))

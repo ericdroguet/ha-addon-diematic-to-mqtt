@@ -131,15 +131,19 @@ def blocks_raise(room, limit):
     return room["gap"] < -limit
 
 
-def overheated(order, rooms):
+def hot_room(order, rooms):
     for eid, room in rooms.items():
         if not blocks_raise(room, .5):
             continue
         if (order.get("v21") and room.get("action")=="idle"
                 and eid in order["gaps"] and room["gap"] >= order["gaps"][eid]-.1):
             continue
-        return True
-    return False
+        return eid
+    return None
+
+
+def overheated(order, rooms):
+    return hot_room(order,rooms) is not None
 
 
 def upper_bound(config, water, current, previous):
@@ -328,6 +332,12 @@ class Trial:
                 self.water_samples.append((water["target"],water["supply"]))
         if not reduction and (headroom(water) < WATER_RESERVE or water["boiler_temp"]>=water["boiler_limit"]
                               or overheated(order, rooms)):
+            if order.get("v21"):
+                if headroom(water) < WATER_RESERVE:
+                    return "reserve_eau_insuffisante", None
+                if water["boiler_temp"]>=water["boiler_limit"]:
+                    return "limite_chaudiere_atteinte", None
+                return "surchauffe_piece", None
             return "marge_eau_ou_surchauffe", None
         observed = compared_cycles(cycles, self.started, now, self.water["outside"])
         if (now-self.started < PROBE_SECONDS

@@ -70,5 +70,7 @@ def get_journal(target, data_dir, now):
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return json_response(503, {"mode": mode, "error": "Journal indisponible ou illisible."})
     if url.path == "/chauffage":
+        if "at" in query:
+            snapshot["historical"] = True
         return 200, heating_dashboard_ui.page(snapshot), HTML
     return json_response(200, snapshot)
