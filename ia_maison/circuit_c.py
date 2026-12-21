@@ -131,6 +131,17 @@ def blocks_raise(room, limit):
     return room["gap"] < -limit
 
 
+def overheated(order, rooms):
+    for eid, room in rooms.items():
+        if not blocks_raise(room, .5):
+            continue
+        if (order.get("v21") and room.get("action")=="idle"
+                and eid in order["gaps"] and room["gap"] >= order["gaps"][eid]-.1):
+            continue
+        return True
+    return False
+
+
 def upper_bound(config, water, current, previous):
     observed = (previous or {}).get("water_step")
     allowance = PROBE_ALLOWANCE if observed is None else max(
@@ -316,7 +327,7 @@ class Trial:
                 and abs(water["target"]-water["supply"])<=FOLLOW_ERROR):
                 self.water_samples.append((water["target"],water["supply"]))
         if not reduction and (headroom(water) < WATER_RESERVE or water["boiler_temp"]>=water["boiler_limit"]
-                              or any(blocks_raise(room, .5) for room in rooms.values())):
+                              or overheated(order, rooms)):
             return "marge_eau_ou_surchauffe", None
         observed = compared_cycles(cycles, self.started, now, self.water["outside"])
         if (now-self.started < PROBE_SECONDS
@@ -343,6 +354,9 @@ class Trial:
         before_cycles, after_cycles = comparison_metrics(
             self.before_cycles, self.reference_pairs, observed, order["context"])
         energy = energy_verdict(before_cycles, after_cycles)
+        # Missing pre-command cycles cannot be recovered by waiting after dispatch.
+        if order.get("v21") and energy == "provisoire" and len(self.reference_pairs or []) < MIN_CYCLES:
+            energy = "non_concluant"
         if energy == "provisoire" and not at_deadline:
             return None, None
         if reduction and energy == "defavorable":
@@ -355,6 +369,8 @@ class Trial:
             "context": order["context"],
             "observation_at": self.started,
             "energy": energy,
+            **({"comparison_complete":True, "comparison_ended_at":now,
+                "comparison_reason":"reference_avant_insuffisante"} if energy=="non_concluant" else {}),
             "water_step": water_step,
             "supply_step": supply_step,
             "confort_deficit_degres_heures": {eid: round(gap, 3) for eid, gap in self.room_deficits.items()},

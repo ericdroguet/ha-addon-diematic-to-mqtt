@@ -19,6 +19,13 @@ ACTIONS = {
 }
 REFERENCE_WAIT = "attente_reference_confort_eau_et_cycles"
 REASONS = {
+    "marge_apres_essai_non_concluant": "Gain non établi. Avant une autre baisse, il faut 0,3 °C de marge en cuisine et au séjour.",
+    "confort_fragile": "Une pièce est sous sa cible ou se refroidit. La baisse est différée.",
+    "marge_pieces_de_vie_insuffisante": "La cuisine et le séjour ont trop peu de marge pour baisser le circuit.",
+    "surchauffe_en_demande": "Une pièce déjà chaude demande encore du chauffage. Vérifier la répartition.",
+    "marge_chaudiere_insuffisante": "La marge disponible ne permet pas une hausse du circuit.",
+    "marge_confort": "La marge de confort permet un essai de baisse de 0,5 °C.",
+    "deficit_collectif_confirme": "Plusieurs pièces demandent de la chaleur et restent sous leur cible.",
     REFERENCE_WAIT: "La régulation vérifie le confort, la température de l’eau et les cycles de chauffe avant de choisir un palier.",
     "confort_degrade": "Le confort s’est dégradé.",
     "nouveau_releve_icon_attendu": "Attendre un relevé Icon publié après l’interruption.",

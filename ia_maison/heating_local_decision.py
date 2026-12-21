@@ -127,7 +127,9 @@ def enrich(event, report, data, *, enabled, adaptive_enabled):
             return event
         if _is_candidate(proposal):
             candidate = proposal.get("want")
-        if blocker or reason not in POSITIVE:
+        if not blocker and reason in ("confort_fragile","marge_pieces_de_vie_insuffisante","marge_apres_essai_non_concluant"):
+            action = "hold"
+        elif blocker or reason not in POSITIVE:
             action, first_veto = "veto", reason
         elif _is_candidate(proposal):
             action = "propose"

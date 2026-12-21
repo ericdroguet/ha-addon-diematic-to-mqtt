@@ -10,6 +10,6 @@ COPY house_control.py test_house_control.py active_control.py test_active_contro
 COPY wilo_flow_proof.py wilo_observation.py test_wilo_observation.py /app/
 COPY circuit_shadow.py shadow_*.py test_shadow_*.py /app/
 COPY observer_only.py observer_only.html test_observer_only*.py /app/
-COPY pilot.py test_pilot.py /app/
+COPY pilot.py test_pilot.py policy_v21.py test_policy_v21.py /app/
 RUN python -m py_compile *.py && python -m unittest -v
 CMD ["python3","-u","/app/pilot.py"]

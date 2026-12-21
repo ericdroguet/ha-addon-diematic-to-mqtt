@@ -28,6 +28,7 @@ from thermal import signature
 from supervised_transport import SupervisedTransport, _safe_opener
 import circuit_c
 from circuit_report_coverage import ReportCoverage
+import policy_v21
 import boost_learning
 import boost_observer
 from wilo_flow_proof import FLOW, FLOW_PROOF, FlowProofTracker, read_proof
@@ -366,12 +367,12 @@ def plumbing(rows,now, *, concurrent=False):
             return None,"depart_c_ne_suit_pas_sa_consigne"
     return {"supply":supply,"outside":outside,"stamp":ts},"ok"
 
-def home_blocker(rows):
+def home_blocker(rows, sleeping=False):
     # These are policy selectors in the current HA snapshot. Their values can
     # remain unchanged for days; telemetry uses separate deadlines.
     if state(rows,HOUSE_MODE) != "schedule":
         return "mode_maison_hors_programme" if state(rows,HOUSE_MODE) not in (None,"unknown","unavailable") else "mode_maison_indisponible"
-    if state(rows,HOUSE_STATE) != "at_home":
+    if state(rows,HOUSE_STATE) not in (("at_home","asleep") if sleeping else ("at_home",)):
         return "maison_hors_presence" if state(rows,HOUSE_STATE) not in (None,"unknown","unavailable") else "presence_maison_indisponible"
     return None
 
@@ -585,7 +586,7 @@ class Decision:
         return {**policy, "minutes":minutes}
 
     def run(self, rows, clean, now, learning=None, cooldown=None, *, record=True, quarantined=(), legacy_c=True,
-            inhibited_boost_rooms=(), recommend_boost=None, room_gains=None, salon_icon_ambient=None, concurrent=False):
+            inhibited_boost_rooms=(), recommend_boost=None, room_gains=None, salon_icon_ambient=None, concurrent=False, adaptive=False):
         zones, skipped = zone_data(rows, now, valeric_danfoss=self.valeric_danfoss)
         probe = salon_probe(rows, now, self.probe, self.probe_history if record else self.probe_history.copy())
         salon = zones.get(SALON)
@@ -612,7 +613,7 @@ class Decision:
         report["room_gains"] = {zone:room_gains(zone, clean, now, rows) for zone in controlled_rooms(self.valeric_danfoss)} if room_gains else {}
         for z in zones.values():
             z["gap"]=round(z["target"]-z["t"],2)
-        blocker = home_blocker(rows)
+        blocker = home_blocker(rows, adaptive)
         if blocker or p is None:
             if blocker:
                 report["reason"] = blocker
@@ -626,7 +627,7 @@ class Decision:
             z["slope_30m"]=round(v,2) if v is not None else None
         if record and (not self.history or now>self.history[-1][0]):
             self.history.append((now,{e:(z["t"],z["target"]) for e,z in zones.items()}))
-        cold=[(e,z) for e,z in zones.items() if z["gap"]>=.45]
+        cold=[(e,z) for e,z in zones.items() if z["gap"]>=(.3 if adaptive else .45)]
         room_decisions.update(dict.fromkeys(zones, "ecart_sous_le_seuil"))
         deficit = []
         for e,z in cold:
@@ -638,7 +639,7 @@ class Decision:
                 elif (salon_icon_ambient.get("ambient_source_status") != "confirmee"
                       or salon_icon_ambient.get("ambient_goal_c") != z["target"]
                       or salon_icon_ambient.get("ambient_temperature_c") != z["t"]
-                      or not salon_icon_ambient.get("icon_deficit_confirmed")):
+                      or (not adaptive and not salon_icon_ambient.get("icon_deficit_confirmed"))):
                     probe_blocker = "deficit_salon_icon_non_confirme"
             if probe_blocker:
                 room_decisions[e] = probe_blocker
@@ -646,9 +647,9 @@ class Decision:
                 room_decisions[e] = "pas_de_demande_du_thermostat"
             elif z["end"] <= now+5*60:
                 room_decisions[e] = "fin_du_programme_proche"
-            elif slope is None and z["gap"] < .9:
+            elif not adaptive and slope is None and z["gap"] < .9:
                 room_decisions[e] = "tendance_non_etablie_et_ecart_insuffisant"
-            elif slope is not None and z["gap"]-max(0,slope) < .35:
+            elif slope is not None and z["gap"]-max(0,slope) < (.25 if adaptive else .35):
                 room_decisions[e] = "remontee_de_temperature_suffisante"
             else:
                 deficit.append((e,z))
@@ -658,10 +659,12 @@ class Decision:
             if quarantined and (zone in quarantined or zone not in DANFOSS):
                 deferred[zone] = "actionneur_en_quarantaine" if zone in quarantined else "interaction_avec_incident_danfoss"
                 return False
-            if now - float((cooldown or {}).get(zone, float("-inf"))) < COOLDOWN_MINUTES * 60:
+            if now - float((cooldown or {}).get(zone, float("-inf"))) < (policy_v21.delay(zones[zone]) if adaptive else COOLDOWN_MINUTES) * 60:
                 deferred[zone] = "delai_entre_commandes"
                 return False
             last = (learning or {}).get(trial_key(zone, target), {})
+            if adaptive and last.get("last_inconclusive"):
+                report.setdefault("previous_inconclusive",{})[zone]=last["last_inconclusive"]["at"]
             context = boost_context(rows, zone, probe, now, icon=salon_icon_ambient is not None)
             if any(comparable_failure(failure, p, goal, wx, now, context)
                    for failure in last.get("failures", [last])):
@@ -674,7 +677,7 @@ class Decision:
             report.update(duty="Wilo",reason="circulation_hydraulique_quasi_nulle")
             room_decisions.update(dict.fromkeys((e for e,_ in cold), report["reason"]))
             return report
-        local_trial=bool(deficit and p["supply"]>=43 and (len(cold)<=2 or not low_flow))
+        local_trial=bool(deficit and (adaptive or p["supply"]>=43) and (len(cold)<=2 or not low_flow))
         eligible = [(e,z) for e,z in deficit
                     if available(e,min(24,round(z["target"]+.5,1)),z["target"])]
         room_decisions.update(deferred)
@@ -703,7 +706,7 @@ class Decision:
             if not candidates:
                 report["reason"] = "boosts_locaux_suspendus"
                 return report
-            e,z=max(candidates,key=lambda q:(q[1]["gap"],q[0]))
+            e,z=max(candidates,key=lambda q:(q[1]["gap"]+(.15 if adaptive and q[0] in policy_v21.PRIORITY else 0),q[0]))
             room_decisions[e] = "correction_locale_proposee"
             target=min(24,round(z["target"]+.5,1))
             policy = policies[e]
@@ -712,6 +715,8 @@ class Decision:
                                  "refs":z["refs"],"end":min(z["end"]-60,now+policy["minutes"]*60),
                                  "goal":z["target"],"start_temp":z["t"], "boost_policy":policy,
                                  "comfort_context":boost_context(rows,e,probe,now,icon=salon_icon_ambient is not None)})
+            if adaptive:
+                report["order"]["sleep_slot"] = state(rows,HOUSE_STATE)=="asleep"
             return report
         if len(cold)>=3 and low_flow:
             report.update(duty="Wilo",reason="debit_faible_pour_plusieurs_zones_passerelle_lecture_seule")
@@ -956,8 +961,7 @@ def confirmation_blocker(rows, order, receipt, target, sent_at, now):
         selectors=(DANFOSS[eid],HOUSE_MODE,HOUSE_STATE)
         policy_ok = same_policy(rows,order,now)
         if target == order["before"] and state(rows,HOUSE_STATE) == "asleep":
-            # The return write has its own receipt. A sleeping house may confirm
-            # this write, never the start of a new boost.
+            # A return can also straddle the transition to sleep.
             policy_ok = danfoss_schedule(rows,eid,now) == (original_slot,order["before"])
         if (a(rows[eid]).get("restored") or not policy_ok or original_slot!=window(schedule,now)
             or any((updated:=stamp(rows.get(key,{}).get("last_updated"))) is None or updated>sent_at
@@ -1184,7 +1188,7 @@ def isolated_manual_report(rows, eid, before, sent_at, now):
 
 
 def same_policy(rows,p,now):
-    if home_blocker(rows):return False
+    if home_blocker(rows,p.get("sleep_slot") is True):return False
     e=p["eid"]
     if e==DAY:
         # AUTO and exact ownership still permit restoring our own day setpoint
@@ -1311,6 +1315,10 @@ def validated_record(s):
         or not circuit_c.setting(rec.get("value")) or not circuit_c.setting(rec.get("fallback"))
         or rec.get("owner") is not None and not valid_circuit_gate(rec["owner"])
         or rec.get("gate") is not None and not valid_circuit_gate(rec["gate"])
+        or not isinstance(rec.get("attempts", []),list)
+        or any(not isinstance(item,dict) or not circuit_c.setting(item.get("setting"))
+               or not isinstance(item.get("context"),dict) or not isinstance(item.get("outcome"),str)
+               for item in rec.get("attempts",[]))
         or not isinstance(rec.get("failures", []),list)
         or any(not isinstance(failure,dict) or not circuit_c.setting(failure.get("value"))
                or not isinstance(failure.get("context"),dict) for failure in rec.get("failures", []))
@@ -1499,6 +1507,12 @@ def fuel_state(rows, now):
     return value if value is not None and 0<=value<=1e9 else None
 
 class Coordinator:
+    policy_v21 = False
+
+    @property
+    def adaptive_policy(self):
+        return self.policy_v21 and self.concurrent_heating
+
     """Persist before I/O and never replay a pending write."""
     single_icon_report = False
 
@@ -1849,7 +1863,7 @@ class Coordinator:
                                 "Wilo":"mesure_et_orientation_pas_de_service_volatil","ECS":"lecture"}}
     def boost_frame(self, rows, report, zone, now):
         """One coherent reading, including the native goal while a boost is applied."""
-        if home_blocker(rows) or zone not in controlled_rooms(self.valeric_danfoss):
+        if home_blocker(rows,self.adaptive_policy) or zone not in controlled_rooms(self.valeric_danfoss):
             return None
         order = self.data.get("order") or {}
         phase = self.data["phase"]
@@ -2063,7 +2077,11 @@ class Coordinator:
 
     def learn(self, p, outcome):
         learning=dict(self.data.get("learning",{}))
-        if outcome and outcome["result"]!="effet_non_mesurable":
+        if self.adaptive_policy and outcome and outcome["result"]=="effet_non_mesurable":
+            key=trial_key(p["zone"],p["want"])
+            prior=learning.get(key,{})
+            learning[key]={**(prior or outcome),"last_inconclusive":dict(outcome,comfort_context=p.get("comfort_context"))}
+        elif outcome and outcome["result"]!="effet_non_mesurable":
             key=trial_key(p["zone"],p["want"])
             previous = learning.get(key,{})
             failures = list(previous.get("failures", [previous] if previous.get("result")=="defavorable" else []))
@@ -2107,7 +2125,7 @@ class Coordinator:
         report = self.decision.run(rows,clean,now,self.data.get("learning"),self.data.get("cooldown"),
                                    record=record,quarantined=self.unresolved_incidents(),
                                    inhibited_boost_rooms=self.inhibited_boost_rooms,recommend_boost=recommend_boost,
-                                   room_gains=self.room_gains, concurrent=self.concurrent_heating,
+                                   room_gains=self.room_gains, concurrent=self.concurrent_heating, adaptive=self.adaptive_policy,
                                    salon_icon_ambient=self.circuit_ambient if self.salon_icon_mode else None,
                                    legacy_c=(not self.supervised_trial_locked and self.adaptive_c is None
                                              and self.circuit_c_ambient_sources == {}
@@ -2127,7 +2145,7 @@ class Coordinator:
             local_held = report["reason"] == "boosts_locaux_suspendus"
             self.plan_circuit(rows,report,now,record)
             order = report.get("order") or {}
-            if local_held and order.get("eid") in CIRCUIT_SETTINGS and not order.get("energy_return"):
+            if local_held and not self.adaptive_policy and order.get("eid") in CIRCUIT_SETTINGS and not order.get("energy_return"):
                 # A deferred local boost cannot free a shared actuator for a
                 # new trial. Relinquishing an attributed setting keeps priority.
                 report.update(order=None, duty="aucune", reason="boosts_locaux_suspendus")
@@ -2359,6 +2377,19 @@ class Coordinator:
         self.reference_break = True
         status.update(reference_paused=True, last_valid_at=history[-1][0])
 
+    def optional_stale(self, rows, missing, now):
+        result = []
+        for e in policy_v21.SECONDARY.intersection(missing):
+            row = rows.get(e) or {}
+            attrs = a(row)
+            reported = stamp(row.get("last_reported") or row.get("last_updated"))
+            goal = n(attrs.get("at_home_setpoint" if window(attrs.get("schedule"),now) is not None else "away_setpoint"))
+            if (reported is not None and now-reported>ROOM_REPORT_AGE and goal is not None
+                and state(rows,DANFOSS[e])=="schedule" and setpoint(row,e)==goal
+                and state(rows,e)=="auto" and attrs.get("room_state")=="Normal" and not attrs.get("restored")):
+                result.append(e)
+        return sorted(result)
+
     def plan_circuit(self, rows, report, now, record, *, return_only=False):
         config = self.adaptive_c
         water, reason = circuit_observation(rows,report,config,now,concurrent=self.concurrent_heating)
@@ -2394,6 +2425,9 @@ class Coordinator:
             if record:
                 self.pause_reference(now,status)
             return
+        if self.adaptive_policy and missing:
+            status["optional_stale"] = self.optional_stale(rows,missing,now)
+            missing = [e for e in missing if e not in status["optional_stale"]]
         if self.concurrent_heating and missing:
             status.update(reason="couverture_des_pieces_incomplete",rooms_missing=missing)
             if record:
@@ -2505,13 +2539,15 @@ class Coordinator:
             elapsed = max(0,end-start-unknown)
             status.update(reference_valid_s=round(elapsed),reference_unknown_s=round(unknown),
                           reference_cycles=len(reference_cycles))
-        if elapsed<45*60 or (len(reference_cycles)<circuit_c.MIN_CYCLES and elapsed<circuit_c.MAX_TRIAL_SECONDS):
+        if not self.adaptive_policy and (elapsed<45*60 or (len(reference_cycles)<circuit_c.MIN_CYCLES and elapsed<circuit_c.MAX_TRIAL_SECONDS)):
             status["reason"] = "attente_reference_confort_eau_et_cycles"
             return
         earlier = next((sample[3] for sample in reversed(history) if start <= sample[0] <= now-15*60),{})
         water_samples = {stamp:(target,supply) for when,_,outside,_,stamp,target,supply in history
                          if when>=start and stamp>=start and abs(outside-water["outside"])<=.5}.values()
-        if len(water_samples)<3:
+        if self.adaptive_policy and not water_samples:
+            water_samples = [(water["target"],water["supply"])]
+        if len(water_samples)<3 and not self.adaptive_policy:
             status["reason"] = "reference_eau_non_comparable"
             return
         if not validated and attributed_trial and comfortable and all(
@@ -2525,59 +2561,75 @@ class Coordinator:
                  and v["gap"]>=.45 and .45<=earlier[room]["gap"]<=v["gap"]+.10
                  and v["gap"]-earlier[room]["gap"]<.35]
         goal = None
-        if current != fallback and any(gap > .30 for gap in gaps.values()):
-            status["reason"] = "palier_a_reevaluer_deficit_ou_distribution"
-        forecast = n(report["weather"].get("outside_30m"))
-        recent=[sample[3] for sample in history if start<=sample[0] and 0<=now-sample[0]<=15*60]
-        stable_lowering = circuit_c.stable_at_target(rooms,recent,now)
-        if len(votes)>=3 and not any(circuit_c.blocks_raise(r, .35) for r in rooms.values()):
-            if report["order"] is not None:
-                status["reason"] = "correction_locale_prioritaire_eau_disponible"
-                return
-            failed_local = sum(report["room_decisions"].get(room)=="essai_precedent_defavorable" for room in votes)
-            if water["supply"] >= 43 and failed_local < 3:
-                status["reason"] = "depart_chaud_verifier_delivrance_locale"
-                return
-            if (not validated and attributed_trial and current > fallback
-                and all(abs(target-supply)<=circuit_c.FOLLOW_ERROR for target,supply in water_samples)):
-                # The prior physical step sizes only bound one further probe. Its
-                # comfort and energy findings do not carry into this context.
-                upper = min(current+.5,circuit_c.upper_bound(config,water,current,attributed_trial))
-                status["upper"] = upper
-            if current+.5<=upper:
-                goal = current+.5
+        if self.adaptive_policy:
+            delta, votes, why = policy_v21.choose(rooms, report["zones"], report["order"])
+            prior = next((x for x in reversed(saved.get("attempts",[]))
+                          if x["setting"]==current+delta and circuit_c.comparable(x["context"],context)),None)
+            status.update(reason=why, proposed_delta=delta, votes=votes,
+                          previous_outcome=prior["outcome"] if prior else None)
+            if delta and not config.minimum <= current+delta <= upper:
+                status["reason"] = "limite_basse_du_circuit" if delta<0 else "marge_chaudiere_insuffisante"
+            elif delta<0 and validated and validated.get("energy")=="non_concluant" and any(
+                    gaps[e]>-.3 for e in policy_v21.PRIORITY):
+                status["reason"] = "marge_apres_essai_non_concluant"
+            elif delta<0 and (validated or {}).get("energy") in ("defavorable","provisoire"):
+                status["reason"] = "comparaison_energetique_en_attente_ou_defavorable"
+            elif delta:
+                goal = current+delta
         else:
-            # Preserve the admission order and expose the first unmet condition.
-            if missing:
-                veto = "couverture_des_pieces_incomplete"
-            elif self.circuit_ambient and gaps[SALON] > 0:
-                veto = "deficit_source_ambiante_interdit_la_baisse"
-            elif current-.5 < config.minimum:
-                veto = "limite_basse_du_circuit"
-            elif new_reference and (len(reference_cycles) < circuit_c.MIN_CYCLES
-                                    or circuit_c.metrics(reference_cycles)["fioul_estime_l_h"] is None):
-                veto = "reference_energetique_insuffisante"
-            elif validated and validated.get("energy") in ("provisoire","defavorable"):
-                veto = "comparaison_energetique_en_attente_ou_defavorable"
-            elif (current != fallback and validated is None
-                  and (saved.get("validated") or {}).get("energy") == "provisoire"
-                  and circuit_c.comparable(saved["validated"].get("context"),context)):
-                veto = "comparaison_energetique_en_attente"
-            elif not circuit_c.independent_room_reports(rooms,recent,now):
-                veto = "rapports_independants_des_pieces_insuffisants"
-            elif not (all(gap<=-.2 and room in earlier and earlier[room]["reported"] < rooms[room]["reported"]
-                          and earlier[room]["gap"]-gap>=-.20 for room,gap in gaps.items())
-                      or stable_lowering and (current == fallback or validated is not None)):
-                veto = ("autre_piece_sous_la_cible" if any(gap>0 for gap in gaps.values())
-                        else "stabilite_ou_marge_collective_non_etablie")
-            elif not ((forecast is not None and forecast>=water["outside"]-.5)
-                      or water["regime"]=="night" and abs(water["outside"]-history[0][2])<=.5):
-                veto = "perspective_exterieure_incompatible"
+            if current != fallback and any(gap > .30 for gap in gaps.values()):
+                status["reason"] = "palier_a_reevaluer_deficit_ou_distribution"
+            forecast = n(report["weather"].get("outside_30m"))
+            recent=[sample[3] for sample in history if start<=sample[0] and 0<=now-sample[0]<=15*60]
+            stable_lowering = circuit_c.stable_at_target(rooms,recent,now)
+            if len(votes)>=3 and not any(circuit_c.blocks_raise(r, .35) for r in rooms.values()):
+                if report["order"] is not None:
+                    status["reason"] = "correction_locale_prioritaire_eau_disponible"
+                    return
+                failed_local = sum(report["room_decisions"].get(room)=="essai_precedent_defavorable" for room in votes)
+                if water["supply"] >= 43 and failed_local < 3:
+                    status["reason"] = "depart_chaud_verifier_delivrance_locale"
+                    return
+                if (not validated and attributed_trial and current > fallback
+                    and all(abs(target-supply)<=circuit_c.FOLLOW_ERROR for target,supply in water_samples)):
+                    # The prior physical step sizes only bound one further probe. Its
+                    # comfort and energy findings do not carry into this context.
+                    upper = min(current+.5,circuit_c.upper_bound(config,water,current,attributed_trial))
+                    status["upper"] = upper
+                if current+.5<=upper:
+                    goal = current+.5
             else:
-                veto = None
-                goal = current-.5
-            if self.circuit_ambient and veto and status["reason"]=="ok":
-                status["reason"] = veto
+                # Preserve the admission order and expose the first unmet condition.
+                if missing:
+                    veto = "couverture_des_pieces_incomplete"
+                elif self.circuit_ambient and gaps[SALON] > 0:
+                    veto = "deficit_source_ambiante_interdit_la_baisse"
+                elif current-.5 < config.minimum:
+                    veto = "limite_basse_du_circuit"
+                elif new_reference and (len(reference_cycles) < circuit_c.MIN_CYCLES
+                                        or circuit_c.metrics(reference_cycles)["fioul_estime_l_h"] is None):
+                    veto = "reference_energetique_insuffisante"
+                elif validated and validated.get("energy") in ("provisoire","defavorable"):
+                    veto = "comparaison_energetique_en_attente_ou_defavorable"
+                elif (current != fallback and validated is None
+                      and (saved.get("validated") or {}).get("energy") == "provisoire"
+                      and circuit_c.comparable(saved["validated"].get("context"),context)):
+                    veto = "comparaison_energetique_en_attente"
+                elif not circuit_c.independent_room_reports(rooms,recent,now):
+                    veto = "rapports_independants_des_pieces_insuffisants"
+                elif not (all(gap<=-.2 and room in earlier and earlier[room]["reported"] < rooms[room]["reported"]
+                              and earlier[room]["gap"]-gap>=-.20 for room,gap in gaps.items())
+                          or stable_lowering and (current == fallback or validated is not None)):
+                    veto = ("autre_piece_sous_la_cible" if any(gap>0 for gap in gaps.values())
+                            else "stabilite_ou_marge_collective_non_etablie")
+                elif not ((forecast is not None and forecast>=water["outside"]-.5)
+                          or water["regime"]=="night" and abs(water["outside"]-history[0][2])<=.5):
+                    veto = "perspective_exterieure_incompatible"
+                else:
+                    veto = None
+                    goal = current-.5
+                if self.circuit_ambient and veto and status["reason"]=="ok":
+                    status["reason"] = veto
         if goal is None or goal<current and report["order"] is not None:
             if status["reason"] == "ok":
                 status["reason"] = ("correction_locale_prioritaire" if self.circuit_ambient and report["order"]
@@ -2596,6 +2648,7 @@ class Coordinator:
                              "gate":water["bridge"]["gate"],"context":context,
                              "fallback":fallback,"goals":goals,"gaps":gaps,"votes":votes,"goal":None,
                              "stable_at_target":low_margin,
+                             **({"v21":True,"optional_stale":status.get("optional_stale",[])} if self.adaptive_policy else {}),
                              **({"guard_schedule":config.schedule} if self.circuit_ambient else {}),
                              "reference_start":start,"water_before":median(target for target,_ in water_samples),
                              "supply_before":median(supply for _,supply in water_samples),
@@ -2826,7 +2879,9 @@ class Coordinator:
         proof_at, proof = modbus_proof(rows,now)
         config = self.adaptive_c
         water = circuit_observation(rows,self.last,config,now,concurrent=self.concurrent_heating)[0] if config else None
-        rooms, _ = self.rooms_for_circuit(rows,now,self.last["salon_probe"])
+        rooms, missing = self.rooms_for_circuit(rows,now,self.last["salon_probe"])
+        if order.get("optional_stale") and self.optional_stale(rows,missing,now)!=order["optional_stale"]:
+            water = None
         actual = n((proof or {}).get("zone_c_"+regime))
         owner = ((proof or {}).get("zone_c_owners") or {}).get(regime)
         target = order["before"] if phase=="returning" else order["want"]
@@ -2888,6 +2943,8 @@ class Coordinator:
             latest_report = {**self.last,"hydraulic":wilo_data(latest,now)}
             latest_water, check = circuit_observation(latest,latest_report,config,now,concurrent=self.concurrent_heating)
             latest_rooms, missing = self.rooms_for_circuit(latest,now,self.last["salon_probe"])
+            if order.get("v21") and self.optional_stale(latest,missing,now)==order.get("optional_stale"):
+                missing = [e for e in missing if e not in order["optional_stale"]]
             if (latest_water is None or latest_water["owner"]!=command or latest_water["current"]!=target
                 or latest_water["bridge"].get("gate")!=order["gate"] or latest_water["bridge"].get("state")!="ready"
                 or self.wilo_recovery_pending or self.flow_ready is None or missing
@@ -2895,7 +2952,7 @@ class Coordinator:
                     {key:r["target"] for key,r in latest_rooms.items()},config,rooms=latest_rooms))
                 or order["want"]<order["before"] and any(
                     r["gap"]>(0 if order.get("stable_at_target") else .30) for r in latest_rooms.values())
-                or order["want"]>order["before"] and any(circuit_c.blocks_raise(r, .5) for r in latest_rooms.values())):
+                or order["want"]>order["before"] and circuit_c.overheated(order,latest_rooms)):
                 reason = "conservation_circuit_non_confirmee_a_la_relecture"
                 self.last["adaptive_circuit"]["recheck"] = {**ambient, "reason":reason if check=="ok" else check}
                 result = None
@@ -2989,6 +3046,9 @@ class Coordinator:
         reason = guard.get("return_reason")
         if not reason:
             rooms, missing = self.rooms_for_circuit(rows,now,self.last.get("salon_probe",{}))
+            if guard.get("optional_stale"):
+                missing = [e for e in missing if e not in guard["optional_stale"]
+                           or e not in self.optional_stale(rows,missing,now)]
             goals = context.get("goals") or {}
             _, proof = modbus_proof(rows,now)
             if (ambient.get("ambient_source_status")!="confirmee"
@@ -3061,6 +3121,10 @@ class Coordinator:
                            "failures":failures,
                            "retry_after":now if result else now+RETRY_AFTER_POOR_S,
                            "retry_context":order.get("context") if failure else None}
+        if order.get("v21") and order.get("context"):
+            entry = dict(at=now, setting=order["want"], context=order.get("context"),
+                         outcome=failure or (result or {}).get("energy") or "non_concluant")
+            records[regime]["attempts"] = (previous.get("attempts",[])+[entry])[-24:]
         prior = self.owned_comfort_record(previous,order["before"],order.get("owner"),
                                           order["gate"],order["fallback"])
         if (result and order["want"]<order["before"]
@@ -3068,6 +3132,8 @@ class Coordinator:
             records[regime]["retained_comfort"] = {"owner":owner,"gate":order["gate"],
                                                   "previous":order["before"],"topic":order["topic"],
                                                   "schedule":order["guard_schedule"],"stable":order.get("stable_at_target") is True}
+            if order.get("optional_stale"):
+                records[regime]["retained_comfort"]["optional_stale"] = order["optional_stale"]
             if prior:
                 records[regime]["retained_comfort"]["prior"] = prior
         elif reason=="repli_circuit_confirme" and value==order["before"]:
@@ -3257,7 +3323,7 @@ class Coordinator:
         if not same_slot:
             self.blocked("attente_consigne_du_nouveau_creneau")
             return
-        sleeping = state(rows,HOUSE_STATE)=="asleep"
+        sleeping = state(rows,HOUSE_STATE)=="asleep" and not order.get("sleep_slot")
         policy = (DANFOSS[eid],HOUSE_MODE) if sleeping else (DANFOSS[eid],HOUSE_MODE,HOUSE_STATE)
         if any(state_version(rows[e])[2] is None or state_version(rows[e])[2]>data["sent_at"]
                for e in policy):

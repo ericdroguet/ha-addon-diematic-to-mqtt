@@ -116,3 +116,68 @@ repli confirme 23 °C après perte de confort. Ces résultats ne démontrent
 aucune économie réelle. Installer après accord, sauvegarde et vérification
 du repos du pilote. Garder les options. Pour revenir en arrière, attendre
 la restitution des ordres et restaurer la sauvegarde pilot.5 au repos.
+
+## V2.1 candidate · 0.2.5.0-pilot.1
+
+Base de développement `ia-v2-pilot-1` au commit `4bfe7032`.
+Le mode continu utilise AdaptivePilot dans pilot.py. Le pilote supervisé
+garde ses règles. Le tableau Observation est une application distincte.
+
+### Décision
+
+Dans house_control.py et policy_v21.py, une mesure récente et cohérente par
+pièce requise suffit pour envisager un palier. On conserve les intervalles
+inconnus, le contrôle de l'Icon après anomalie et la relecture finale.
+Un relevé ancien de la buanderie, de la chambre invités ou de la chambre
+Monique peut être écarté si son dernier état était automatique et reste
+conforme au programme. Les dérogations demeurent prioritaires. La couverture
+de référence doit rester comparable pendant l'essai.
+
+* Une demande locale avec au moins 0,3 °C de déficit peut justifier une
+  correction Danfoss de +0,5 °C pendant au plus 20 minutes, y compris
+  pendant le sommeil si le programme de confort de la pièce est actif.
+  La remontée spontanée réduit le besoin. La temporisation entre corrections
+  varie de 15 à 35 minutes selon la pente et le déficit. La cuisine et le
+  séjour ont une priorité de 0,15 °C en cas de concurrence.
+* Deux demandes avec déficit de 0,3 °C ou plus, dont une hors des trois
+  pièces secondaires, peuvent justifier +0,5 °C sur C si le déficit estimé
+  reste d'au moins 0,25 °C. Un excédent dans une pièce au repos ne suffit
+  plus à empêcher cette hausse. Une surchauffe qui s'aggrave reste surveillée.
+* Pour envisager −0,5 °C, la cuisine et le séjour doivent ensemble avoir
+  au moins 0,3 °C de marge et chacun atteindre la cible, tendance comprise.
+  Un déficit de 0,2 °C ou une baisse menaçant le confort diffère l'essai.
+  Après un résultat énergétique non concluant comparable, la baisse suivante
+  demande 0,3 °C dans chacune des deux pièces.
+
+Ces valeurs sont des hypothèses à valider sur site. Le seuil de départ
+à 43 °C, les 45 minutes et les trois cycles préalables disparaissent de
+cet arbitrage. Le programme, l'absence, le régime jour natif, les limites
+19–24 °C, la disponibilité hydraulique, la priorité constructeur et la
+propriété des ordres continuent de s'appliquer. Aucune commande ECS ou Wilo.
+Une proposition est distincte d'un envoi et de sa confirmation.
+
+### Vérification et repli
+
+circuit_c.py évalue le confort pendant l'essai. Le repli peut être immédiat.
+La conservation exige encore 90 minutes et des mesures renouvelées après
+l'ordre. Si la référence énergétique initiale est trop courte, le résultat
+énergétique reste non concluant. La régulation conserve les 24 derniers
+résultats C par régime et distingue un effet Danfoss non mesurable d'un échec.
+heating_local_decision.py et heating_dashboard_ui.py distinguent maintien
+et veto. Le Dockerfile inclut la politique et test_policy_v21.py.
+
+Lancer `python -m py_compile *.py` puis `python -m unittest -v` avec
+les dépendances de requirements.txt. Les scénarios synthétiques couvrent
+baisse, confirmation, repli, hausse, confort, fraîcheur, sommeil, absence,
+dérogation, débit et mémoire. Le rejeu partiel de relevés historiques
+ne prouve ni l'exécution des ordres ni un gain de combustible.
+
+Après validation et accord de mise en service, attendre le repos des
+actionneurs, vérifier l'absence de restitution en attente, sauvegarder
+l'application, les options et les données, puis installer sur la branche
+de distribution validée. Conserver les options du mode continu
+(`enabled` et `adaptive_19_24` actifs, `trial` inactif). Vérifier la
+version, les lectures et la première restitution. Pour revenir en arrière,
+attendre le retour confirmé des commandes puis restaurer la sauvegarde
+cohérente du pilote précédent. En cas de propriété incertaine, réconcilier
+les valeurs réelles avant toute reprise.

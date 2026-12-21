@@ -148,6 +148,10 @@ class ContinuousPilot(Pilot):
         return report
 
 
+class AdaptivePilot(ContinuousPilot):
+    policy_v21 = True
+
+
 def settings(opts, root):
     enabled = opts.get("enabled") is True
     schedule = opts.get("circuit_c_schedule","")
@@ -174,5 +178,5 @@ if __name__=="__main__":
     opts=json.loads(Path("/data/options.json").read_text())
     continuous=opts.get("adaptive_19_24") is True
     app.main(settings=settings(opts,app.DATA),
-             coordinator=ContinuousPilot if continuous else Pilot,
+             coordinator=AdaptivePilot if continuous else Pilot,
              transport=ContinuousTransport if continuous else Transport)
