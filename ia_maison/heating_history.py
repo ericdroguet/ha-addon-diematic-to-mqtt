@@ -17,15 +17,15 @@ def _signature(event):
     decision = event.get("decision") or {}
     key = tuple(decision.get(field) for field in ("action", "reason", "first_veto", "room", "session_phase",
                                                 "before_c", "target_c", "evaluation", "retry_after"))
-    if decision.get("reason") == "confirmation_tendance_c":
-        # A stale five-minute sample would overstate the remaining observed time.
+    if decision.get("reason") in ("confirmation_tendance_c", "couverture_des_pieces_incomplete", "incident_danfoss_en_cours"):
+        # A stale five-minute sample could overstate the time left or identify the wrong room.
         key += (decision.get("explanation"),)
     trial = event.get("supervised_trial") or {}
     trial_state = [trial.get(k) for k in ("enabled_mode","state","bridge","guard_capable","guard_state","guard_source",
                                           "bridge_ready","arm_expires_at","deadline","return_reason","returned_at",
                                           "operator_stop","stop_at","return_source","stop_durable")]
     return json.dumps([*key, (decision.get("candidate_setting") or {}).get("value"),
-                       event.get("confirmation"), trial_state], sort_keys=True, allow_nan=False)
+                       event.get("confirmation"), trial_state, event.get("open_returns")], sort_keys=True, allow_nan=False)
 
 
 def record(path, event):

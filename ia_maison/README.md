@@ -1,5 +1,90 @@
 # IA Maison V2 — Régulation
 
+## V2.3 candidate · 0.2.7.0-pilot.1
+
+Base de distribution V2.2.1, branche `ia-v2-pilot-1`, commit
+`129f78536743222818b88825381bdf41ce12bc74`. Le pilote continu reste
+l’unique auteur des ordres. Aucun changement de programme, de plage
+configurée, de bus, de circulateur ou de consigne ECS. Les notes des
+versions antérieures ci-dessous décrivent leur fonctionnement à la sortie.
+
+### Ce qui change
+
+- **Danfoss.** Une bascule automatique cohérente de `Heating/heating`
+  à `Deadband/idle`, ou l’inverse, pouvait être confondue avec une
+  intervention. Le contrôle accepte désormais cette télémétrie lorsque
+  la consigne et les autres attributs restent inchangés, avec les preuves
+  de commande et d’historique habituelles. Un changement utilisateur
+  garde la priorité. Un ancien ordre incertain ne part jamais une seconde fois.
+- **Correction dans une pièce.** Pour évaluer le confort, le circuit C
+  conserve la cible du programme pendant une hausse temporaire attribuée.
+  La demande créée par la hausse ne donne pas une voix de plus au collectif.
+  Si seul le retour d’une hausse de 0,5 °C dans une chambre secondaire
+  ou la buanderie reste litigieux après une transition du thermostat,
+  les autres pièces peuvent encore agir sous conditions. Il faut notamment
+  une hausse confirmée, le même créneau, une mesure récente et cohérente
+  et un confort au moins égal à la cible initiale. La pièce reste signalée,
+  sans nouvel ordre local. Une perte de preuve rétablit le veto.
+- **Circuit C.** Le calcul s’inspire du programme 0.4.13. Il tient compte
+  des trois principaux écarts, du nombre de demandes et de la durée des
+  déficits par pièce. L’indice guide des pas de 0,5 °C. La voie ordinaire
+  utilise cinq minutes de filtre puis dix minutes de confirmation.
+  Deux déficits persistants d’au moins 0,3 °C hors pièces secondaires,
+  dont la cuisine ou le séjour, peuvent justifier une hausse même si
+  l’indice est bas. Les demandes doivent persister avec des publications
+  renouvelées et sans reprise de température. Les protections contre la
+  surchauffe, le repli et les cas urgents restent distincts.
+- **Horaires et météo.** Jusqu’à deux heures avant le confort ou 45 minutes
+  avant la réduction, le programme peut infléchir l’indice. Un confort
+  proche peut différer une baisse. La tendance météo sur une à six heures
+  vient du cache existant. Son effet est borné à ±1,5 sur l’indice et
+  devient nul si les prévisions manquent. Aucune prévision ne suffit à
+  déclencher une hausse. Un manque isolé d’ensoleillement ne suspend plus
+  à lui seul la régulation thermique.
+- **Durées et résultats.** Les trous brefs compatibles sont exclus du temps
+  utile. La relecture avant envoi peut annuler la décision. Une correction
+  locale ne remet plus à zéro la demande des autres pièces. La fin d’un
+  palier C ouvre une nouvelle fenêtre de tendance. Un essai exige toujours
+  au moins 90 minutes pour vérifier l’effet sur l’eau et le confort.
+  S’il manque seulement des cycles après l’essai, la comparaison énergétique
+  peut continuer en arrière-plan et libérer les corrections locales.
+  L’absence de preuve thermique peut toujours prolonger l’essai jusqu’à
+  son échéance de trois heures. Le verdict différé met à jour le même
+  essai dans la mémoire, y compris si le résultat reste non concluant.
+- **Journal.** La page locale affiche le nom des pièces et sépare un retour
+  Danfoss non confirmé de la décision courante du circuit. La disparition
+  d’une alerte ne crée pas de faux accusé. Les exports gardent leurs noms
+  génériques.
+
+### Vérification et mise en service
+
+Le calcul et le suivi se trouvent dans `policy_v21.py`,
+`circuit_anticipation.py`, `house_control.py` et `circuit_c.py`.
+Le journal utilise `heating_local_decision.py`, `heating_history.py`,
+`heating_journal.py` et `heating_dashboard_ui.py`. Le `Dockerfile` copie
+le nouveau module et les tests. La version de `config.yaml` est contrôlée
+par `test_phase_observer.py` et `test_heating_trial_status.py`.
+
+Depuis `ia_maison/`, exécuter `python -m py_compile *.py` puis
+`python -m unittest -v` sous Python 3.12 et 3.13. Les scénarios de
+`test_house_control.py`, `test_circuit_anticipation.py`,
+`test_circuit_policy23.py`, `test_policy_v21.py` et
+`test_heating_local_decision.py` vérifient les commandes simulées, leur
+confirmation et les refus. Sur le banc, la baisse de 23 à 22,5 °C se
+déclenche à 15 minutes, ou 16 avec une minute inconnue. Deux pièces
+à 21,1 °C pour 21,5 °C peuvent déclencher 23,5 °C à 15 minutes.
+Après validation du premier palier à la minute 106, la hausse ordinaire
+suivante attend la minute 121. Ces délais dépendent des conditions simulées.
+Ils ne démontrent ni modification physique ni économie de fioul.
+
+Installation uniquement après accord du propriétaire. Reprendre les
+vérifications de la V2.2 ci-dessous, sauvegarder les réglages et le journal,
+attendre une session au repos sans retour en attente, contrôler la propriété
+Diematic et garder un seul pilote. Vérifier la version, les collectes, la
+session et les reçus sans ordre forcé. Si un repli est nécessaire, vérifier
+les ordres en cours puis revenir à la V2.2.1 avec les données conservées.
+Ne pas restaurer une sauvegarde par-dessus les décisions intervenues depuis.
+
 ## V2.2.1 · 0.2.6.1-pilot.1
 
 Correctif de la V2.2 au commit `428221eb`. Auparavant une seule lecture

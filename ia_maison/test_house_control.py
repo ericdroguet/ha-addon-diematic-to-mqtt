@@ -1269,6 +1269,63 @@ class RESTCycleTest(unittest.TestCase):
         self.rows[self.eid]=row
         self.history.append(copy.deepcopy(row))
 
+    def begin_secondary_boost(self):
+        class Adaptive(h.Coordinator):
+            policy_v21 = True
+            concurrent_heating = True
+
+        self.controller = Adaptive(self.path,self.backend,True)
+        self.rows[self.eid]["attributes"].update(current_temperature=21.5, hvac_action="idle")
+        self.eid = "climate.chambre_monique"
+        self.rows[h.HOUSE_STATE]["state"] = "asleep"
+        self.rows[self.eid]["attributes"].update(
+            temperature=19., at_home_setpoint=19., away_setpoint=19.,
+            current_temperature=18.7, hvac_action="heating", regulation_state="Heating")
+        self.begin_danfoss()
+        self.ambient_report(375)
+        self.assertEqual(self.tick(390)["phase"],"active")
+
+    def report_deadband(self, **context):
+        self.ambient_report(680, **context)
+        for row in (self.rows[self.eid],self.history[-1]):
+            row["attributes"].update(current_temperature=19.5, hvac_action="idle",
+                                     regulation_state="Deadband")
+
+    def test_danfoss_reaches_deadband_and_restores_once(self):
+        self.begin_secondary_boost()
+        self.report_deadband()
+        self.assertEqual(self.tick(690)["phase"],"returning")
+        self.rows[self.eid] = self.pending
+        done = self.tick(720)
+        self.assertEqual(done["reason"],"retour_confirme_dans_ha")
+        self.assertEqual(done["phase"],"idle")
+        self.assertNotIn(self.eid,done["danfoss_incidents"])
+        self.tick(750)
+        self.assertEqual(self.commands,[(self.eid,19.5),(self.eid,19.)])
+
+    def test_danfoss_deadband_with_user_context_preserves_override(self):
+        self.begin_secondary_boost()
+        self.report_deadband(user_id="human")
+        self.assertEqual(self.tick(690)["reason"],h.DANFOSS_EXTERNAL)
+        self.ambient_report(710)
+        self.assertIn(self.eid,self.tick(720)["danfoss_incidents"])
+        self.assertEqual(self.commands,[(self.eid,19.5)])
+
+    def test_only_coherent_danfoss_telemetry_transitions_are_accepted(self):
+        heating = dict(state="auto", attributes=dict(
+            temperature=19.5, hvac_action="heating", regulation_state="Heating"))
+        idle = dict(state="auto", attributes=dict(
+            temperature=19.5, hvac_action="idle", regulation_state="Deadband"))
+        self.assertTrue(h.telemetry_only(idle, heating))
+        self.assertTrue(h.telemetry_only(heating, idle))
+        for change in (dict(temperature=20), dict(manual_setpoint=18), dict(schedule={}),
+                       dict(hvac_action="heating"), dict(regulation_state="Unknown"),
+                       dict(regulation_state=None), dict(room_state="Away")):
+            with self.subTest(change=change):
+                other = dict(idle, attributes={**idle["attributes"], **change})
+                self.assertFalse(h.telemetry_only(heating, other))
+        self.assertFalse(h.telemetry_only(dict(heating,state="heat"),dict(idle,state="heat")))
+
     def test_ambient_context_change_and_restart_restore_once_with_relecture(self):
         self.begin_danfoss()
         self.ambient_report(600)

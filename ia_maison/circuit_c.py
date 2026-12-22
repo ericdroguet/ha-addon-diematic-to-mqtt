@@ -367,7 +367,15 @@ class Trial:
         # Missing pre-command cycles cannot be recovered by waiting after dispatch.
         if order.get("v21") and energy == "provisoire" and len(self.reference_pairs or []) < MIN_CYCLES:
             energy = "non_concluant"
-        if energy == "provisoire" and not at_deadline:
+        # Once the thermal response has been verified, energy-only follow-up
+        # can run passively. An isolated override or missing solar context
+        # makes attribution inconclusive, never evidence of a fuel saving.
+        inconclusive = "reference_avant_insuffisante"
+        if order.get("v23") and (order.get("isolated_rooms") or water["sun"]=="inconnu"):
+            inconclusive = "correction_locale_isolee" if order.get("isolated_rooms") else "ensoleillement_inconnu"
+            if energy != "defavorable":
+                energy = "non_concluant"
+        if energy == "provisoire" and not at_deadline and not (order.get("v23") and self.external):
             return None, None
         if reduction and energy == "defavorable":
             return "energie_defavorable", None
@@ -380,7 +388,7 @@ class Trial:
             "observation_at": self.started,
             "energy": energy,
             **({"comparison_complete":True, "comparison_ended_at":now,
-                "comparison_reason":"reference_avant_insuffisante"} if energy=="non_concluant" else {}),
+                "comparison_reason":inconclusive} if energy=="non_concluant" else {}),
             "water_step": water_step,
             "supply_step": supply_step,
             "confort_deficit_degres_heures": {eid: round(gap, 3) for eid, gap in self.room_deficits.items()},

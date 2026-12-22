@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from html import escape
 from math import isfinite
+import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -21,6 +22,9 @@ REFERENCE_WAIT = "attente_reference_confort_eau_et_cycles"
 REASONS = {
     "pause_avant_nouvel_essai": "La régulation laisse le chauffage se stabiliser avant un nouvel essai.",
     "incident_danfoss_en_cours": "Une commande Danfoss reste à vérifier.",
+    "historique_danfoss_non_probant": "L’historique ne permet pas de confirmer l’origine de la consigne.",
+    "independance_essai_local_non_confirmee": "Le pilote ne peut pas encore isoler la correction de l’incident Danfoss.",
+    "consigne_initiale_retablie_en_mode_manuel": "La consigne initiale est rétablie en mode manuel.",
     "confirmation_tendance_c": "La régulation vérifie si la tendance se maintient.",
     "defaut_wilo_signale": "Le circulateur Wilo signale un défaut.",
     "couverture_des_pieces_incomplete": "Les mesures ou les programmes restent à vérifier.",
@@ -139,6 +143,7 @@ main,.overview,.split,.charts,.facts,.measures{display:grid;grid-template-column
 .decision .tag time,.decision .next time{white-space:nowrap}.decision .tag{font-weight:600;color:#93e5c7}.decision .warn{color:#ffdc91}
 .decision .reason{color:#f1fcf8}.decision p+p,.transition,.result,.next{margin-top:.42rem}
 .decision .result,.decision .next{color:#c4e6de;font-size:.92rem}
+.decision aside{margin-top:.85rem;padding:.7rem 0 0 .75rem;border-left:3px solid #ffdc91;font-size:.9rem}
 .decision details{border-top:1px solid #49706e;margin-top:.85rem;font-size:.9rem}
 .decision summary{color:#cfefe5;font-size:.88rem}.decision details:not([open]) summary{margin-bottom:-.6rem}
 .decision small,.decision dt{color:#b6d6d1}.decision :focus-visible{outline-color:#ffdc91}
@@ -232,6 +237,8 @@ def _time(raw):
 
 def _action(obj):
     raw = obj.get("action")
+    if obj.get("reason") == "quarantaine_danfoss" and raw == "veto":
+        return "Retour Danfoss non confirmé"
     if _evaluating(obj):
         return "Évaluation en cours"
     if raw == "observe":
@@ -347,7 +354,21 @@ def _explanation(obj):
     return f'<p class="reason">{reason}</p>{next_check}'
 
 
-def _decision(raw):
+def _return_alerts(alerts, decision):
+    cards = []
+    for alert in _rows(alerts):
+        if (decision.get("reason") == "quarantaine_danfoss" and decision.get("room") == alert.get("room")
+            and decision.get("at") == alert.get("at")):
+            continue
+        values = _text(alert.get("settings"), "")
+        settings = f'<p class="result">{values}</p>' if values else ""
+        cards.append(f'<aside><p class="warn"><strong>{_text(alert.get("room"))} · Retour Danfoss non confirmé</strong>'
+                     f' depuis le {_compact_time(alert.get("at"), with_date=True)}</p>'
+                     f'<p>{_text(alert.get("explanation"))}</p>{settings}</aside>')
+    return "".join(cards)
+
+
+def _decision(raw, alerts=None):
     obj = _mapping(raw)
     evaluating = _evaluating(obj)
     action = _action(obj)
@@ -384,6 +405,7 @@ def _decision(raw):
             f'<h2{status_class}>{action}</h2>'
             f'<p class="tag">{topic}{_compact_time(obj.get("at"), with_date=True)}</p>'
             f'{_transition(obj) or target}{_explanation(obj)}{_outcome(obj)}'
+            f'{_return_alerts(alerts, obj)}'
             '<details><summary>Détails de la décision</summary>'
             f'{progress}<dl class="facts">{"".join(facts)}</dl>'
             f'<p>Confiance {certainty} · {_time(obj.get("at"))}</p>'
@@ -666,10 +688,39 @@ def _supervised_trial(snapshot):
             f'<dl class="facts">{descriptions(rows)}</dl><small>Observation du {_time(trial.get("observed_at"))}</small></section>')
 
 
+# Fixed labels in the Meylan registry. Only the local Ingress page resolves these
+# aliases. SQLite, the JSON export and synthetic examples keep generic labels.
+_LOCAL_NAMES = {"Chambre 07": "Chambre Adaline", "Chambre 08": "Chambre Octave",
+                "Chambre 10": "Chambre Monique", "Salle de bains": "Salle de bains Valéric"}
+_LOCAL_LABEL = re.compile(r"\b(?:Chambre (?:07|08|10)|Salle de bains(?! Valéric))\b")
+
+
+def _local_labels(snapshot):
+    def label(value):
+        if isinstance(value, str):
+            return _LOCAL_LABEL.sub(lambda match: _LOCAL_NAMES[match[0]], value)
+        return value
+
+    def local(row):
+        return {key: label(value) if key in ("room", "label", "explanation", "alternative", "resume_condition")
+                else value for key, value in row.items()}
+
+    view = dict(snapshot, decision=local(_mapping(snapshot.get("decision"))))
+    for key in ("rooms", "timeline", "open_returns"):
+        view[key] = [local(row) for row in _rows(snapshot.get(key))]
+    labels = {row["room"]: row["label"] for row in view["rooms"]
+              if isinstance(row.get("room"), str) and isinstance(row.get("label"), str)}
+    view["curves"] = [dict(curve, room=labels.get(curve.get("room"), curve.get("room")))
+                      if isinstance(curve.get("room"), str) else curve for curve in _rows(snapshot.get("curves"))]
+    return view
+
+
 def page(snapshot):
     """Render a complete static page. The caller selects and projects the journal."""
     snapshot = _mapping(snapshot)
     mode = snapshot.get("mode")
+    if mode == "local":
+        snapshot = _local_labels(snapshot)
     banner = ""
     refresh = ""
     if mode in ("local", "replay"):
@@ -693,7 +744,8 @@ def page(snapshot):
         f'<p class="meta">{as_of}</p></div>{refresh}</div>'
         '<nav aria-label="Sections du journal"><a href="#decision">Décision</a><a href="#pieces">Pièces</a>'
         '<a href="#journal">Journal</a><a href="#analyse">Analyse</a></nav></div></header><main>'
-        '<div class="overview">' + _decision(snapshot.get("decision")) + _rooms(snapshot) + _supervised_trial(snapshot)
+        '<div class="overview">' + _decision(snapshot.get("decision"), snapshot.get("open_returns"))
+        + _rooms(snapshot) + _supervised_trial(snapshot)
         + '</div>' + _timeline(snapshot)
         + '<details id="analyse" class="analysis"><summary>Courbes, météo et consommation</summary>'
         + f'<section id="courbes"><h2>Évolution des valeurs</h2>{_charts(snapshot)}</section>' + _context(snapshot)

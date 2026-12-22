@@ -185,9 +185,19 @@ def project(journal, *, mode, as_of):
     decision = _decision(None, None)
     weather = {key: _measurement(None, unit, None) for key, (unit, _) in WEATHER.items()}
     energy = {key: _measurement(None, unit, None) for key, (unit, _) in ENERGY.items()}
-    timeline, curves, rooms = [], {}, []
+    timeline, curves, rooms, open_returns = [], {}, [], []
     supervised_trial = None
     for at, event in sorted(events, key=lambda item: item[0]):
+        # A local snapshot contains the entire set of outstanding returns at capture.
+        open_returns = []
+        if mode == "local":
+            for entry in _rows(event.get("open_returns")):
+                opened = timestamp(entry.get("at"))
+                room = _room_name(entry.get("room"))
+                if room and opened is not None and opened <= at:
+                    open_returns.append({"room": room, "at": _iso(opened),
+                                         "settings": _room_name(entry.get("settings")),
+                                         "explanation": _room_name(entry.get("explanation"))})
         supervised_trial = heating_trial_status.project(
             event.get("supervised_trial"), at, supervised_trial, timestamp=timestamp, iso=_iso)
         raw_decision = event.get("decision")
@@ -264,7 +274,7 @@ def project(journal, *, mode, as_of):
     energy["degree_hours"] = energy["deficit_degree_hours"].copy()
     return {"schema_version": VERSION, "mode": mode, "as_of": _iso(cutoff), "decision": decision,
             "rooms": rooms, "weather": weather, "energy": energy, "timeline": timeline, "curves": series,
-            "supervised_trial": supervised_trial}
+            "supervised_trial": supervised_trial, "open_returns": open_returns}
 
 
 # The previous candidate persisted an action reason and a few measured numbers,

@@ -19,6 +19,8 @@ RESUME = {
     "attente_reference_confort_eau_et_cycles": "Attendre la fenêtre de référence de confort, d’eau et de cycles.",
     "rapports_independants_des_pieces_insuffisants": "Attendre de nouveaux rapports indépendants dans les pièces.",
     "couverture_des_pieces_incomplete": "Rétablir la couverture des pièces requises.",
+    "quarantaine_danfoss": "Vérifier la consigne de cette pièce et son programme Danfoss.",
+    "historique_danfoss_non_probant": "Vérifier la consigne de la pièce avant de tenter un retour.",
     "autre_piece_sous_la_cible": "Réévaluer la baisse lorsque toutes les pièces atteignent leur cible.",
     "repli_circuit_attend_jour_circulation_et_fin_ecs": "Attendre le régime jour, la circulation et la fin de la priorité ECS.",
     "repli_circuit_attend_lecture_et_fin_ecs": "Attendre une lecture valide, la circulation et la fin de la priorité ECS.",
@@ -38,7 +40,41 @@ LOCAL_ROOMS = {zone: room_label(zone, i) for i, zone in enumerate(DANFOSS, 1)}
 LOCAL_ACTIONS = {"intention_commande": "propose", "commande_confirmee_dans_ha": "confirmed",
                  "intention_retour": "restore", "retour_confirme_dans_ha": "restored",
                  "consigne_initiale_deja_retablie": "observe", "consigne_nouveau_creneau_confirmee": "observe",
+                 "consigne_initiale_retablie_en_mode_manuel": "observe",
                  "effet_danfoss_observe_apres_restitution": "observe"}
+
+
+def _open_returns(data, captured):
+    """Project only a known room, the initial readings and an approved diagnostic."""
+    incidents = data.get("danfoss_incidents")
+    if not isinstance(incidents, dict):
+        return []
+    alerts = []
+    for zone, room in LOCAL_ROOMS.items():
+        incident = incidents.get(zone)
+        if not isinstance(incident, dict):
+            continue
+        at = timestamp(incident.get("opened_at"))
+        resolved = timestamp(incident.get("resolved_at"))
+        if at is None or at > captured or (resolved is not None and resolved <= captured):
+            continue
+        cause = "Le retour à la consigne du programme reste à vérifier."
+        if incident.get("recorder_reason") == "changement_thermostat_non_thermique":
+            cause = "Le pilote n’a pas reconnu un changement d’état du thermostat."
+        elif incident.get("reason") == "historique_danfoss_non_probant":
+            cause = "L’historique ne permet pas d’attribuer la consigne au pilote."
+        elif incident.get("reason") == "retour_impossible_etat_indisponible":
+            cause = "Le thermostat était indisponible au moment du retour."
+        elif incident.get("confirmation_blocker"):
+            cause = "Home Assistant n’a pas confirmé la commande de façon certaine."
+        values = []
+        for key, label in (("initial_setpoint", "Initiale"), ("requested_setpoint", "Demandée"),
+                           ("observed_setpoint", "Lue à l’ouverture")):
+            value = incident.get(key)
+            if type(value) in (float, int) and 0 <= value <= 40:
+                values.append(f"{label} {value:g} °C".replace(".", ","))
+        alerts.append({"at": at, "room": room, "explanation": cause, "settings": " · ".join(values)})
+    return alerts
 
 
 def _code(raw):
@@ -113,6 +149,9 @@ def enrich(event, report, data, *, enabled, adaptive_enabled):
     start = timestamp(event.pop("cycle_started_at", trace.get("at", captured)))
     if captured is None or start is None or start > captured:
         return event
+    alerts = _open_returns(data, captured)
+    if alerts:
+        event["open_returns"] = alerts
     phase = data.get("phase")
     sent = timestamp(data.get("sent_at"))
     history = data.get("events") if isinstance(data.get("events"), list) else []
@@ -155,6 +194,13 @@ def enrich(event, report, data, *, enabled, adaptive_enabled):
                 reason = "confirmation_retour_attendue" if returning else "confirmation_commande_attendue"
             candidate = mark.get("before" if returning else "want") if action != "observe" else None
         details = _transition(mark, returning)
+        if reason == "quarantaine_danfoss":
+            # A quarantined order was not reissued. Show the incident, not its original proposal.
+            alert = next((a for a in alerts if a["room"] == local and a["at"] == at), None)
+            if alert:
+                context = {"explanation": (alert["explanation"] + " " + alert["settings"]).strip()}
+                details.pop("before_c", None)
+                details.pop("target_c", None)
         if reason in ("consigne_nouveau_creneau_confirmee", "effet_danfoss_observe_apres_restitution"):
             # The next slot may use a different target. A later thermal result is not a new order either.
             details.pop("before_c", None)

@@ -1,10 +1,14 @@
 """Local checkout integration and synthetic evidence boundaries for the dashboard."""
 import copy
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 import circuit_c
+import heating_dashboard_http
+import heating_dashboard_ui
 import heating_history
 import heating_journal
 import heating_local_decision as local
@@ -38,6 +42,82 @@ def view(events, at=T+10):
 
 
 class LocalHeatingDecision(unittest.TestCase):
+    def test_incident_survives_parallel_decisions_then_disappears_without_a_fake_receipt(self):
+        zone = "climate.chambre_monique"
+        incident = dict(opened_at=T, initial_setpoint=19, requested_setpoint=19.5, observed_setpoint=19.5,
+                        recorder_reason="changement_thermostat_non_thermique", command={"secret": "private-token"})
+        data = {"phase": "idle", "danfoss_incidents": {zone: incident},
+                "events": [dict(marked(T, "quarantaine_danfoss", zone=zone), before=19, want=19.5,
+                                decision_note="Chambre 10 sous la cible.")]}
+        report = {"adaptive_circuit": {"reason": "demande_c_stable"}}
+        first = fill(observation(), report, data)
+        next_poll = fill(observation(T+30, T+31), report, data)
+        incident.update(resolved_at=T+59)
+        resolved = fill(observation(T+60, T+61), report, data)
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            for event in (first, next_poll, resolved):
+                heating_history.record(path / "heating_journal_v3.sqlite3", event)
+            def read(url, at):
+                status, body, _ = heating_dashboard_http.get_journal(url, path, at)
+                self.assertEqual(status, 200)
+                return body.decode()
+            raw = read("/api/v3/heating-journal", T+31)
+            for secret in ("Monique", "private-token", zone):
+                self.assertNotIn(secret, raw)
+            parsed = json.loads(raw)
+            self.assertEqual(parsed["decision"]["action"], "hold")
+            self.assertEqual(parsed["open_returns"][0]["room"], "Chambre 10")
+            self.assertNotIn("confirmation", parsed["timeline"][0])
+            self.assertNotIn("target_c", parsed["timeline"][0])
+            ongoing = read("/chauffage", T+31).replace("\xa0", " ")
+            summary = ongoing.split("<details", 1)[0]
+            self.assertIn("Maintien de la consigne", summary)
+            self.assertIn("Chambre Monique · Retour Danfoss non confirmé", summary)
+            self.assertIn("Lue à l’ouverture 19,5 °C", summary)
+            self.assertIn("Demandée 19,5 °C", summary)
+            self.assertIn("Initiale 19 °C", summary)
+            self.assertIn("changement d’état du thermostat", summary)
+            self.assertNotIn("Chambre 10", ongoing)
+            latest = read("/chauffage", T+61)
+            self.assertNotIn("Retour Danfoss non confirmé", latest.split("<details", 1)[0])
+            self.assertIn("Retour Danfoss non confirmé", latest.split('id="journal"', 1)[1])
+            self.assertNotIn("Restitution confirmée", latest)
+
+    def test_private_aliases_only_resolve_in_local_html_including_old_decisions(self):
+        snapshot = {"mode": "local", "decision": {"explanation": "À vérifier · Chambre 10"},
+                    "rooms": [{"room": "room_07", "label": "Chambre 07"}, {"room": "room_11", "label": "Salle de bains"}],
+                    "timeline": [{"room": "Chambre 08", "local": True, "action": "observe"}]}
+        original = copy.deepcopy(snapshot)
+        local_page = heating_dashboard_ui.page(snapshot).decode()
+        self.assertEqual(snapshot, original)
+        replay = heating_dashboard_ui.page(dict(snapshot, mode="replay")).decode()
+        for label in ("Chambre Monique", "Chambre Adaline", "Chambre Octave", "Salle de bains Valéric"):
+            self.assertIn(label, local_page)
+            self.assertNotIn(label, replay)
+        self.assertIn("À vérifier · Chambre 10", replay)
+
+    def test_malformed_future_unknown_and_resolved_incidents_are_not_exported(self):
+        incidents = {"climate.chambre_monique": {"opened_at": T+100, "initial_setpoint": 18},
+                     "climate.sdb_valeric": {"opened_at": T-60, "resolved_at": T-1},
+                     "climate.chambre_octave": "private-token",
+                     "climate.unknown": {"opened_at": T, "requested_setpoint": 19}}
+        self.assertNotIn("open_returns", fill(observation(), {}, {"danfoss_incidents": incidents}))
+
+    def test_change_in_room_to_check_is_not_hidden_by_identical_veto(self):
+        def capture(offset, label):
+            report = {"adaptive_circuit": {"reason": "couverture_des_pieces_incomplete",
+                                           "decision_note": "À vérifier · " + label}}
+            return fill(observation(T+offset, T+offset+1), report, {"phase": "idle"})
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "heating.sqlite3"
+            for offset, label in ((0, "Chambre 10"), (30, "Cuisine"), (60, "Cuisine")):
+                heating_history.record(path, capture(offset, label))
+            result = view(heating_history.local_events(path)["events"], T+65)
+        self.assertEqual(len(result["timeline"]), 2)
+        self.assertEqual(result["decision"]["explanation"], "À vérifier · Cuisine")
+
     def adaptive_bench(self):
         bench = test_pilot.Range()
         self.addCleanup(bench.doCleanups)
