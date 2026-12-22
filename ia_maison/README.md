@@ -1,5 +1,34 @@
 # IA Maison V2 — Régulation
 
+## V2.2.1 · 0.2.6.1-pilot.1
+
+Correctif de la V2.2 au commit `428221eb`. Auparavant une seule lecture
+Shelly à l’état « inconnu » pouvait interrompre un palier C déjà confirmé,
+même avec un débit Wilo et une lecture Diematic cohérents.
+
+Pendant un essai C actif et attribué, si une seule des deux températures
+d’eau Shelly vient de passer à « inconnu » et que les autres vérifications
+le permettent, le pilote attend six secondes puis relit une seule fois
+le cache complet de Home Assistant. Il exige une mesure nouvellement
+publiée. Il ne recopie aucune valeur précédente, ne reporte aucune
+échéance et ne recommence jamais une commande. Les journaux de
+l’application indiquent si cette mesure est revenue. Une perte de mesure
+persistante, un défaut ou une perte de propriété suivent les procédures
+de restitution ou de suspension existantes.
+
+La relecture est limitée au mode continu. Elle ne s’applique ni au
+lancement d’un essai ni à la confirmation d’une commande ni à une
+restitution. Les états indisponibles, les deux sondes perdues ensemble
+et les échéances proches ne bénéficient pas de ce délai.
+
+Le correctif touche `app.py`, `pilot.py`, les noms de sondes dans
+`house_control.py`, la version et les tests. `test_policy_v21.py`
+simule les deux sondes, le retour d’une mesure, son absence persistante,
+une valeur restaurée ou ancienne, un changement manuel, l’arrêt, le
+défaut et l’échéance. Mêmes options et procédure de mise en service que
+ci-dessous. Pour le repli logiciel utiliser la V2.2 au commit indiqué
+ci-dessus en conservant les données après vérification de la session.
+
 ## V2.2 · 0.2.6.0-pilot.1
 
 Cette mise à jour part de la V2.1 de la branche `ia-v2-pilot-1` au commit

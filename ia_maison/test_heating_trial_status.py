@@ -80,7 +80,7 @@ class TrialStatusTest(unittest.TestCase):
         self.assertNotIn("house_control_enabled:", manifest)
         self.assertIn("enabled: false", manifest)
         self.assertIn("trial: false", manifest)
-        self.assertEqual(app.APP_VERSION, "0.2.6.0-pilot.1")
+        self.assertEqual(app.APP_VERSION, "0.2.6.1-pilot.1")
 
     def test_heartbeat_requires_real_guard_capability_and_never_returns_gate(self):
         now = 2000

@@ -282,3 +282,103 @@ class Adaptive(unittest.TestCase):
         self.assertEqual(x.house.last["dispatch_blocker"], "decision_modifiee_a_la_relecture")
         x.backend.write.assert_not_called()
         self.assertFalse(x.actions)
+
+    def trial_with_gap(self, eid=h.WATER_OUT):
+        from copy import deepcopy
+        x=self.x
+        self.assertEqual(self.begin(),[225])
+        x.apply_command()
+        x.tick(16)
+        self.assertEqual(x.house.data["phase"], "active")
+        now = x.last_tick+30
+        fixture.advance(x.rows,now)
+        x.deliver_flow(now)
+        x.rows[eid].update(state="unknown", last_updated=fixture.iso(now-4))
+        second=deepcopy(x.rows)
+        fixture.advance(second,now+6)
+        second[eid].update(state="52" if eid == h.WATER_OUT else "48",last_updated=fixture.iso(now+1))
+        return now, second
+
+    def retry_trial(self, now, second, *, stop=False):
+        x=self.x
+        read = Mock(return_value=list(second.values()))
+        stopping = Mock()
+        stopping.wait.return_value=stop
+        batch=pilot.app.retry_trial_snapshot(list(x.rows.values()), x.house, read, stopping,
+                                             Mock(side_effect=[now,now+6]))
+        stopping.wait.assert_called_once_with(6)
+        if stop:
+            read.assert_not_called()
+            return
+        read.assert_called_once_with()
+        as_rows = {r["entity_id"]:r for r in batch}
+        x.last_tick=now+6
+        x.house.step(as_rows,{},now+6,reread=lambda:as_rows)
+        self.assertIsNone(x.house.error)
+
+    def test_isolated_shelly_drop_recovers_without_second_step(self):
+        now, second = self.trial_with_gap()
+        deadline = self.x.house.data["order"]["end"]
+        self.retry_trial(now, second)
+        self.assertEqual(self.x.house.data["phase"],"active")
+        self.assertEqual(self.x.house.data["order"]["end"],deadline)
+        self.assertEqual(len(self.x.actions),1)
+        self.assertFalse(self.x.house.wilo_recovery_pending)
+
+    def test_return_probe_also_rechecked(self):
+        now, second = self.trial_with_gap(h.WATER_IN)
+        self.retry_trial(now, second)
+        self.assertEqual(self.x.house.data["phase"],"active")
+
+    def test_persistent_shelly_drop_returns(self):
+        now, second = self.trial_with_gap()
+        second[h.WATER_OUT]["state"]="unknown"
+        with self.assertLogs(pilot.app.LOG,level="WARNING"):
+            self.retry_trial(now, second)
+        self.assertEqual([a["target"] for a in self.x.actions], [225,230])
+        self.assertEqual(self.x.house.data["phase"],"returning")
+
+    def test_replayed_shelly_read_is_not_new_evidence(self):
+        now, second = self.trial_with_gap()
+        second[h.WATER_OUT]["last_updated"]=fixture.iso(now-10)
+        with self.assertLogs(pilot.app.LOG,level="WARNING"):
+            self.retry_trial(now, second)
+        self.assertEqual(self.x.house.data["phase"],"returning")
+
+    def test_restored_shelly_read_is_not_new_evidence(self):
+        now, second = self.trial_with_gap()
+        second[h.WATER_OUT]["attributes"]["restored"]=True
+        with self.assertLogs(pilot.app.LOG,level="WARNING"):
+            self.retry_trial(now, second)
+        self.assertEqual(self.x.house.data["phase"],"returning")
+
+    def test_change_during_shelly_retry_wins(self):
+        now, second = self.trial_with_gap()
+        second[h.PROOF]["attributes"]["zone_c_owners"].clear()
+        self.retry_trial(now, second)
+        self.assertEqual(self.x.house.data["phase"],"attention")
+        self.assertEqual(len(self.x.actions),1)
+
+    def test_no_retry_after_shutdown(self):
+        now, second = self.trial_with_gap()
+        self.retry_trial(now, second,stop=True)
+        self.assertEqual(len(self.x.actions),1)
+
+    def test_no_delay_on_fault_or_deadline(self):
+        now, _ = self.trial_with_gap()
+        x = self.x
+        for key, values in ((h.WILO+"code_defaut_wilo", {"state":"2"}),
+                            (h.DANFOSS["climate.sejour"], {"state":"manual"}),
+                            (h.WATER_IN, {"state":"unknown"}),
+                            (h.WATER_OUT, {"last_updated":fixture.iso(now-20)})):
+            with self.subTest(key=key), patch.dict(x.rows[key],values):
+                self.assertIsNone(x.house.retry_probe(x.rows,now))
+        with patch.dict(x.proof,{"zone_c_owners":{}}):
+            self.assertIsNone(x.house.retry_probe(x.rows,now))
+        with patch.dict(x.proof,{"boiler_temp":75.}):
+            self.assertIsNone(x.house.retry_probe(x.rows,now))
+        with patch.dict(x.house.data["order"],{"end":now+80}):
+            self.assertIsNone(x.house.retry_probe(x.rows,now))
+        for phase in ("idle","pending","returning","attention"):
+            with patch.dict(x.house.data,{"phase":phase}):
+                self.assertIsNone(x.house.retry_probe(x.rows,now))

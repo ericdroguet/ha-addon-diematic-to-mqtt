@@ -322,6 +322,10 @@ def salon_boost_blocker(zone, probe, earlier):
     return None
 
 
+WATER_OUT = "sensor.shellyplusuni_c88a7beb1558_temperature_2"
+WATER_IN = "sensor.shellyplusuni_c88a7beb1558_temperature"
+
+
 def wilo_data(rows,now):
     acquisition = read_proof(rows,now)
     # A constant scalar can retain an old HA update time. An FC4 acquisition
@@ -337,8 +341,8 @@ def wilo_data(rows,now):
     mode=n(state(rows,WILO+"mode_regulation_brut"))
     cons=n(state(rows,WILO+"consigne_bus_relative"))
     life=n(fresh(rows,WILO+"compteur_vie_module",now,240).get("state"))
-    supply=n(fresh(rows,"sensor.shellyplusuni_c88a7beb1558_temperature_2",now,180).get("state"))
-    ret=n(fresh(rows,"sensor.shellyplusuni_c88a7beb1558_temperature",now,180).get("state"))
+    supply=n(fresh(rows,WATER_OUT,now,180).get("state"))
+    ret=n(fresh(rows,WATER_IN,now,180).get("state"))
     delta=None if None in (supply,ret) else supply-ret
     valid = None not in (flow,mode,cons,life,delta) and fault==errors==0 and 0<=flow<=9.5 and -20<=delta<=35
     return {"flow":flow,"watts":watt,"mode":mode,"setpoint":cons,"life":life,"delta":delta,"fault":fault,

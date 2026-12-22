@@ -2060,6 +2060,30 @@ def parse_circuit_c_ambient_sources(value):
     return False
 
 
+def retry_trial_snapshot(raw, house, read_snapshot, stopping, clock):
+    """Retry one unknown Shelly publication before processing the entire frame."""
+    rows = {r["entity_id"]: r for r in raw if r.get("entity_id")}
+    retry = house.retry_probe(rows, clock())
+    if not retry or stopping.wait(6):
+        return raw
+    eid, changed = retry
+    latest = read_snapshot()
+    now = clock()
+    for i, row in enumerate(latest):
+        if row.get("entity_id") != eid:
+            continue
+        updated = house_control.stamp(row.get("last_updated"))
+        value = house_control.n(row.get("state"))
+        if (updated is not None and changed < updated <= now and value is not None
+                and not house_control.a(row).get("restored")):
+            LOG.info("Essai C · nouvelle mesure Shelly après %.1f s (%s)",now-changed,eid)
+            return latest
+        # Prevent stale or restored values from qualifying a failed retry.
+        latest[i] = dict(row, state="unknown")
+    LOG.warning("Essai C · mesure Shelly toujours indisponible (%s)",eid)
+    return latest
+
+
 def main(*, settings=None, coordinator=None, transport=None):
     global KNOWLEDGE,CATALOG,PROFILES
     stopping=threading.Event()
@@ -2257,6 +2281,8 @@ def main(*, settings=None, coordinator=None, transport=None):
         now = time.time()
         try:
             raw = read_house_snapshot()
+            if getattr(house,"policy_v21",False) is True and not stopping.is_set():
+                raw = retry_trial_snapshot(raw, house, read_house_snapshot, stopping, time.time)
             if stopping.is_set():break
             now = time.time()
             rows = clean(raw,now)

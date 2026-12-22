@@ -155,6 +155,62 @@ class ContinuousPilot(Pilot):
 class AdaptivePilot(ContinuousPilot):
     policy_v21 = True
 
+    def retry_probe(self, rows, now):
+        """One short retry only for an isolated unknown on an already-owned C trial."""
+        order = self.data.get("order") or {}
+        if (not self.enabled or self.stop_c or self.data["phase"] != "active"
+                or not order.get("adaptive_c") or not order.get("v21") or self.circuit_trial is None
+                or order.get("return_reason") or self.wilo_recovery_pending or self.flow_ready is None
+                or now + self.return_lead + 35 >= order["end"]):
+            return None
+        probes = (h.WATER_OUT, h.WATER_IN)
+        unknown = [eid for eid in probes if h.state(rows, eid) == "unknown"]
+        if len(unknown) != 1 or any(h.a(rows.get(e, {})).get("restored") for e in probes):
+            return None
+        eid = unknown[0]
+        changed = h.stamp(rows[eid].get("last_updated"))
+        other = h.WATER_IN if eid == h.WATER_OUT else h.WATER_OUT
+        if (changed is None or not 0 <= now-changed <= 6
+                or h.n(h.fresh(rows, other, now, 180).get("state")) is None):
+            return None
+        at, proof = h.modbus_proof(rows, now)
+        flow = h.read_proof(rows, now)
+        hyd = h.wilo_data(rows, now)
+        if (not proof or at > now or proof.get("restored") or not flow or flow.value < h.circuit_c.MIN_FLOW
+                or hyd["fault"] != 0 or h.n(h.state(rows, h.WILO+"erreurs_consecutives")) != 0
+                or hyd["life"] is None or self.wilo_advanced_at is None or now-self.wilo_advanced_at > 240
+                or [hyd["mode"],hyd["setpoint"]] != order["wilo_before"]
+                or (proof.get("zone_c_owners") or {}).get("day") != self.data["circuit_command"]
+                or proof.get("zone_c_day") != order["want"] or h.setpoint(rows.get(h.DAY,{}),h.DAY) != order["want"]
+                or proof.get("zone_c_native_regime") != "day"
+                or (proof.get("zone_c_bridge") or {}).get("gate") != order["gate"]
+                or (proof.get("zone_c_bridge") or {}).get("state") != "ready"
+                or [h.state(rows,h.HOUSE_MODE),h.state(rows,h.HOUSE_STATE)] != order["policy_before"]
+                or h.circuit_day_window(rows,order["guard_schedule"],now)[0] is None
+                or h.plumbing(rows,now,concurrent=self.concurrent_heating)[0] is None):
+            return None
+        supply = h.n(proof.get("zone_c_departure_temp"))
+        target = h.n(proof.get("zone_c_target_temp"))
+        boiler = h.n(proof.get("boiler_temp"))
+        boiler_target = h.n(proof.get("boiler_target_temp"))
+        boiler_limit = h.n(proof.get("boiler_max_temp"))
+        water_limit = h.n(proof.get("zone_c_max_departure"))
+        if (None in (supply,target,boiler,boiler_target,boiler_limit,water_limit)
+                or abs(supply-target) > h.circuit_c.FOLLOW_ERROR
+                or boiler >= boiler_limit or boiler_limit-boiler_target < h.circuit_c.WATER_RESERVE
+                or water_limit-max(supply,target) < h.circuit_c.WATER_RESERVE):
+            return None
+        # A manual change or a comfort loss on the first read must not be hidden
+        # by a second snapshot. Preserve the Icon's own publication clock.
+        self.observe_circuit_ambient(rows, now)
+        rooms, missing = self.rooms_for_circuit(rows, now, {})
+        if (missing or {e:r["target"] for e,r in rooms.items()} != order["goals"]
+                or any(not r["vote"] for r in rooms.values())
+                or (order["want"] < order["before"] and any(r["gap"] > .30 for r in rooms.values()))
+                or (order["want"] > order["before"] and h.circuit_c.overheated(order,rooms))):
+            return None
+        return eid, changed
+
 
 def settings(opts, root):
     enabled = opts.get("enabled") is True

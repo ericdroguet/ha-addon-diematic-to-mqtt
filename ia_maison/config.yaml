@@ -1,5 +1,5 @@
 name: "IA Maison V2 — Régulation"
-version: "0.2.6.0-pilot.1"
+version: "0.2.6.1-pilot.1"
 slug: ia_maison_v2_pilot
 description: "Corrections Danfoss et circuit C adaptatif 19 à 24 °C"
 url: "https://github.com/ericdroguet/ha-addon-diematic-to-mqtt"
