@@ -1,0 +1,7 @@
+{
+  "site": "secondary-demo",
+  "source": "smart-tc-demo",
+  "status": "rate_limited",
+  "observed_at": "2026-03-30T07:00:00+02:00",
+  "retry_at": "2026-03-30T07:30:00+02:00"
+}
