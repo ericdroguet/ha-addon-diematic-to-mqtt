@@ -47,6 +47,10 @@ class Diematic3Panel(Diematic):
 		self.advanced_probe.band_queued_at = time.monotonic()
 		self.regUpdateRequest.put(DDModbus.RegisterSet(266, [int(value * 10)]))
 
+	def request_room_influence(self, payload):
+		if not self.availability or not self.advanced_probe.queue_influence(payload, self.logger):
+			self.logger.warning('Influence C: rejected value or unavailable readback')
+
 	def request_boiler_max_temp(self, payload):
 		try:
 			value = float(payload)
@@ -354,9 +358,20 @@ class Diematic3Panel(Diematic):
 							if ecs_priority_cycle:
 								self.refreshRequest = True
 
+						circuit_cycle = False
 						if (not ecs_priority_cycle and self.verified_circuit_c and self.availability and self.regUpdateRequest.empty()
 							and self.zoneCModeUpdateRequest.empty() and time.time()-self.masterTime < 1):
 							if self.circuit_commands.apply(self.modBusInterface, self.regulatorAddress, time.time()):
+								circuit_cycle = True
+								self.refreshRequest = True
+
+						# Manual 668 only after the existing ECS/C master-window work.
+						if (not ecs_priority_cycle and not circuit_cycle and self.availability and self.regUpdateRequest.empty()
+							and self.circuit_commands.trial.state in ("idle", "restored")
+							and self.circuit_commands.pending is None and self.circuit_commands.owner is None
+							and self.zoneCModeUpdateRequest.empty() and self.zoneAModeUpdateRequest.empty()
+							and self.zoneBModeUpdateRequest.empty() and self.hotWaterModeUpdateRequest.empty()):
+							if self.advanced_probe.apply_influence(self.modBusInterface, self.regulatorAddress, self.logger, self.masterTime):
 								self.refreshRequest = True
 
 						#update registers, todo condition for refresh launch
@@ -393,6 +408,7 @@ class Diematic3Panel(Diematic):
 									
 							else:
 								#Cancel Master Slave Synchro Flag in case of error
+								self.advanced_probe.cancel_influence()
 								self.ecs_priority.invalidate()
 								self.logger.warning('ModBus Master Slave Synchro Error');
 								self.masterSlaveSynchro=False;

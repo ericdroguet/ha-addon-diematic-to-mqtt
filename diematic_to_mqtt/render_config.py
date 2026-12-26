@@ -30,6 +30,7 @@ timezone:{o.get('timezone', 'CET')}
 timeSync:{b2s(o.get('time_sync', False))}
 period: {o.get('period', 10)}
 advancedRead: {b2s(o.get('diematic3_advanced_read', False))}
+roomInfluenceWrite: {b2s(o.get('diematic3_room_influence_write', False))}
 verifiedCircuitC: {b2s(o.get('diematic3_verified_circuit_c', False))}
 ecsPriorityWrite: {b2s(o.get('diematic3_ecs_priority_write', False))}
 ecsPriorityTemporary: {b2s(o.get('diematic3_ecs_priority_temporary', False))}

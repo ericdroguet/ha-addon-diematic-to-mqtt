@@ -223,7 +223,7 @@ class TestAdvancedSettings(unittest.TestCase):
     def test_legacy_sensor_ids_and_topics(self):
         expected = {620:"boiler_calculated_temp",668:"zone_c_room_influence",669:"zone_c_heating_slope",670:"zone_c_min_departure",671:"zone_c_max_departure",677:"boiler_min_temp",678:"boiler_max_temp",11:"trial_pump_heating_delay",60:"trial_ecs_priority",61:"trial_ecs_pump_delay",72:"trial_differential_a",264:"trial_building_inertia",266:"trial_valve_band",268:"trial_antilegionella",269:"trial_burner_min_run",271:"trial_burner_delay",272:"trial_boiler_pump_delay",273:"trial_boiler_unload",426:"boiler_valve_offset_readback",435:"diematic_register_435_raw",438:"trial_boiler_band"}
         self.assertEqual({s[0]:s[1] for s in SETTINGS+EXPERIMENTAL_SETTINGS},expected)
-        self.assertEqual(set(AdvancedProbe().messages(True)),{topic for a in expected for topic in (f"advanced/{a}",f"advanced/{a}/availability")})
+        self.assertEqual(set(AdvancedProbe().messages(True)),{topic for a in expected for topic in (f"advanced/{a}",f"advanced/{a}/availability")} | {"advanced/668/write_availability"})
 
     def test_busy_bus_and_poll_budget(self):
         p = AdvancedProbe()

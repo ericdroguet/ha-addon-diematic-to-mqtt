@@ -113,3 +113,9 @@ Le tableau reste disponible pour la reprise en main hors liaison. Modbus
 ne fournit ni écriture conditionnelle atomique ni identité de l'auteur
 d'un geste au tableau. Un geste de même valeur ou un aller-retour entre
 deux acquisitions peut donc passer inaperçu.
+
+## 1.1.22 — candidat influence ambiance C (essai manuel)
+
+Sofrel S500, page 4, Diematic 3/4/M3 : 668 est indiqué en écriture, entier 0–10. La notice Diematic 3 définit 0 = aucune influence, 1 = faible.
+Le candidat expose seulement 0 et 1, opt-in `diematic3_room_influence_write` et lecture avancée active. La mesure existante `sensor.zone_c_room_influence` ne change pas. La commande `number.zone_c_room_influence_set` utilise une disponibilité dédiée et n'affiche jamais une valeur optimiste.
+Une relecture concordante dans le créneau maître, un envoi unique puis une relecture indépendante sont nécessaires. Ordre retenu, lecture invalide, donnée périmée, conflit, ou absence d'accusé ne déclenchent pas de réessai. Un doute bloque les écritures jusqu'au redémarrage ; consulter le panneau avant de réarmer. Un changement demeure persistant dans la chaudière, même après redémarrage de la passerelle ; rétablir 0 à la fin de l'essai, avec confirmation. La validation sur bus réel et le déploiement restent soumis à l'accord du propriétaire.

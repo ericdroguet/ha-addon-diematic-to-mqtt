@@ -1,8 +1,9 @@
 """Optional Sofrel S500 p.4 probe for Diematic 3.
-Installer settings in this module expose guarded writes only for registers 678 and 266; published values come from reads.
+Installer settings in this module expose guarded writes only for registers 678, 266 and opt-in 668; published values come from reads.
 Reject invalid words; isolate failures and retry with bounded backoff.
 """
 import time
+import threading
 
 # address, entity id, label, raw min, raw max, divisor, unit
 SETTINGS = (
@@ -106,6 +107,101 @@ class AdvancedProbe:
         self.expected_band = None
         self.band_deadline = None
         self.band_write_blocked = False
+        # Manual 0/1 trial only. Nothing is written at startup.
+        self.influence_enabled = False
+        self.influence_lock = threading.RLock()
+        self.influence_pending = None
+        self.influence_expected = None
+        self.influence_deadline = None
+        self.influence_ack = False
+        self.influence_blocked = False
+
+    def can_write_influence(self):
+        item = self.values.get(668)
+        return (self.enabled and self.influence_enabled and not self.stopped
+                and not self.influence_blocked and self.influence_pending is None
+                and self.influence_expected is None and self.expected_band is None
+                and self.expected_max is None and self.band_queued_at is None and item is not None
+                and time.monotonic() - item[1] < 150
+                and type(item[0]) is int and item[0] in (0, 1))
+
+    def queue_influence(self, payload, logger):
+        try:
+            value = float(payload)
+        except (ValueError, TypeError, OverflowError):
+            return False
+        with self.influence_lock:
+            if value not in (0, 1) or not self.can_write_influence():
+                return False
+            self.influence_pending = (int(value), self.values[668][0], time.monotonic())
+            return True
+
+    def cancel_influence(self):
+        # An order not yet sent must not survive a lost connection.
+        with self.influence_lock:
+            self.influence_pending = None
+
+    def apply_influence(self, interface, regulator, logger, master_time):
+        """One guarded bus transaction, never a generic arbitrary register write."""
+        with self.influence_lock:
+            if self.influence_pending is None:
+                return False
+            target, before, queued = self.influence_pending
+            if time.monotonic() - queued > 30:
+                self.influence_pending = None
+                return False
+            if time.time() - master_time > 0.6:
+                return False
+            self.influence_pending = None
+            if not self.can_write_influence() or self.values[668][0] != before:
+                return False
+            try:
+                reply = interface.masterReadAnalog(regulator, 668, 1, timeout=0.75)
+                actual = reply.get(668) if isinstance(reply, dict) else None
+            except Exception:
+                actual = None
+            if decode(668, actual) is None:
+                self.influence_blocked = True
+                self.values.pop(668, None)
+                logger.warning("Influence C: invalid preflight, no write")
+                return False
+            self.values[668] = (actual, time.monotonic())
+            if actual != before or time.time() - master_time > 1.4:
+                logger.warning("Influence C: changed readback or insufficient window, no write")
+                return False
+            if actual == target:
+                return False
+            self.influence_expected = target
+            self.influence_deadline = time.monotonic() + CONFIRM_TIMEOUT
+            self.influence_ack = False
+            self.values.pop(668, None)
+            try:
+                self.influence_ack = bool(interface.masterWriteAnalog(regulator, 668, [target]))
+            except Exception:
+                logger.exception("Influence C: write outcome unknown")
+            if not self.influence_ack:
+                self.influence_blocked = True
+            return True
+
+    def verify_influence(self, interface, regulator, logger):
+        with self.influence_lock:
+            expected = self.influence_expected
+            if expected is None:
+                return
+            try:
+                reply = interface.masterReadAnalog(regulator, 668, 1, timeout=0.75)
+                actual = reply.get(668) if isinstance(reply, dict) else None
+            except Exception:
+                actual = None
+            self.influence_expected = self.influence_deadline = None
+            if decode(668, actual) is not None:
+                self.values[668] = (actual, time.monotonic())
+            if self.influence_ack and actual == expected:
+                logger.info("Influence C confirmed by readback: %s", actual)
+            else:
+                self.influence_blocked = True
+                logger.warning("Influence C not confirmed: expected %s, actual %s; writes blocked", expected, actual)
+            self.influence_ack = False
 
     def can_write_band(self):
         item = self.experimental_values.get(266)
@@ -208,6 +304,18 @@ class AdvancedProbe:
                 if time.time() - master_time <= 1.0:
                     self.verify_band(interface, regulator, logger)
                 return
+        if self.influence_expected is not None:
+            if stamp >= self.influence_deadline:
+                with self.influence_lock:
+                    self.influence_expected = self.influence_deadline = None
+                    self.influence_ack = False
+                    self.influence_blocked = True
+                    self.values.pop(668, None)
+                logger.warning("Influence C readback expired; writes blocked")
+            else:
+                if time.time() - master_time <= 1.0:
+                    self.verify_influence(interface, regulator, logger)
+                return
         if time.time() - master_time > 1.0:
             return
         if stamp < self.next_read:
@@ -309,4 +417,7 @@ class AdvancedProbe:
             root = f"advanced/{address}"
             result[root] = v or ""
             result[root+"/availability"] = "Online" if v is not None else "Offline"
+        with self.influence_lock:
+            result["advanced/668/write_availability"] = (
+                "Online" if online and self.can_write_influence() else "Offline")
         return result
