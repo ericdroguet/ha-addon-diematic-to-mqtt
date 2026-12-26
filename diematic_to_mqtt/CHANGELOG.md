@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.22 (candidat)
+
+- Commande manuelle facultative de l’influence d’ambiance C (668, 0/1 uniquement pour cet essai), désactivée par défaut. Prélecture concordante, une écriture dans le créneau maître existant, accusé puis relecture ; blocage en cas de doute. Aucun ordre conservé ou rejoué ni réglage automatique. Aucun changement de programme, de protection, de température ni des autres registres.
+
 ## 1.1.21
 
 - Protocole d’essai C version 2. Une consigne native contradictoire effectivement lue retire l’attribution, même si le reste du relevé échoue. Le pont conserve cette décision lorsque la valeur antérieure réapparaît. Les valeurs sentinelles signalent une mesure indisponible.

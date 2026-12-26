@@ -268,6 +268,8 @@ def sendDiscoveryMessages():
 		if self_advanced_write_enabled():
 			hassio.addNumber('trial_valve_band_set', "Bande V3V - réglage manuel", 'advanced/266', 'advanced/266/set', 4, 16, 1, "K", shortAvailabilityTopic='advanced/266/availability')
 			hassio.addNumber('boiler_max_temp_set', "Maximum chaudière - réglage", 'advanced/678', 'advanced/678/set', 70, 80, 1, "°C", shortAvailabilityTopic='advanced/678/availability')
+			if panel.advanced_probe.influence_enabled:
+				hassio.addNumber('zone_c_room_influence_set', "Influence ambiance C - essai manuel (0/1)", 'advanced/668', 'advanced/668/set', 0, 1, 1, None, shortAvailabilityTopic='advanced/668/write_availability')
 
 	#hot water
 	hassio.addBinarySensor('hot_water_pump',"Pompe ECS",None,'hotWater/pump',"1","0");	
@@ -332,6 +334,7 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 	# Invalidate retained diagnostics until the next successful refresh.
 	if regulatorType == 'Diematic3':
 		client.publish(f'{mqttTopicPrefix}/{ECS_PRIORITY_AVAILABILITY}', OFFLINE, 1, True)
+		client.publish(f'{mqttTopicPrefix}/advanced/668/write_availability', OFFLINE, 1, True)
 		for address in (427, 428):
 			client.publish(f'{mqttTopicPrefix}/diagnostic/{address}/availability', OFFLINE, 1, True)
 		for address, *_ in SETTINGS + EXPERIMENTAL_SETTINGS + RETIRED_SETTINGS:
@@ -347,6 +350,7 @@ def on_disconnect(client, userdata, flags, reason_code, properties=None):
 	client.brokerConnected=False;
 	logger.error('Disconnected from MQTT broker');
 	if regulatorType == 'Diematic3':
+		panel.advanced_probe.cancel_influence()
 		panel.ecs_priority.invalidate(modbus=False)
 	
 def modeSet(client, userdata, message):
@@ -426,6 +430,11 @@ def paramSet(client, userdata, message):
 		elif message.topic == mqttTopicPrefix + '/' + ECS_PRIORITY_COMMAND:
 			if regulatorType != 'Diematic3' or not panel.availability or not panel.ecs_priority.enqueue(message.payload, message.retain):
 				logger.info('ECS priority command not queued (not needed or unavailable)')
+		elif message.topic == mqttTopicPrefix + '/advanced/668/set':
+			if self_advanced_write_enabled() and panel.advanced_probe.influence_enabled and not message.retain:
+				panel.request_room_influence(message.payload)
+			else:
+				logger.warning('Influence C command ignored (retained or unavailable)')
 		elif message.topic == mqttTopicPrefix + '/advanced/678/set':
 			if self_advanced_write_enabled() and not message.retain:
 				panel.request_boiler_max_temp(message.payload)
@@ -518,6 +527,7 @@ if __name__ == '__main__':
 		
 		if regulatorType == 'Diematic3':
 			panel.advanced_probe.enabled = config.getboolean('Boiler','advancedRead',fallback=False)
+			panel.advanced_probe.influence_enabled = config.getboolean('Boiler','roomInfluenceWrite',fallback=False)
 			panel.verified_circuit_c = config.getboolean('Boiler','verifiedCircuitC',fallback=False)
 			panel.ecs_priority.enabled = config.getboolean('Boiler','ecsPriorityWrite',fallback=False)
 			panel.ecs_priority.configure_override('/data/ecs_priority_override.json',
