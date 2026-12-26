@@ -355,6 +355,7 @@ def on_disconnect(client, userdata, flags, reason_code, properties=None):
 	logger.error('Disconnected from MQTT broker');
 	if regulatorType == 'Diematic3':
 		panel.advanced_probe.cancel_influence()
+		panel.outdoor_frost.cancel()
 		panel.ecs_priority.invalidate(modbus=False)
 	
 def modeSet(client, userdata, message):
@@ -439,6 +440,9 @@ def paramSet(client, userdata, message):
 				panel.request_room_influence(message.payload)
 			else:
 				logger.warning('Influence C command ignored (retained or unavailable)')
+		elif message.topic == mqttTopicPrefix + '/advanced/9/set':
+			if not self_advanced_write_enabled() or not panel.outdoor_frost.queue(panel, message):
+				logger.warning('HORS GEL EXT: commande ignorée')
 		elif message.topic == mqttTopicPrefix + '/advanced/677/set':
 			if (not self_advanced_write_enabled() or not panel.availability or message.retain
 				or getattr(message, 'dup', False) or not panel.advanced_probe.queue_minimum(message.payload)):
@@ -535,6 +539,7 @@ if __name__ == '__main__':
 		
 		if regulatorType == 'Diematic3':
 			panel.advanced_probe.enabled = config.getboolean('Boiler','advancedRead',fallback=False)
+			panel.outdoor_frost.enabled = config.getboolean('Boiler','outdoorFrostRestore',fallback=False)
 			panel.advanced_probe.minimum_enabled = config.getboolean('Boiler','minimumWrite',fallback=False)
 			panel.advanced_probe.influence_enabled = config.getboolean('Boiler','roomInfluenceWrite',fallback=False)
 			panel.verified_circuit_c = config.getboolean('Boiler','verifiedCircuitC',fallback=False)

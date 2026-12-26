@@ -8,6 +8,7 @@ import time,datetime,pytz
 from enum import IntEnum
 from Diematic import Diematic,DDREGISTER
 from advanced_settings import AdvancedProbe
+from outdoor_frost import OutdoorFrost
 from ecs_priority import EcsPriority
 
 #definition for state machine used for modBus data exchange
@@ -28,6 +29,7 @@ class Diematic3Panel(Diematic):
 		#state machine initialisation
 		self.busStatus=DDModBusStatus.INIT;
 		self.advanced_probe = AdvancedProbe()
+		self.outdoor_frost = OutdoorFrost()
 		self.ecs_priority = EcsPriority()
 		self.last_complete_read_at = None
 		self.circuit_commands = CircuitCommands(trial_path="/data/circuit_c_trial.json")
@@ -125,6 +127,8 @@ class Diematic3Panel(Diematic):
 
 		#print('==========================================')
 		self.registers.update(scan)
+		if hasattr(self, "outdoor_frost"):
+			self.outdoor_frost.observe(scan, self.logger)
 		self.last_complete_read_at = time.time()
 		self.circuit_scan_complete = True
 		self.ecs_priority.observe_poll(self.registers, self.last_complete_read_at)
@@ -365,13 +369,15 @@ class Diematic3Panel(Diematic):
 								circuit_cycle = True
 								self.refreshRequest = True
 
-						# Manual 677 or 668 only after the existing ECS/C master-window work.
+						# Manual 9, 677 or 668 only after the existing ECS/C master-window work.
 						if (not ecs_priority_cycle and not circuit_cycle and self.availability and self.regUpdateRequest.empty()
 							and self.circuit_commands.trial.state in ("idle", "restored")
 							and self.circuit_commands.pending is None and self.circuit_commands.owner is None
 							and self.zoneCModeUpdateRequest.empty() and self.zoneAModeUpdateRequest.empty()
 							and self.zoneBModeUpdateRequest.empty() and self.hotWaterModeUpdateRequest.empty()):
-							if self.advanced_probe.apply_minimum(self.modBusInterface, self.regulatorAddress, self.logger, self.masterTime):
+							if self.outdoor_frost.apply(self):
+								self.refreshRequest = True
+							elif self.advanced_probe.apply_minimum(self.modBusInterface, self.regulatorAddress, self.logger, self.masterTime):
 								self.refreshRequest = True
 							elif self.advanced_probe.apply_influence(self.modBusInterface, self.regulatorAddress, self.logger, self.masterTime):
 								self.refreshRequest = True
@@ -411,6 +417,7 @@ class Diematic3Panel(Diematic):
 							else:
 								#Cancel Master Slave Synchro Flag in case of error
 								self.advanced_probe.cancel_influence()
+								self.outdoor_frost.cancel()
 								self.ecs_priority.invalidate()
 								self.logger.warning('ModBus Master Slave Synchro Error');
 								self.masterSlaveSynchro=False;

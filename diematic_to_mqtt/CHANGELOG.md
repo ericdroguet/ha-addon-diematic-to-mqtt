@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.24
+
+- Retour manuel de HORS GEL EXT. de +10 à +3 °C sur CTRL 1422 uniquement. Option diematic3_frost_restore désactivée par défaut. Aucun ordre au démarrage. Contrôle avant écriture et relecture sur le cycle complet suivant, sans nouvelle tentative.
+
 ## 1.1.23
 
 - Minimum chaudière manuel (677), plage 30 à 50 °C, désactivé par défaut. Prélecture, écriture unique et relecture indépendante.
