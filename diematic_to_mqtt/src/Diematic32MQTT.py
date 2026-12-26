@@ -268,6 +268,8 @@ def sendDiscoveryMessages():
 		if self_advanced_write_enabled():
 			hassio.addNumber('trial_valve_band_set', "Bande V3V - réglage manuel", 'advanced/266', 'advanced/266/set', 4, 16, 1, "K", shortAvailabilityTopic='advanced/266/availability')
 			hassio.addNumber('boiler_max_temp_set', "Maximum chaudière - réglage", 'advanced/678', 'advanced/678/set', 70, 80, 1, "°C", shortAvailabilityTopic='advanced/678/availability')
+			if panel.advanced_probe.minimum_enabled:
+				hassio.addNumber('boiler_min_temp_set', "Minimum chaudière - réglage", 'advanced/677', 'advanced/677/set', 30, 50, 1, "°C", shortAvailabilityTopic='advanced/677/write_availability')
 			if panel.advanced_probe.influence_enabled:
 				hassio.addNumber('zone_c_room_influence_set', "Influence ambiance C - essai manuel (0/1)", 'advanced/668', 'advanced/668/set', 0, 1, 1, None, shortAvailabilityTopic='advanced/668/write_availability')
 
@@ -334,6 +336,8 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 	# Invalidate retained diagnostics until the next successful refresh.
 	if regulatorType == 'Diematic3':
 		client.publish(f'{mqttTopicPrefix}/{ECS_PRIORITY_AVAILABILITY}', OFFLINE, 1, True)
+		if panel.advanced_probe.minimum_enabled:
+			client.publish(f'{mqttTopicPrefix}/advanced/677/write_availability', OFFLINE, 1, True)
 		client.publish(f'{mqttTopicPrefix}/advanced/668/write_availability', OFFLINE, 1, True)
 		for address in (427, 428):
 			client.publish(f'{mqttTopicPrefix}/diagnostic/{address}/availability', OFFLINE, 1, True)
@@ -435,6 +439,10 @@ def paramSet(client, userdata, message):
 				panel.request_room_influence(message.payload)
 			else:
 				logger.warning('Influence C command ignored (retained or unavailable)')
+		elif message.topic == mqttTopicPrefix + '/advanced/677/set':
+			if (not self_advanced_write_enabled() or not panel.availability or message.retain
+				or getattr(message, 'dup', False) or not panel.advanced_probe.queue_minimum(message.payload)):
+				logger.warning('Minimum chaudière: commande ignorée')
 		elif message.topic == mqttTopicPrefix + '/advanced/678/set':
 			if self_advanced_write_enabled() and not message.retain:
 				panel.request_boiler_max_temp(message.payload)
@@ -527,6 +535,7 @@ if __name__ == '__main__':
 		
 		if regulatorType == 'Diematic3':
 			panel.advanced_probe.enabled = config.getboolean('Boiler','advancedRead',fallback=False)
+			panel.advanced_probe.minimum_enabled = config.getboolean('Boiler','minimumWrite',fallback=False)
 			panel.advanced_probe.influence_enabled = config.getboolean('Boiler','roomInfluenceWrite',fallback=False)
 			panel.verified_circuit_c = config.getboolean('Boiler','verifiedCircuitC',fallback=False)
 			panel.ecs_priority.enabled = config.getboolean('Boiler','ecsPriorityWrite',fallback=False)
@@ -598,23 +607,3 @@ if __name__ == '__main__':
 		logger.info('Stopped by KeyboardInterrupt');
 	except BaseException as exc:	
 		logger.exception(exc);
-
-
-			
-
-
-
-	
-		
-
-  
-
-
-
-
-
-
-
-
-
-

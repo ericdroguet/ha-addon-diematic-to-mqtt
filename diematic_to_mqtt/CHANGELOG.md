@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.23
+
+- Minimum chaudière manuel (677), plage 30 à 50 °C, désactivé par défaut. Prélecture, écriture unique et relecture indépendante.
+
 ## 1.1.22 (candidat)
 
 - Commande manuelle facultative de l’influence d’ambiance C (668, 0/1 uniquement pour cet essai), désactivée par défaut. Prélecture concordante, une écriture dans le créneau maître existant, accusé puis relecture ; blocage en cas de doute. Aucun ordre conservé ou rejoué ni réglage automatique. Aucun changement de programme, de protection, de température ni des autres registres.

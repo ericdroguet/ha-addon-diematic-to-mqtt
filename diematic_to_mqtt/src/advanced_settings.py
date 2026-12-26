@@ -1,5 +1,5 @@
 """Optional Sofrel S500 p.4 probe for Diematic 3.
-Installer settings in this module expose guarded writes only for registers 678, 266 and opt-in 668; published values come from reads.
+Installer settings in this module expose guarded writes only for registers 677 (opt-in), 678, 266 and opt-in 668; published values come from reads.
 Reject invalid words; isolate failures and retry with bounded backoff.
 """
 import time
@@ -116,9 +116,91 @@ class AdvancedProbe:
         self.influence_ack = False
         self.influence_blocked = False
 
+        self.minimum_enabled = False
+        self.minimum_pending = self.minimum_expected = None
+        self.minimum_blocked = False
+
+    def can_write_minimum(self):
+        item = self.values.get(677)
+        return (self.enabled and self.minimum_enabled and not self.stopped
+                and not self.minimum_blocked and self.minimum_pending is None
+                and self.minimum_expected is None and self.influence_pending is None
+                and self.influence_expected is None and self.expected_band is None
+                and self.band_queued_at is None and self.expected_max is None
+                and item is not None and time.monotonic() - item[1] < 150
+                and decode(677, item[0]) is not None)
+
+    def queue_minimum(self, payload):
+        try:
+            value = float(payload)
+        except (ValueError, TypeError, OverflowError):
+            return False
+        with self.influence_lock:
+            if not (30 <= value <= 50 and value.is_integer() and self.can_write_minimum()):
+                return False
+            self.minimum_pending = (int(value) * 10, self.values[677][0], time.monotonic())
+            return True
+
+    @staticmethod
+    def _read_minimum(interface, regulator):
+        try:
+            result = interface.masterReadAnalog(regulator, 677, 1, timeout=0.75)
+            word = result.get(677) if isinstance(result, dict) else None
+            if decode(677, word) is not None:
+                return word
+        except Exception:
+            pass
+        return None
+
+    def apply_minimum(self, interface, regulator, logger, master_time):
+        with self.influence_lock:
+            if self.minimum_pending is None or time.time() - master_time > 0.6:
+                return False
+            target, before, queued = self.minimum_pending
+            self.minimum_pending = None
+            if (time.monotonic() - queued > 30 or not self.can_write_minimum()
+                    or self.values[677][0] != before or target not in range(300, 501, 10)):
+                return False
+            actual = self._read_minimum(interface, regulator)
+            if actual is None:
+                self.values.pop(677, None)
+                self.minimum_blocked = True
+                logger.warning("677 invalid preflight, minimum write blocked")
+                return False
+            self.values[677] = (actual, time.monotonic())
+            if actual != before or actual == target or time.time() - master_time > 1.4:
+                return False
+            self.values.pop(677, None)
+            self.minimum_expected = (target, time.monotonic() + CONFIRM_TIMEOUT)
+            try:
+                if not interface.masterWriteAnalog(regulator, 677, [target]):
+                    self.minimum_blocked = True
+            except Exception:
+                self.minimum_blocked = True
+                logger.exception("677 write outcome unknown")
+            return True
+
+    def verify_minimum(self, interface, regulator, logger, master_time):
+        with self.influence_lock:
+            target, deadline = self.minimum_expected
+            actual = None
+            if time.monotonic() < deadline:
+                if time.time() - master_time > 1.0:
+                    return
+                actual = self._read_minimum(interface, regulator)
+            self.minimum_expected = None
+            if actual is not None:
+                self.values[677] = (actual, time.monotonic())
+            if actual != target or self.minimum_blocked:
+                self.minimum_blocked = True
+                logger.warning("677 unconfirmed: requested %s, read %s, writes blocked", target, actual)
+            else:
+                logger.info("677 minimum confirmed by readback: %s", actual)
+
     def can_write_influence(self):
         item = self.values.get(668)
         return (self.enabled and self.influence_enabled and not self.stopped
+                and self.minimum_pending is None and self.minimum_expected is None
                 and not self.influence_blocked and self.influence_pending is None
                 and self.influence_expected is None and self.expected_band is None
                 and self.expected_max is None and self.band_queued_at is None and item is not None
@@ -140,6 +222,7 @@ class AdvancedProbe:
         # An order not yet sent must not survive a lost connection.
         with self.influence_lock:
             self.influence_pending = None
+            self.minimum_pending = None
 
     def apply_influence(self, interface, regulator, logger, master_time):
         """One guarded bus transaction, never a generic arbitrary register write."""
@@ -304,6 +387,9 @@ class AdvancedProbe:
                 if time.time() - master_time <= 1.0:
                     self.verify_band(interface, regulator, logger)
                 return
+        if self.minimum_expected is not None:
+            self.verify_minimum(interface, regulator, logger, master_time)
+            return
         if self.influence_expected is not None:
             if stamp >= self.influence_deadline:
                 with self.influence_lock:
@@ -418,6 +504,9 @@ class AdvancedProbe:
             result[root] = v or ""
             result[root+"/availability"] = "Online" if v is not None else "Offline"
         with self.influence_lock:
+            if self.minimum_enabled:
+                result["advanced/677/write_availability"] = (
+                    "Online" if online and self.can_write_minimum() else "Offline")
             result["advanced/668/write_availability"] = (
                 "Online" if online and self.can_write_influence() else "Offline")
         return result

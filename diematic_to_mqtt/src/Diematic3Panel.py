@@ -365,13 +365,15 @@ class Diematic3Panel(Diematic):
 								circuit_cycle = True
 								self.refreshRequest = True
 
-						# Manual 668 only after the existing ECS/C master-window work.
+						# Manual 677 or 668 only after the existing ECS/C master-window work.
 						if (not ecs_priority_cycle and not circuit_cycle and self.availability and self.regUpdateRequest.empty()
 							and self.circuit_commands.trial.state in ("idle", "restored")
 							and self.circuit_commands.pending is None and self.circuit_commands.owner is None
 							and self.zoneCModeUpdateRequest.empty() and self.zoneAModeUpdateRequest.empty()
 							and self.zoneBModeUpdateRequest.empty() and self.hotWaterModeUpdateRequest.empty()):
-							if self.advanced_probe.apply_influence(self.modBusInterface, self.regulatorAddress, self.logger, self.masterTime):
+							if self.advanced_probe.apply_minimum(self.modBusInterface, self.regulatorAddress, self.logger, self.masterTime):
+								self.refreshRequest = True
+							elif self.advanced_probe.apply_influence(self.modBusInterface, self.regulatorAddress, self.logger, self.masterTime):
 								self.refreshRequest = True
 
 						#update registers, todo condition for refresh launch
