@@ -8,6 +8,7 @@ import DDModbus,Diematic3Panel,Diematic4Panel,DiematicDeltaPanel,Hassio
 import paho.mqtt.client as mqtt
 import json
 from diagnostics import OUTPUTS, diagnostic_messages, raw_snapshot
+from ab_diagnostic import TOPIC as AB_DIAGNOSTIC_TOPIC
 from advanced_settings import SETTINGS, EXPERIMENTAL_SETTINGS, RETIRED_SETTINGS, decode
 from circuit_c_commands import TOPIC_SUFFIX, REGISTERS, permanent_day
 from ecs_override import COMMAND as ECS_OVERRIDE_COMMAND
@@ -195,6 +196,8 @@ def diematicPublish(self):
 			buffer.update(topic, value)
 		for topic, value in self.advanced_probe.messages(self.availability).items():
 			buffer.update(topic, value)
+		for topic, value in self.advanced_probe.ab_diagnostic.messages(self.availability).items():
+			buffer.update(topic, value)
 		if self.ecs_priority.exposes_number():
 			actual = self.registers.get(ECS_PRIORITY_ADDRESS) if self.availability else None
 			buffer.update(ECS_PRIORITY_TOPIC + "/confirmed", str(actual) if type(actual) is int and actual in (0, 1) else "")
@@ -250,6 +253,7 @@ def sendDiscoveryMessages():
 	# Diematic 3 output commands, not physical feedback.
 	if regulatorType == 'Diematic3':
 		hassio.addSensor('diematic_read_confirmation', 'Diematic dernière lecture confirmée', None, 'diagnostic/readConfirmation', '{{ value_json.read_at }}', None, jsonAttributes=True)
+		hassio.addSensor('diematic_ab_tpc_diagnostic', 'Diematic3 A/B et TPC — diagnostic lecture seule', None, AB_DIAGNOSTIC_TOPIC, '{{ value_json.read_at }}', None, shortAvailabilityTopic=AB_DIAGNOSTIC_TOPIC+'/availability', jsonAttributes=True)
 		for address, bit, object_id, label, topic, device_class in OUTPUTS:
 			hassio.addBinarySensor(object_id, label, device_class, topic, '1', '0',
 				enabled_by_default=True, shortAvailabilityTopic=f'diagnostic/{address}/availability')
@@ -339,6 +343,7 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 		if panel.advanced_probe.minimum_enabled:
 			client.publish(f'{mqttTopicPrefix}/advanced/677/write_availability', OFFLINE, 1, True)
 		client.publish(f'{mqttTopicPrefix}/advanced/668/write_availability', OFFLINE, 1, True)
+		client.publish(f'{mqttTopicPrefix}/{AB_DIAGNOSTIC_TOPIC}/availability', OFFLINE, 1, True)
 		for address in (427, 428):
 			client.publish(f'{mqttTopicPrefix}/diagnostic/{address}/availability', OFFLINE, 1, True)
 		for address, *_ in SETTINGS + EXPERIMENTAL_SETTINGS + RETIRED_SETTINGS:
@@ -539,6 +544,7 @@ if __name__ == '__main__':
 		
 		if regulatorType == 'Diematic3':
 			panel.advanced_probe.enabled = config.getboolean('Boiler','advancedRead',fallback=False)
+			panel.advanced_probe.ab_diagnostic.enabled = panel.advanced_probe.enabled
 			panel.outdoor_frost.enabled = config.getboolean('Boiler','outdoorFrostRestore',fallback=False)
 			panel.advanced_probe.minimum_enabled = config.getboolean('Boiler','minimumWrite',fallback=False)
 			panel.advanced_probe.influence_enabled = config.getboolean('Boiler','roomInfluenceWrite',fallback=False)

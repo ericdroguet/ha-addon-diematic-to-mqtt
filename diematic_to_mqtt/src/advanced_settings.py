@@ -4,6 +4,7 @@ Reject invalid words; isolate failures and retry with bounded backoff.
 """
 import time
 import threading
+from ab_diagnostic import ABDiagnostic
 
 # address, entity id, label, raw min, raw max, divisor, unit
 SETTINGS = (
@@ -99,6 +100,8 @@ class AdvancedProbe:
         self.block_retry_at = {}
         self.experimental_failures = {}
         self.experimental_retry_at = {}
+        self.ab_diagnostic = ABDiagnostic()
+        self.ab_turn = True
         self.experimental_values = {}
         self.experimental_index = 0
         self.experimental_next = 0.0
@@ -364,6 +367,7 @@ class AdvancedProbe:
     def poll(self, interface, regulator, core, logger, master_time):
         if not self.enabled:
             return
+        self.ab_diagnostic.observe_core(core)
         # Core values are independent of the optional block probes.
         stamp = time.monotonic()
         for address in EXPERIMENTAL_CORE:
@@ -456,6 +460,13 @@ class AdvancedProbe:
         now = time.monotonic()
         if now < self.experimental_next or time.time() - master_time > 1.0:
             return
+        # Alternate one diagnostic block with legacy experimental reads;
+        # the aggregate budget remains at most one read per 60 s.
+        if self.ab_turn and self.ab_diagnostic.poll(interface, regulator, logger):
+            self.ab_turn = False
+            self.experimental_next = now + EXPERIMENTAL_INTERVAL
+            return
+        self.ab_turn = True
         for _ in EXPERIMENTAL_READ:
             address = EXPERIMENTAL_READ[self.experimental_index]
             self.experimental_index = (self.experimental_index + 1) % len(EXPERIMENTAL_READ)

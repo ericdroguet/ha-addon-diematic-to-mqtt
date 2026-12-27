@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.25
+
+- Diagnostic A/B et TPC en lecture seule sur Diematic 3 CTRL 1422 avec `diematic3_advanced_read` activé. Lectures 289–292 et 615–617 alternées dans le budget expérimental existant, valeurs brutes conservées, aucune nouvelle commande ni écriture.
+
 ## 1.1.24
 
 - Retour manuel de HORS GEL EXT. de +10 à +3 °C sur CTRL 1422 uniquement. Option diematic3_frost_restore désactivée par défaut. Aucun ordre au démarrage. Contrôle avant écriture et relecture sur le cycle complet suivant, sans nouvelle tentative.

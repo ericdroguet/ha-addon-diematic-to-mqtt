@@ -123,3 +123,8 @@ Une relecture concordante dans le créneau maître, un envoi unique puis une rel
 ## 1.1.23 — MIN.CHAUD.
 
 Diematic 3 GT 120/220, notice 300001509-001-02 p. 26. Registre 677 en dixièmes, 30 à 50 °C par pas de 1. Activer diematic3_advanced_read et diematic3_minimum_write. Commande manuelle advanced/677/set, sans rétention. Aucun ordre au démarrage.
+
+
+## 1.1.25 — diagnostic A/B et TPC, lecture seule
+
+Table Sofrel S500 page 4 : 289–292, TPC jour/nuit A/B (15–90 °C, /10) et 615/617, températures calculées A/B (/10). Le diagnostic restitue aussi les mots bas déjà lus, notamment modes et commandes de pompe 427/428 bit 4. Les registres bas A/B sont des candidats de comparaison, pas une preuve de configuration physique. Un mot 0 ou 65535 hors plage TPC reste brut ; l'encodage de NON n'est pas affirmé. Deux blocs alternés avec les sondages expérimentaux précédents, au maximum un sondage expérimental toutes les 60 s dans la fenêtre maître existante. Les échecs sont isolés avec recul. La lecture confirmée principale et les écritures existantes ne changent pas. `sensor.diematic_ab_tpc_diagnostic` est une télémétrie sans topic de commande, avec dates séparées des acquisitions.
