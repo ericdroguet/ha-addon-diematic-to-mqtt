@@ -417,6 +417,7 @@ class Diematic3Panel(Diematic):
 							else:
 								#Cancel Master Slave Synchro Flag in case of error
 								self.advanced_probe.cancel_influence()
+								self.advanced_probe.ab_diagnostic.invalidate()
 								self.outdoor_frost.cancel()
 								self.ecs_priority.invalidate()
 								self.logger.warning('ModBus Master Slave Synchro Error');
@@ -425,6 +426,7 @@ class Diematic3Panel(Diematic):
 				if ((time.time()-self.lastSynchroTimestamp) > self.refreshPeriod + VALIDITY_TIME):
 					#log
 					self.logger.warning('Synchro timeout');
+					self.advanced_probe.ab_diagnostic.invalidate()
 					self.ecs_priority.invalidate()
 					#init regulator register
 					self.initAttributes();
