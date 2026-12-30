@@ -1,0 +1,26 @@
+{
+  "site": "secondary-demo",
+  "source": "smart-tc-demo",
+  "status": "ok",
+  "basis": "oil_input_kwh",
+  "day_zone": "Europe/Paris",
+  "observed_at": "2026-03-30T06:00:00+02:00",
+  "readings": [
+    {
+      "day": "2026-03-28",
+      "start": "2026-03-28T00:00:00+01:00",
+      "end": "2026-03-29T00:00:00+01:00",
+      "heating_kwh": 100,
+      "dhw_kwh": 20,
+      "zero_confirmed": false
+    },
+    {
+      "day": "2026-03-29",
+      "start": "2026-03-29T00:00:00+01:00",
+      "end": "2026-03-30T00:00:00+02:00",
+      "heating_kwh": 80,
+      "dhw_kwh": 0,
+      "zero_confirmed": true
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+# Exemple pour une instance de laboratoire ou dédiée au site secondaire.
+command_line:
+  - sensor:
+      name: Fioul secondaire démo
+      unique_id: fuel_ledger_secondary_demo
+      command: >-
+        cd /config/fuel-ledger-prototype &&
+        python3 -m smart_tc_fuel_ledger
+        --config /config/fuel-ledger-secondary/site.json
+        --db /config/fuel-ledger-secondary/fuel.sqlite report
+        || printf '%s\n' '{"quality":"degraded","source_status":"unavailable","stock_state":"unavailable","alerts":["data_unavailable"]}'
+      scan_interval: 900
+      value_template: "{{ value_json.quality }}"
+      json_attributes:
+        - day_zone
+        - stock_as_of
+        - target_stock_as_of
+        - stock_state
+        - stock_basis
+        - estimated_stock_l
+        - estimated_stock_low_l
+        - estimated_stock_high_l
+        - estimated_days_to_reserve
+        - estimated_days_to_order
+        - daily
+        - monthly
+        - annual
+        - kwh_per_l_assumption
+        - rolling_l_per_day
+        - stock_coverage
+        - deliveries
+        - source_status
+        - observed_at
+        - retry_at
+        - alerts
+
+template:
+  - binary_sensor:
+      - name: Fioul secondaire alerte données
+        unique_id: fuel_ledger_secondary_demo_data_alert
+        device_class: problem
+        state: >-
+          {{ states('sensor.fioul_secondaire_demo') in ['unavailable', 'unknown']
+             or 'data_unavailable' in (state_attr('sensor.fioul_secondaire_demo', 'alerts') or []) }}
+      - name: Fioul secondaire alerte stock
+        unique_id: fuel_ledger_secondary_demo_stock_alert
+        device_class: problem
+        availability: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_stock_low_l') is number }}"
+        state: >-
+          {% set alerts = state_attr('sensor.fioul_secondaire_demo', 'alerts') or [] %}
+          {{ 'critical_stock' in alerts or 'order_threshold' in alerts
+             or 'negative_balance' in alerts or 'low_autonomy' in alerts }}
+  - sensor:
+      - name: Stock fioul secondaire dernière clôture
+        unique_id: fuel_ledger_secondary_demo_stock
+        unit_of_measurement: "L"
+        availability: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_stock_l') is number }}"
+        state: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_stock_l') }}"
+      - name: Autonomie fioul secondaire estimée
+        unique_id: fuel_ledger_secondary_demo_autonomy
+        unit_of_measurement: "d"
+        availability: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_days_to_reserve') is number }}"
+        state: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_days_to_reserve') }}"
+      - name: Fioul secondaire délai seuil de commande
+        unique_id: fuel_ledger_secondary_demo_order_days
+        unit_of_measurement: "d"
+        availability: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_days_to_order') is number }}"
+        state: "{{ state_attr('sensor.fioul_secondaire_demo', 'estimated_days_to_order') }}"
+      - name: Fioul secondaire chauffage journalier
+        unique_id: fuel_ledger_secondary_demo_daily_heating
+        unit_of_measurement: "kWh"
+        availability: "{{ (state_attr('sensor.fioul_secondaire_demo', 'daily') or {}).get('heating_kwh') is number }}"
+        state: "{{ (state_attr('sensor.fioul_secondaire_demo', 'daily') or {}).get('heating_kwh') }}"
+      - name: Fioul secondaire ECS journalier
+        unique_id: fuel_ledger_secondary_demo_daily_dhw
+        unit_of_measurement: "kWh"
+        availability: "{{ (state_attr('sensor.fioul_secondaire_demo', 'daily') or {}).get('dhw_kwh') is number }}"
+        state: "{{ (state_attr('sensor.fioul_secondaire_demo', 'daily') or {}).get('dhw_kwh') }}"
+      - name: Fioul secondaire total mensuel
+        unique_id: fuel_ledger_secondary_demo_month
+        unit_of_measurement: "kWh"
+        availability: "{{ (state_attr('sensor.fioul_secondaire_demo', 'monthly') or {}).get('total_kwh') is number }}"
+        state: "{{ (state_attr('sensor.fioul_secondaire_demo', 'monthly') or {}).get('total_kwh') }}"
+      - name: Fioul secondaire total annuel
+        unique_id: fuel_ledger_secondary_demo_year
+        unit_of_measurement: "kWh"
+        availability: "{{ (state_attr('sensor.fioul_secondaire_demo', 'annual') or {}).get('total_kwh') is number }}"
+        state: "{{ (state_attr('sensor.fioul_secondaire_demo', 'annual') or {}).get('total_kwh') }}"
