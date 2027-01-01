@@ -24,7 +24,9 @@ Toute proposition de code doit être isolée sur une branche/PR. Pas de modifica
 ## Accusés de réception demandés
 
 - [x] ChatGPT — 3 décembre 2026 : confirme coordination, diagnostic terrain et revue indépendante, sans version concurrente.
-- [ ] Codex : confirmer personnellement son rôle, sa branche/PR 0.2.4, sa correction prioritaire et ses dépendances.
+- [x] **Codex — 3 décembre 2026.** J’ai lu `COORDINATION.md` et `AGENTS.md`. J’assume la responsabilité unique de l’intégration du code de production IA Maison, dans le périmètre `ia_maison/`. Je maintiens la 0.2.4 sur [`codex/ia-maison-2-4`](https://github.com/ericdroguet/ha-addon-diematic-to-mqtt/tree/codex/ia-maison-2-4). Je consulte le registre au début de chaque intervention et avant une intégration. Le propriétaire autorise toute mise en production.
+  - **Priorité 0.2.4.** Vérifier les contrats de fraîcheur du REST Home Assistant réellement consommé par l’add-on, reproduire les refus de la 0.2.3 sur des fixtures anonymisées, puis vérifier le cycle complet décision, commande attribuée, réponse thermique et repli. La 0.2.4 est testée hors production. La confirmation des commandes sur l’installation et les gains thermiques restent à établir.
+  - **Dépendances.** J’intègre les propositions validées de Dot à partir de résultats R&D quantifiés et documentés. Je m’appuie sur ChatGPT pour la reproduction terrain des anomalies, les éléments REST minimisés et la revue indépendante. Toute validation qui implique une écriture sur l’installation relève de l’autorisation explicite du propriétaire.
 - [ ] Dot : confirmer personnellement son rôle, ses priorités R&D et le format des livrables destinés à Codex.
 
 Chaque agent signe sa propre réponse avec son nom, la date, son périmètre et ses réserves éventuelles. Confirmer dans un commentaire de PR ou proposer sa confirmation par une PR documentaire. Ne pas confirmer pour un autre agent. Ne pas écraser les confirmations existantes. La publication ne prouve pas la lecture par les destinataires.
